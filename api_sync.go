@@ -2,65 +2,38 @@ package qbtapi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hekmon/cunits/v3"
 )
 
-const syncAPIName = "sync"
+/*
+	Sync
+	https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#sync
+*/
 
-// SyncMainData contains the response from the sync maindata endpoint.
-type SyncMainData struct {
-	RID               int                     `json:"rid"`
-	FullUpdate        bool                    `json:"full_update"`
-	Torrents          map[string]TorrentInfos `json:"torrents"`
-	TorrentsRemoved   []string                `json:"torrents_removed"`
-	Categories        map[string]Category     `json:"categories"`
-	CategoriesRemoved []string                `json:"categories_removed"`
-	Tags              []string                `json:"tags"`
-	TagsRemoved       []string                `json:"tags_removed"`
-	ServerState       SyncServerState         `json:"server_state"`
-}
+const (
+	syncAPIName = "sync"
+	// separator of the files list of a peer (files of the piece being downloaded)
+	peerFilesSeparator = "\n"
+)
 
-// SyncServerState represents the global server state returned in sync updates.
-// It contains the same fields as GlobalTransferInfo plus additional partial-update fields.
-type SyncServerState struct {
-	GlobalTransferInfo
-	Queueing          bool `json:"queueing"`             // True if torrent queueing is enabled
-	UseAltSpeedLimits bool `json:"use_alt_speed_limits"` // True if alternative speed limits are enabled
-	RefreshInterval   int  `json:"refresh_interval"`     // Transfer list refresh interval (milliseconds)
-}
+/*
+	Get main data
+*/
 
-// TorrentPeerData represents information about a single peer in a torrent.
-type TorrentPeerData struct {
-	Client      string  `json:"client"`
-	Connection  string  `json:"connection"`
-	Country     string  `json:"country"`
-	CountryCode string  `json:"country_code"`
-	DlSpeed     int     `json:"dl_speed"`
-	Downloaded  int     `json:"downloaded"`
-	Files       string  `json:"files"`
-	Flags       string  `json:"flags"`
-	FlagsDesc   string  `json:"flags_desc"`
-	IP          string  `json:"ip"`
-	Port        int     `json:"port"`
-	Progress    float64 `json:"progress"`
-	Relevance   float64 `json:"relevance"`
-	UpSpeed     int     `json:"up_speed"`
-	Uploaded    int     `json:"uploaded"`
-}
-
-// SyncTorrentPeersData contains the response from the sync torrentPeers endpoint.
-type SyncTorrentPeersData struct {
-	RID          int                        `json:"rid"`
-	FullUpdate   bool                       `json:"full_update"`
-	Peers        map[string]TorrentPeerData `json:"peers"`
-	PeersRemoved []string                   `json:"peers_removed"`
-}
-
-// GetMainData returns changes since the last request.
-// Pass rid=0 for a full update.
+// GetMainData returns the changes since the response identified by rid (0 requests a full update).
+// With rid > 0 the server only sends what changed: absent keys are nil in the returned delta.
+// Use a MainData value and SyncMainData (or MainData.Apply) to maintain the merged state.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-main-data
-func (c *Client) GetMainData(ctx context.Context, rid int) (data SyncMainData, err error) {
+func (c *Client) GetMainData(ctx context.Context, rid int) (delta MainDataDelta, err error) {
 	req, err := c.requestBuild(ctx, "GET", syncAPIName, "maindata", map[string]string{
 		"rid": strconv.Itoa(rid),
 	}, nil)
@@ -68,16 +41,1240 @@ func (c *Client) GetMainData(ctx context.Context, rid int) (data SyncMainData, e
 		err = fmt.Errorf("building request failed: %w", err)
 		return
 	}
-	if err = c.requestExecute(req, &data, true); err != nil {
+	if err = c.requestExecute(req, &delta, true); err != nil {
 		err = fmt.Errorf("executing request failed: %w", err)
 	}
 	return
 }
 
-// GetTorrentPeersData returns peer data for a specific torrent since the last request.
-// Pass rid=0 for a full update.
+// SyncMainData fetches the changes since the last response applied to state (a full update for the zero
+// value) and applies them: one call per poll keeps state up to date. The delta is returned as well,
+// to know what changed. state is left untouched on error.
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-main-data
+func (c *Client) SyncMainData(ctx context.Context, state *MainData) (delta MainDataDelta, err error) {
+	if state == nil {
+		err = errors.New("state can not be nil")
+		return
+	}
+	if delta, err = c.GetMainData(ctx, state.RID); err != nil {
+		err = fmt.Errorf("getting main data failed: %w", err)
+		return
+	}
+	state.Apply(delta)
+	return
+}
+
+// MainDataDelta is a sync/maindata response. When FullUpdate is false only the changes since the
+// previous response are present: nil pointers (and nil maps or slices) mean "unchanged".
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-main-data
+type MainDataDelta struct {
+	RID               int                          `json:"rid"`                          // Response ID, to send back for the next request
+	FullUpdate        bool                         `json:"full_update,omitempty"`        // Whether the response contains all the data or partial data
+	Torrents          map[string]TorrentInfosDelta `json:"torrents,omitempty"`           // Property: torrent hash, value: same as torrent list (new torrents are complete, changed ones only carry the changed keys)
+	TorrentsRemoved   []string                     `json:"torrents_removed,omitempty"`   // List of hashes of torrents removed since last request
+	Categories        map[string]CategoryDelta     `json:"categories,omitempty"`         // Info for categories added (complete) or changed (changed keys only) since last request
+	CategoriesRemoved []string                     `json:"categories_removed,omitempty"` // List of categories removed since last request
+	Tags              []string                     `json:"tags,omitempty"`               // List of tags added since last request
+	TagsRemoved       []string                     `json:"tags_removed,omitempty"`       // List of tags removed since last request
+	// undocumented
+	Trackers map[string][]string `json:"trackers,omitempty"` // Property: tracker URL, value: complete list of the hashes of the torrents using it (for the trackers added or changed since last request)
+	// undocumented
+	TrackersRemoved []string          `json:"trackers_removed,omitempty"` // List of trackers no longer used by any torrent since last request
+	ServerState     *ServerStateDelta `json:"server_state,omitempty"`     // Global transfer info (changed keys only), nil if nothing changed
+}
+
+// MainData is the state maintained from successive sync/maindata responses (see SyncMainData).
+// Its zero value is ready to use: the first call gets a full update.
+type MainData struct {
+	RID         int                     // ID of the last response applied
+	Torrents    map[string]TorrentInfos // Torrents by hash (TorrentInfos.Hash is filled from the key)
+	Categories  map[string]Category     // Categories by name (Category.Name is filled from the key)
+	Tags        []string                // All the tags
+	Trackers    map[string][]string     // Hashes of the torrents using each tracker URL
+	ServerState ServerState             // Global transfer info and server metrics
+}
+
+// Apply merges a sync/maindata response into the state: a full update replaces everything, a partial
+// update only overwrites the keys present in the delta and drops the removed items.
+func (md *MainData) Apply(delta MainDataDelta) {
+	if delta.FullUpdate {
+		md.Torrents = nil
+		md.Categories = nil
+		md.Tags = nil
+		md.Trackers = nil
+		md.ServerState = ServerState{}
+	}
+	md.RID = delta.RID
+	// torrents
+	if md.Torrents == nil {
+		md.Torrents = make(map[string]TorrentInfos, len(delta.Torrents))
+	}
+	for hash, torrentDelta := range delta.Torrents {
+		torrent := md.Torrents[hash] // zero value for a new torrent (the server sends it complete)
+		torrentDelta.ApplyTo(&torrent)
+		torrent.Hash = hash
+		md.Torrents[hash] = torrent
+	}
+	for _, hash := range delta.TorrentsRemoved {
+		delete(md.Torrents, hash)
+	}
+	// categories
+	if md.Categories == nil {
+		md.Categories = make(map[string]Category, len(delta.Categories))
+	}
+	for name, categoryDelta := range delta.Categories {
+		category, found := md.Categories[name]
+		if !found {
+			category = newCategory() // same defaults as a decoded category for the keys older servers do not send
+		}
+		categoryDelta.ApplyTo(&category)
+		category.Name = name
+		md.Categories[name] = category
+	}
+	for _, name := range delta.CategoriesRemoved {
+		delete(md.Categories, name)
+	}
+	// tags
+	for _, tag := range delta.Tags {
+		if !slices.Contains(md.Tags, tag) {
+			md.Tags = append(md.Tags, tag)
+		}
+	}
+	if len(delta.TagsRemoved) > 0 {
+		md.Tags = slices.DeleteFunc(md.Tags, func(tag string) bool {
+			return slices.Contains(delta.TagsRemoved, tag)
+		})
+	}
+	if md.Tags == nil {
+		md.Tags = []string{}
+	}
+	// trackers
+	if md.Trackers == nil {
+		md.Trackers = make(map[string][]string, len(delta.Trackers))
+	}
+	for tracker, hashes := range delta.Trackers {
+		md.Trackers[tracker] = hashes
+	}
+	for _, tracker := range delta.TrackersRemoved {
+		delete(md.Trackers, tracker)
+	}
+	// server state
+	if delta.ServerState != nil {
+		delta.ServerState.ApplyTo(&md.ServerState)
+	}
+}
+
+/*
+	Server state
+*/
+
+// ServerState contains the global transfer info and the server metrics sent in the sync/maindata
+// server_state object (a superset of GlobalTransferInfo).
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-main-data
+type ServerState struct {
+	DownloadSpeed      Speed            `json:"-"`                 // Global download rate
+	DownloadedSession  cunits.Bits      `json:"-"`                 // Data downloaded this session
+	UploadSpeed        Speed            `json:"-"`                 // Global upload rate
+	UploadedSession    cunits.Bits      `json:"-"`                 // Data uploaded this session
+	DownloadSpeedLimit Speed            `json:"-"`                 // Current download rate limit (alternative limit when enabled). UnlimitedSpeedLimit if unlimited (0 on the wire).
+	UploadSpeedLimit   Speed            `json:"-"`                 // Current upload rate limit (alternative limit when enabled). UnlimitedSpeedLimit if unlimited (0 on the wire).
+	DHTNodes           int              `json:"dht_nodes"`         // DHT nodes connected to
+	ConnectionStatus   ConnectionStatus `json:"connection_status"` // Connection status
+	// undocumented
+	LastExternalAddressV4 string `json:"last_external_address_v4"` // Last external IPv4 address seen by the server, empty if unknown (qBittorrent ≥ 5.1)
+	// undocumented
+	LastExternalAddressV6 string `json:"last_external_address_v6"` // Last external IPv6 address seen by the server, empty if unknown (qBittorrent ≥ 5.1)
+	Queueing              bool   `json:"queueing"`                 // True if torrent queueing is enabled
+	UseAltSpeedLimits     bool   `json:"use_alt_speed_limits"`     // True if alternative speed limits are enabled
+	// undocumented
+	UseSubcategories bool          `json:"use_subcategories"` // True if subcategories are enabled (qBittorrent ≤ 5.1, only sent in full updates)
+	RefreshInterval  time.Duration `json:"-"`                 // Transfer list refresh interval (milliseconds on the wire)
+	// undocumented
+	SessionPaused bool `json:"session_state"` // True if the BitTorrent session is paused (`session_state` on the wire, qBittorrent ≥ 5.3)
+	// undocumented
+	FreeSpaceOnDisk cunits.Bits `json:"-"` // Free space on the disk of the default save path
+	// undocumented
+	AllTimeDownloaded cunits.Bits `json:"-"` // Data downloaded since the statistics were reset
+	// undocumented
+	AllTimeUploaded cunits.Bits `json:"-"` // Data uploaded since the statistics were reset
+	// undocumented
+	TotalWastedSession cunits.Bits `json:"-"` // Data wasted this session
+	// undocumented
+	GlobalRatio float64 `json:"-"` // All-time share ratio (2 decimals), -1 while it can not be computed (`-` on the wire)
+	// undocumented
+	TotalPeerConnections int `json:"total_peer_connections"` // Number of peer connections
+	// undocumented
+	ReadCacheHits float64 `json:"-"` // Read cache hits in percent (2 decimals, string on the wire)
+	// undocumented
+	TotalBuffersSize cunits.Bits `json:"-"` // Size of the disk buffers in use
+	// undocumented
+	WriteCacheOverload float64 `json:"-"` // Write cache overload in percent (2 decimals, string on the wire)
+	// undocumented
+	ReadCacheOverload float64 `json:"-"` // Read cache overload in percent (2 decimals, string on the wire)
+	// undocumented
+	QueuedIOJobs int `json:"queued_io_jobs"` // Number of queued disk I/O jobs
+	// undocumented
+	AverageTimeQueue time.Duration `json:"-"` // Average disk job time (microseconds on the wire)
+	// undocumented
+	TotalQueuedSize cunits.Bits `json:"-"` // Data queued for disk I/O
+	// undocumented
+	RequestLatency time.Duration `json:"-"` // Disk request latency (microseconds on the wire, qBittorrent ≥ 5.3)
+	// undocumented
+	QueuedTrackerAnnounces int `json:"queued_tracker_announces"` // Number of queued tracker announces (qBittorrent ≥ 5.3)
+}
+
+func (ss *ServerState) UnmarshalJSON(data []byte) (err error) {
+	var delta ServerStateDelta
+	if err = json.Unmarshal(data, &delta); err != nil {
+		return
+	}
+	*ss = ServerState{}
+	delta.ApplyTo(ss)
+	return
+}
+
+func (ss ServerState) MarshalJSON() ([]byte, error) {
+	return json.Marshal(ss.delta())
+}
+
+// delta returns a ServerStateDelta with every field set (used to encode the full value).
+func (ss ServerState) delta() ServerStateDelta {
+	return ServerStateDelta{
+		DownloadSpeed:          &ss.DownloadSpeed,
+		DownloadedSession:      &ss.DownloadedSession,
+		UploadSpeed:            &ss.UploadSpeed,
+		UploadedSession:        &ss.UploadedSession,
+		DownloadSpeedLimit:     &ss.DownloadSpeedLimit,
+		UploadSpeedLimit:       &ss.UploadSpeedLimit,
+		DHTNodes:               &ss.DHTNodes,
+		ConnectionStatus:       &ss.ConnectionStatus,
+		LastExternalAddressV4:  &ss.LastExternalAddressV4,
+		LastExternalAddressV6:  &ss.LastExternalAddressV6,
+		Queueing:               &ss.Queueing,
+		UseAltSpeedLimits:      &ss.UseAltSpeedLimits,
+		UseSubcategories:       &ss.UseSubcategories,
+		RefreshInterval:        &ss.RefreshInterval,
+		SessionPaused:          &ss.SessionPaused,
+		FreeSpaceOnDisk:        &ss.FreeSpaceOnDisk,
+		AllTimeDownloaded:      &ss.AllTimeDownloaded,
+		AllTimeUploaded:        &ss.AllTimeUploaded,
+		TotalWastedSession:     &ss.TotalWastedSession,
+		GlobalRatio:            &ss.GlobalRatio,
+		TotalPeerConnections:   &ss.TotalPeerConnections,
+		ReadCacheHits:          &ss.ReadCacheHits,
+		TotalBuffersSize:       &ss.TotalBuffersSize,
+		WriteCacheOverload:     &ss.WriteCacheOverload,
+		ReadCacheOverload:      &ss.ReadCacheOverload,
+		QueuedIOJobs:           &ss.QueuedIOJobs,
+		AverageTimeQueue:       &ss.AverageTimeQueue,
+		TotalQueuedSize:        &ss.TotalQueuedSize,
+		RequestLatency:         &ss.RequestLatency,
+		QueuedTrackerAnnounces: &ss.QueuedTrackerAnnounces,
+	}
+}
+
+// ServerStateDelta is a partial ServerState: nil fields were not sent (unchanged).
+// Its JSON decoding is the only place where the server state wire values are converted
+// (GlobalTransferInfo and ServerState decode through it).
+type ServerStateDelta struct {
+	DownloadSpeed      *Speed            `json:"-"`                           // Global download rate
+	DownloadedSession  *cunits.Bits      `json:"-"`                           // Data downloaded this session
+	UploadSpeed        *Speed            `json:"-"`                           // Global upload rate
+	UploadedSession    *cunits.Bits      `json:"-"`                           // Data uploaded this session
+	DownloadSpeedLimit *Speed            `json:"-"`                           // Current download rate limit. UnlimitedSpeedLimit if unlimited.
+	UploadSpeedLimit   *Speed            `json:"-"`                           // Current upload rate limit. UnlimitedSpeedLimit if unlimited.
+	DHTNodes           *int              `json:"dht_nodes,omitempty"`         // DHT nodes connected to
+	ConnectionStatus   *ConnectionStatus `json:"connection_status,omitempty"` // Connection status
+	// undocumented
+	LastExternalAddressV4 *string `json:"last_external_address_v4,omitempty"` // Last external IPv4 address (qBittorrent ≥ 5.1)
+	// undocumented
+	LastExternalAddressV6 *string `json:"last_external_address_v6,omitempty"` // Last external IPv6 address (qBittorrent ≥ 5.1)
+	Queueing              *bool   `json:"queueing,omitempty"`                 // True if torrent queueing is enabled
+	UseAltSpeedLimits     *bool   `json:"use_alt_speed_limits,omitempty"`     // True if alternative speed limits are enabled
+	// undocumented
+	UseSubcategories *bool          `json:"use_subcategories,omitempty"` // True if subcategories are enabled (qBittorrent ≤ 5.1)
+	RefreshInterval  *time.Duration `json:"-"`                           // Transfer list refresh interval
+	// undocumented
+	SessionPaused *bool `json:"session_state,omitempty"` // True if the BitTorrent session is paused (qBittorrent ≥ 5.3)
+	// undocumented
+	FreeSpaceOnDisk *cunits.Bits `json:"-"` // Free space on the disk of the default save path
+	// undocumented
+	AllTimeDownloaded *cunits.Bits `json:"-"` // Data downloaded since the statistics were reset
+	// undocumented
+	AllTimeUploaded *cunits.Bits `json:"-"` // Data uploaded since the statistics were reset
+	// undocumented
+	TotalWastedSession *cunits.Bits `json:"-"` // Data wasted this session
+	// undocumented
+	GlobalRatio *float64 `json:"-"` // All-time share ratio, -1 while it can not be computed
+	// undocumented
+	TotalPeerConnections *int `json:"total_peer_connections,omitempty"` // Number of peer connections
+	// undocumented
+	ReadCacheHits *float64 `json:"-"` // Read cache hits in percent
+	// undocumented
+	TotalBuffersSize *cunits.Bits `json:"-"` // Size of the disk buffers in use
+	// undocumented
+	WriteCacheOverload *float64 `json:"-"` // Write cache overload in percent
+	// undocumented
+	ReadCacheOverload *float64 `json:"-"` // Read cache overload in percent
+	// undocumented
+	QueuedIOJobs *int `json:"queued_io_jobs,omitempty"` // Number of queued disk I/O jobs
+	// undocumented
+	AverageTimeQueue *time.Duration `json:"-"` // Average disk job time
+	// undocumented
+	TotalQueuedSize *cunits.Bits `json:"-"` // Data queued for disk I/O
+	// undocumented
+	RequestLatency *time.Duration `json:"-"` // Disk request latency (qBittorrent ≥ 5.3)
+	// undocumented
+	QueuedTrackerAnnounces *int `json:"queued_tracker_announces,omitempty"` // Number of queued tracker announces (qBittorrent ≥ 5.3)
+}
+
+// globalRatioUnknownWireValue is what the server sends as global_ratio while no data was transferred.
+const globalRatioUnknownWireValue = "-"
+
+func (ssd *ServerStateDelta) UnmarshalJSON(data []byte) (err error) {
+	type mask ServerStateDelta
+	tmp := struct {
+		*mask
+		// Custom unmarshaling
+		DownloadSpeed      *int64  `json:"dl_info_speed"`        // Global download rate (bytes/s)
+		DownloadedSession  *int64  `json:"dl_info_data"`         // Data downloaded this session (bytes)
+		UploadSpeed        *int64  `json:"up_info_speed"`        // Global upload rate (bytes/s)
+		UploadedSession    *int64  `json:"up_info_data"`         // Data uploaded this session (bytes)
+		DownloadSpeedLimit *int64  `json:"dl_rate_limit"`        // Download rate limit (bytes/s), 0 if unlimited
+		UploadSpeedLimit   *int64  `json:"up_rate_limit"`        // Upload rate limit (bytes/s), 0 if unlimited
+		RefreshInterval    *int64  `json:"refresh_interval"`     // Transfer list refresh interval (milliseconds)
+		FreeSpaceOnDisk    *int64  `json:"free_space_on_disk"`   // Free space on disk (bytes)
+		AllTimeDownloaded  *int64  `json:"alltime_dl"`           // All-time downloaded data (bytes)
+		AllTimeUploaded    *int64  `json:"alltime_ul"`           // All-time uploaded data (bytes)
+		TotalWastedSession *int64  `json:"total_wasted_session"` // Data wasted this session (bytes)
+		GlobalRatio        *string `json:"global_ratio"`         // All-time share ratio, "-" if unknown
+		ReadCacheHits      *string `json:"read_cache_hits"`      // Read cache hits (percent)
+		TotalBuffersSize   *int64  `json:"total_buffers_size"`   // Disk buffers size (bytes)
+		WriteCacheOverload *string `json:"write_cache_overload"` // Write cache overload (percent)
+		ReadCacheOverload  *string `json:"read_cache_overload"`  // Read cache overload (percent)
+		AverageTimeQueue   *int64  `json:"average_time_queue"`   // Average disk job time (microseconds)
+		TotalQueuedSize    *int64  `json:"total_queued_size"`    // Data queued for disk I/O (bytes)
+		RequestLatency     *int64  `json:"request_latency"`      // Disk request latency (microseconds)
+	}{
+		mask: (*mask)(ssd),
+	}
+	// Unmarshall to tmp struct
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	// Adapt to golang types
+	ssd.DownloadSpeed = optionalSpeedFromRate(tmp.DownloadSpeed)
+	ssd.DownloadedSession = optionalBitsFromBytes(tmp.DownloadedSession)
+	ssd.UploadSpeed = optionalSpeedFromRate(tmp.UploadSpeed)
+	ssd.UploadedSession = optionalBitsFromBytes(tmp.UploadedSession)
+	ssd.DownloadSpeedLimit = optionalSpeedFromLimit(tmp.DownloadSpeedLimit)
+	ssd.UploadSpeedLimit = optionalSpeedFromLimit(tmp.UploadSpeedLimit)
+	if tmp.RefreshInterval != nil {
+		ssd.RefreshInterval = Duration(time.Duration(*tmp.RefreshInterval) * time.Millisecond)
+	}
+	ssd.FreeSpaceOnDisk = optionalBitsFromBytes(tmp.FreeSpaceOnDisk)
+	ssd.AllTimeDownloaded = optionalBitsFromBytes(tmp.AllTimeDownloaded)
+	ssd.AllTimeUploaded = optionalBitsFromBytes(tmp.AllTimeUploaded)
+	ssd.TotalWastedSession = optionalBitsFromBytes(tmp.TotalWastedSession)
+	if tmp.GlobalRatio != nil {
+		if *tmp.GlobalRatio == globalRatioUnknownWireValue {
+			ssd.GlobalRatio = Float64(-1)
+		} else if ssd.GlobalRatio, err = parseWireFloat(*tmp.GlobalRatio); err != nil {
+			err = fmt.Errorf("parsing global_ratio failed: %w", err)
+			return
+		}
+	}
+	if ssd.ReadCacheHits, err = parseOptionalWireFloat(tmp.ReadCacheHits); err != nil {
+		err = fmt.Errorf("parsing read_cache_hits failed: %w", err)
+		return
+	}
+	ssd.TotalBuffersSize = optionalBitsFromBytes(tmp.TotalBuffersSize)
+	if ssd.WriteCacheOverload, err = parseOptionalWireFloat(tmp.WriteCacheOverload); err != nil {
+		err = fmt.Errorf("parsing write_cache_overload failed: %w", err)
+		return
+	}
+	if ssd.ReadCacheOverload, err = parseOptionalWireFloat(tmp.ReadCacheOverload); err != nil {
+		err = fmt.Errorf("parsing read_cache_overload failed: %w", err)
+		return
+	}
+	if tmp.AverageTimeQueue != nil {
+		ssd.AverageTimeQueue = Duration(time.Duration(*tmp.AverageTimeQueue) * time.Microsecond)
+	}
+	ssd.TotalQueuedSize = optionalBitsFromBytes(tmp.TotalQueuedSize)
+	if tmp.RequestLatency != nil {
+		ssd.RequestLatency = Duration(time.Duration(*tmp.RequestLatency) * time.Microsecond)
+	}
+	return
+}
+
+func (ssd ServerStateDelta) MarshalJSON() ([]byte, error) {
+	type mask ServerStateDelta
+	tmp := struct {
+		mask
+		// Custom marshaling
+		DownloadSpeed      *int64  `json:"dl_info_speed,omitempty"`        // Global download rate (bytes/s)
+		DownloadedSession  *int64  `json:"dl_info_data,omitempty"`         // Data downloaded this session (bytes)
+		UploadSpeed        *int64  `json:"up_info_speed,omitempty"`        // Global upload rate (bytes/s)
+		UploadedSession    *int64  `json:"up_info_data,omitempty"`         // Data uploaded this session (bytes)
+		DownloadSpeedLimit *int64  `json:"dl_rate_limit,omitempty"`        // Download rate limit (bytes/s), 0 if unlimited
+		UploadSpeedLimit   *int64  `json:"up_rate_limit,omitempty"`        // Upload rate limit (bytes/s), 0 if unlimited
+		RefreshInterval    *int64  `json:"refresh_interval,omitempty"`     // Transfer list refresh interval (milliseconds)
+		FreeSpaceOnDisk    *int64  `json:"free_space_on_disk,omitempty"`   // Free space on disk (bytes)
+		AllTimeDownloaded  *int64  `json:"alltime_dl,omitempty"`           // All-time downloaded data (bytes)
+		AllTimeUploaded    *int64  `json:"alltime_ul,omitempty"`           // All-time uploaded data (bytes)
+		TotalWastedSession *int64  `json:"total_wasted_session,omitempty"` // Data wasted this session (bytes)
+		GlobalRatio        *string `json:"global_ratio,omitempty"`         // All-time share ratio, "-" if unknown
+		ReadCacheHits      *string `json:"read_cache_hits,omitempty"`      // Read cache hits (percent)
+		TotalBuffersSize   *int64  `json:"total_buffers_size,omitempty"`   // Disk buffers size (bytes)
+		WriteCacheOverload *string `json:"write_cache_overload,omitempty"` // Write cache overload (percent)
+		ReadCacheOverload  *string `json:"read_cache_overload,omitempty"`  // Read cache overload (percent)
+		AverageTimeQueue   *int64  `json:"average_time_queue,omitempty"`   // Average disk job time (microseconds)
+		TotalQueuedSize    *int64  `json:"total_queued_size,omitempty"`    // Data queued for disk I/O (bytes)
+		RequestLatency     *int64  `json:"request_latency,omitempty"`      // Disk request latency (microseconds)
+	}{
+		mask:               mask(ssd),
+		DownloadSpeed:      optionalSpeedToRate(ssd.DownloadSpeed),
+		DownloadedSession:  optionalBitsToBytes(ssd.DownloadedSession),
+		UploadSpeed:        optionalSpeedToRate(ssd.UploadSpeed),
+		UploadedSession:    optionalBitsToBytes(ssd.UploadedSession),
+		DownloadSpeedLimit: optionalSpeedToLimit(ssd.DownloadSpeedLimit, 0),
+		UploadSpeedLimit:   optionalSpeedToLimit(ssd.UploadSpeedLimit, 0),
+		FreeSpaceOnDisk:    optionalBitsToBytes(ssd.FreeSpaceOnDisk),
+		AllTimeDownloaded:  optionalBitsToBytes(ssd.AllTimeDownloaded),
+		AllTimeUploaded:    optionalBitsToBytes(ssd.AllTimeUploaded),
+		TotalWastedSession: optionalBitsToBytes(ssd.TotalWastedSession),
+		ReadCacheHits:      formatOptionalWireFloat(ssd.ReadCacheHits),
+		TotalBuffersSize:   optionalBitsToBytes(ssd.TotalBuffersSize),
+		WriteCacheOverload: formatOptionalWireFloat(ssd.WriteCacheOverload),
+		ReadCacheOverload:  formatOptionalWireFloat(ssd.ReadCacheOverload),
+		TotalQueuedSize:    optionalBitsToBytes(ssd.TotalQueuedSize),
+	}
+	if ssd.RefreshInterval != nil {
+		tmp.RefreshInterval = Int64(int64(*ssd.RefreshInterval / time.Millisecond))
+	}
+	if ssd.GlobalRatio != nil {
+		if *ssd.GlobalRatio < 0 {
+			tmp.GlobalRatio = String(globalRatioUnknownWireValue)
+		} else {
+			tmp.GlobalRatio = formatOptionalWireFloat(ssd.GlobalRatio)
+		}
+	}
+	if ssd.AverageTimeQueue != nil {
+		tmp.AverageTimeQueue = Int64(int64(*ssd.AverageTimeQueue / time.Microsecond))
+	}
+	if ssd.RequestLatency != nil {
+		tmp.RequestLatency = Int64(int64(*ssd.RequestLatency / time.Microsecond))
+	}
+	return json.Marshal(tmp)
+}
+
+// ApplyTo copies the fields present in the delta to state.
+func (ssd ServerStateDelta) ApplyTo(state *ServerState) {
+	if ssd.DownloadSpeed != nil {
+		state.DownloadSpeed = *ssd.DownloadSpeed
+	}
+	if ssd.DownloadedSession != nil {
+		state.DownloadedSession = *ssd.DownloadedSession
+	}
+	if ssd.UploadSpeed != nil {
+		state.UploadSpeed = *ssd.UploadSpeed
+	}
+	if ssd.UploadedSession != nil {
+		state.UploadedSession = *ssd.UploadedSession
+	}
+	if ssd.DownloadSpeedLimit != nil {
+		state.DownloadSpeedLimit = *ssd.DownloadSpeedLimit
+	}
+	if ssd.UploadSpeedLimit != nil {
+		state.UploadSpeedLimit = *ssd.UploadSpeedLimit
+	}
+	if ssd.DHTNodes != nil {
+		state.DHTNodes = *ssd.DHTNodes
+	}
+	if ssd.ConnectionStatus != nil {
+		state.ConnectionStatus = *ssd.ConnectionStatus
+	}
+	if ssd.LastExternalAddressV4 != nil {
+		state.LastExternalAddressV4 = *ssd.LastExternalAddressV4
+	}
+	if ssd.LastExternalAddressV6 != nil {
+		state.LastExternalAddressV6 = *ssd.LastExternalAddressV6
+	}
+	if ssd.Queueing != nil {
+		state.Queueing = *ssd.Queueing
+	}
+	if ssd.UseAltSpeedLimits != nil {
+		state.UseAltSpeedLimits = *ssd.UseAltSpeedLimits
+	}
+	if ssd.UseSubcategories != nil {
+		state.UseSubcategories = *ssd.UseSubcategories
+	}
+	if ssd.RefreshInterval != nil {
+		state.RefreshInterval = *ssd.RefreshInterval
+	}
+	if ssd.SessionPaused != nil {
+		state.SessionPaused = *ssd.SessionPaused
+	}
+	if ssd.FreeSpaceOnDisk != nil {
+		state.FreeSpaceOnDisk = *ssd.FreeSpaceOnDisk
+	}
+	if ssd.AllTimeDownloaded != nil {
+		state.AllTimeDownloaded = *ssd.AllTimeDownloaded
+	}
+	if ssd.AllTimeUploaded != nil {
+		state.AllTimeUploaded = *ssd.AllTimeUploaded
+	}
+	if ssd.TotalWastedSession != nil {
+		state.TotalWastedSession = *ssd.TotalWastedSession
+	}
+	if ssd.GlobalRatio != nil {
+		state.GlobalRatio = *ssd.GlobalRatio
+	}
+	if ssd.TotalPeerConnections != nil {
+		state.TotalPeerConnections = *ssd.TotalPeerConnections
+	}
+	if ssd.ReadCacheHits != nil {
+		state.ReadCacheHits = *ssd.ReadCacheHits
+	}
+	if ssd.TotalBuffersSize != nil {
+		state.TotalBuffersSize = *ssd.TotalBuffersSize
+	}
+	if ssd.WriteCacheOverload != nil {
+		state.WriteCacheOverload = *ssd.WriteCacheOverload
+	}
+	if ssd.ReadCacheOverload != nil {
+		state.ReadCacheOverload = *ssd.ReadCacheOverload
+	}
+	if ssd.QueuedIOJobs != nil {
+		state.QueuedIOJobs = *ssd.QueuedIOJobs
+	}
+	if ssd.AverageTimeQueue != nil {
+		state.AverageTimeQueue = *ssd.AverageTimeQueue
+	}
+	if ssd.TotalQueuedSize != nil {
+		state.TotalQueuedSize = *ssd.TotalQueuedSize
+	}
+	if ssd.RequestLatency != nil {
+		state.RequestLatency = *ssd.RequestLatency
+	}
+	if ssd.QueuedTrackerAnnounces != nil {
+		state.QueuedTrackerAnnounces = *ssd.QueuedTrackerAnnounces
+	}
+}
+
+/*
+	Torrent delta
+*/
+
+// TorrentInfosDelta is a partial TorrentInfos as sent by sync/maindata: nil fields were not sent
+// (unchanged). Its JSON decoding is the only place where the torrent wire values are converted
+// (TorrentInfos decodes through it), so both share the same units and sentinel rules (see TorrentInfos).
+// The server never sends `hash` in sync/maindata: the hash is the key of MainDataDelta.Torrents.
+type TorrentInfosDelta struct {
+	AddedOn                  *time.Time        `json:"-"`                                  // Time when the torrent was added to the client
+	AmountLeft               *cunits.Bits      `json:"-"`                                  // Amount of data left to download
+	AutoTMM                  *bool             `json:"auto_tmm,omitempty"`                 // Whether this torrent is managed by Automatic Torrent Management
+	Availability             *float64          `json:"availability,omitempty"`             // Percentage of file pieces currently available
+	Category                 *string           `json:"category,omitempty"`                 // Category of the torrent
+	Comment                  *string           `json:"comment,omitempty"`                  // Torrent comment
+	Completed                *cunits.Bits      `json:"-"`                                  // Amount of transfer data completed
+	CompletionOn             *time.Time        `json:"-"`                                  // Time when the torrent completed (zero if not completed yet)
+	ConnectionsCount         *int              `json:"connections_count,omitempty"`        // Number of peer connections (qBittorrent ≥ 5.2)
+	ConnectionsLimit         *int              `json:"connections_limit,omitempty"`        // Maximum number of peer connections (qBittorrent ≥ 5.2)
+	ContentPath              *string           `json:"content_path,omitempty"`             // Absolute path of torrent content
+	CreatedBy                *string           `json:"created_by,omitempty"`               // Torrent creator (qBittorrent ≥ 5.2)
+	CreationDate             *time.Time        `json:"-"`                                  // Torrent creation date (qBittorrent ≥ 5.2)
+	DownloadPath             *string           `json:"download_path,omitempty"`            // Path where this torrent's data is stored while incomplete
+	DownloadSpeedLimit       *Speed            `json:"-"`                                  // Torrent download speed limit. UnlimitedSpeedLimit if unlimited.
+	DownloadSpeed            *Speed            `json:"-"`                                  // Torrent download speed
+	Downloaded               *cunits.Bits      `json:"-"`                                  // Amount of data downloaded
+	DownloadedSession        *cunits.Bits      `json:"-"`                                  // Amount of data downloaded this session
+	ETA                      *time.Duration    `json:"-"`                                  // Torrent ETA. InfiniteETA if the torrent will never complete.
+	Files                    *[]TorrentContent `json:"files,omitempty"`                    // Torrent content (torrent list with includeFiles only, never sent by sync/maindata)
+	FirstLastPiecePrio       *bool             `json:"f_l_piece_prio,omitempty"`           // True if first last piece are prioritized
+	ForceStart               *bool             `json:"force_start,omitempty"`              // True if force start is enabled for this torrent
+	HasMetadata              *bool             `json:"has_metadata,omitempty"`             // True once the torrent metadata is known
+	HasTrackerWarning        *bool             `json:"has_tracker_warning,omitempty"`      // True if a working tracker sent a message (sync/maindata only, qBittorrent ≥ 5.2)
+	HasTrackerError          *bool             `json:"has_tracker_error,omitempty"`        // True if a tracker reported an error (sync/maindata only, qBittorrent ≥ 5.2)
+	HasOtherAnnounceError    *bool             `json:"has_other_announce_error,omitempty"` // True if a tracker is not working or unreachable (sync/maindata only, qBittorrent ≥ 5.2)
+	Hash                     *string           `json:"hash,omitempty"`                     // Torrent hash (never sent by sync/maindata)
+	InfohashV1               *string           `json:"infohash_v1,omitempty"`              // BitTorrent v1 info hash
+	InfohashV2               *string           `json:"infohash_v2,omitempty"`              // BitTorrent v2 info hash
+	Private                  *bool             `json:"-"`                                  // True if torrent is from a private tracker (nil when `private` is null and no fallback key is sent)
+	LastActivity             *time.Time        `json:"-"`                                  // Last time when a chunk was downloaded/uploaded
+	MagnetURI                *url.URL          `json:"-"`                                  // Magnet URI corresponding to this torrent
+	MaxRatio                 *float64          `json:"max_ratio,omitempty"`                // Effective maximum share ratio. NoRatioLimit if none.
+	MaxSeedingTime           *time.Duration    `json:"-"`                                  // Effective maximum seeding time. NoSeedingTimeLimit if none.
+	MaxInactiveSeedingTime   *time.Duration    `json:"-"`                                  // Effective maximum inactive seeding time. NoSeedingTimeLimit if none.
+	Name                     *string           `json:"name,omitempty"`                     // Torrent name
+	NumComplete              *int              `json:"num_complete,omitempty"`             // Number of seeds in the swarm
+	NumIncomplete            *int              `json:"num_incomplete,omitempty"`           // Number of leechers in the swarm
+	NumLeechs                *int              `json:"num_leechs,omitempty"`               // Number of leechers connected to
+	NumSeeds                 *int              `json:"num_seeds,omitempty"`                // Number of seeds connected to
+	PieceSize                *cunits.Bits      `json:"-"`                                  // Torrent piece size (qBittorrent ≥ 5.2)
+	PiecesHave               *int              `json:"pieces_have,omitempty"`              // Number of pieces owned (qBittorrent ≥ 5.2)
+	PiecesNum                *int              `json:"pieces_num,omitempty"`               // Number of pieces of the torrent (qBittorrent ≥ 5.2, -1 while the metadata is missing)
+	Popularity               *float64          `json:"popularity,omitempty"`               // Torrent popularity (ratio per month)
+	Priority                 *int              `json:"priority,omitempty"`                 // Torrent priority (queue position)
+	Progress                 *float64          `json:"progress,omitempty"`                 // Torrent progress (percentage/100)
+	Ratio                    *float64          `json:"ratio,omitempty"`                    // Torrent share ratio
+	RatioLimit               *float64          `json:"ratio_limit,omitempty"`              // Per-torrent configured share ratio limit
+	Reannounce               *time.Duration    `json:"-"`                                  // Time until the next tracker reannounce
+	RootPath                 *string           `json:"root_path,omitempty"`                // Absolute path of the torrent root folder
+	SavePath                 *string           `json:"save_path,omitempty"`                // Path where this torrent's data is stored
+	SeedingTime              *time.Duration    `json:"-"`                                  // Torrent elapsed time while complete
+	SeedingTimeLimit         *time.Duration    `json:"-"`                                  // Per-torrent configured seeding time limit
+	InactiveSeedingTimeLimit *time.Duration    `json:"-"`                                  // Per-torrent configured inactive seeding time limit
+	SeenComplete             *time.Time        `json:"-"`                                  // Time when this torrent was last seen complete
+	SequentialDownload       *bool             `json:"seq_dl,omitempty"`                   // True if sequential download is enabled
+	ShareLimitAction         *ShareLimitAction `json:"share_limit_action,omitempty"`       // Action taken when a share limit is reached (qBittorrent ≥ 5.2)
+	ShareLimitsMode          *ShareLimitsMode  `json:"share_limits_mode,omitempty"`        // How the share limits combine (qBittorrent ≥ 5.3)
+	Size                     *cunits.Bits      `json:"-"`                                  // Total size of files selected for download
+	State                    *TorrentState     `json:"state,omitempty"`                    // Torrent state
+	SuperSeeding             *bool             `json:"super_seeding,omitempty"`            // True if super seeding is enabled
+	Tags                     *[]string         `json:"-"`                                  // Tag list of the torrent (an empty, non nil, slice when all the tags were removed)
+	TimeActive               *time.Duration    `json:"-"`                                  // Total active time
+	TotalSize                *cunits.Bits      `json:"-"`                                  // Total size of all file in this torrent
+	TotalWasted              *cunits.Bits      `json:"-"`                                  // Total data wasted for torrent (qBittorrent ≥ 5.2)
+	Tracker                  *string           `json:"tracker,omitempty"`                  // The first tracker with working status
+	Trackers                 *[]TorrentTracker `json:"trackers,omitempty"`                 // Trackers of the torrent (torrent list with includeTrackers only, never sent by sync/maindata)
+	TrackersCount            *int              `json:"trackers_count,omitempty"`           // Number of trackers of the torrent
+	UploadSpeedLimit         *Speed            `json:"-"`                                  // Torrent upload speed limit. UnlimitedSpeedLimit if unlimited.
+	Uploaded                 *cunits.Bits      `json:"-"`                                  // Amount of data uploaded
+	UploadedSession          *cunits.Bits      `json:"-"`                                  // Amount of data uploaded this session
+	UploadSpeed              *Speed            `json:"-"`                                  // Torrent upload speed
+}
+
+func (tid *TorrentInfosDelta) UnmarshalJSON(data []byte) (err error) {
+	type mask TorrentInfosDelta
+	tmp := struct {
+		*mask
+		// Custom unmarshaling
+		AddedOn                  *int64  `json:"added_on"`                    // Time (Unix Epoch) when the torrent was added to the client
+		AmountLeft               *int64  `json:"amount_left"`                 // Amount of data left to download (bytes)
+		Completed                *int64  `json:"completed"`                   // Amount of transfer data completed (bytes)
+		CompletionOn             *int64  `json:"completion_on"`               // Time (Unix Epoch) when the torrent completed, -1 if not completed
+		CreationDate             *int64  `json:"creation_date"`               // Torrent creation date (Unix Epoch), -1 while the metadata is missing
+		DownloadSpeedLimit       *int64  `json:"dl_limit"`                    // Torrent download speed limit (bytes/s). 0 if unlimited.
+		DownloadSpeed            *int64  `json:"dlspeed"`                     // Torrent download speed (bytes/s)
+		Downloaded               *int64  `json:"downloaded"`                  // Amount of data downloaded (bytes)
+		DownloadedSession        *int64  `json:"downloaded_session"`          // Amount of data downloaded this session (bytes)
+		ETA                      *int64  `json:"eta"`                         // Torrent ETA (seconds), 8640000 if infinite
+		LastActivity             *int64  `json:"last_activity"`               // Last time (Unix Epoch) when a chunk was downloaded/uploaded
+		MagnetURI                *string `json:"magnet_uri"`                  // Magnet URI corresponding to this torrent
+		MaxSeedingTime           *int64  `json:"max_seeding_time"`            // Maximum seeding time (minutes) until torrent is stopped from seeding
+		MaxInactiveSeedingTime   *int64  `json:"max_inactive_seeding_time"`   // Maximum inactive seeding time (minutes) until torrent is stopped from seeding
+		PieceSize                *int64  `json:"piece_size"`                  // Torrent piece size (bytes), -1 while the metadata is missing
+		Reannounce               *int64  `json:"reannounce"`                  // Time until the next tracker reannounce (seconds)
+		SeedingTime              *int64  `json:"seeding_time"`                // Torrent elapsed time while complete (seconds)
+		SeedingTimeLimit         *int64  `json:"seeding_time_limit"`          // Per-torrent configured seeding time limit (minutes). -1 means no limit, -2 means use global limit
+		InactiveSeedingTimeLimit *int64  `json:"inactive_seeding_time_limit"` // Per-torrent configured inactive seeding time limit (minutes). -1 means no limit, -2 means use global limit
+		SeenComplete             *int64  `json:"seen_complete"`               // Time (Unix Epoch) when this torrent was last seen complete, -1 if never
+		Size                     *int64  `json:"size"`                        // Total size (bytes) of files selected for download
+		Tags                     *string `json:"tags"`                        // Comma-concatenated tag list of the torrent
+		TimeActive               *int64  `json:"time_active"`                 // Total active time (seconds)
+		TotalSize                *int64  `json:"total_size"`                  // Total size (bytes) of all file in this torrent (including unselected ones), -1 while the metadata is missing
+		TotalWasted              *int64  `json:"total_wasted"`                // Total data wasted for torrent (bytes)
+		UploadSpeedLimit         *int64  `json:"up_limit"`                    // Torrent upload speed limit (bytes/s). 0 if unlimited.
+		Uploaded                 *int64  `json:"uploaded"`                    // Amount of data uploaded (bytes)
+		UploadedSession          *int64  `json:"uploaded_session"`            // Amount of data uploaded this session (bytes)
+		UploadSpeed              *int64  `json:"upspeed"`                     // Torrent upload speed (bytes/s)
+		// `private` is what the server sends (null when metadata is missing), `isPrivate` (documented) and `is_private` are fallbacks.
+		PrivateKey     *bool `json:"private"`
+		IsPrivateDoc   *bool `json:"isPrivate"`
+		IsPrivateSnake *bool `json:"is_private"`
+	}{
+		mask: (*mask)(tid),
+	}
+	// Unmarshall to tmp struct
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	// Adapt to golang types
+	switch {
+	case tmp.PrivateKey != nil:
+		tid.Private = Bool(*tmp.PrivateKey)
+	case tmp.IsPrivateDoc != nil || tmp.IsPrivateSnake != nil:
+		tid.Private = Bool((tmp.IsPrivateDoc != nil && *tmp.IsPrivateDoc) || (tmp.IsPrivateSnake != nil && *tmp.IsPrivateSnake))
+	}
+	tid.AddedOn = optionalTimeFromUnix(tmp.AddedOn)
+	tid.AmountLeft = optionalBitsFromBytes(tmp.AmountLeft)
+	tid.Completed = optionalBitsFromBytes(tmp.Completed)
+	tid.CompletionOn = optionalTimeFromUnix(tmp.CompletionOn)
+	tid.CreationDate = optionalTimeFromUnix(tmp.CreationDate)
+	tid.DownloadSpeedLimit = optionalSpeedFromLimit(tmp.DownloadSpeedLimit)
+	tid.DownloadSpeed = optionalSpeedFromRate(tmp.DownloadSpeed)
+	tid.Downloaded = optionalBitsFromBytes(tmp.Downloaded)
+	tid.DownloadedSession = optionalBitsFromBytes(tmp.DownloadedSession)
+	tid.ETA = optionalSecondsToDuration(tmp.ETA)
+	tid.LastActivity = optionalTimeFromUnix(tmp.LastActivity)
+	if tmp.MagnetURI != nil {
+		if tid.MagnetURI, err = url.Parse(*tmp.MagnetURI); err != nil {
+			err = fmt.Errorf("parsing magnet URI failed: %w", err)
+			return
+		}
+	}
+	tid.MaxSeedingTime = optionalMinutesToDuration(tmp.MaxSeedingTime)
+	tid.MaxInactiveSeedingTime = optionalMinutesToDuration(tmp.MaxInactiveSeedingTime)
+	tid.PieceSize = optionalBitsFromBytes(tmp.PieceSize)
+	tid.Reannounce = optionalSecondsToDuration(tmp.Reannounce)
+	tid.SeedingTime = optionalSecondsToDuration(tmp.SeedingTime)
+	tid.SeedingTimeLimit = optionalMinutesToDuration(tmp.SeedingTimeLimit)
+	tid.InactiveSeedingTimeLimit = optionalMinutesToDuration(tmp.InactiveSeedingTimeLimit)
+	tid.SeenComplete = optionalTimeFromUnix(tmp.SeenComplete)
+	tid.Size = optionalBitsFromBytes(tmp.Size)
+	if tmp.Tags != nil {
+		tags := []string{}
+		if *tmp.Tags != "" {
+			tags = strings.Split(*tmp.Tags, tagListSeparator)
+			for i := range tags {
+				tags[i] = strings.TrimSpace(tags[i])
+			}
+		}
+		tid.Tags = &tags
+	}
+	tid.TimeActive = optionalSecondsToDuration(tmp.TimeActive)
+	tid.TotalSize = optionalBitsFromBytes(tmp.TotalSize)
+	tid.TotalWasted = optionalBitsFromBytes(tmp.TotalWasted)
+	tid.UploadSpeedLimit = optionalSpeedFromLimit(tmp.UploadSpeedLimit)
+	tid.Uploaded = optionalBitsFromBytes(tmp.Uploaded)
+	tid.UploadedSession = optionalBitsFromBytes(tmp.UploadedSession)
+	tid.UploadSpeed = optionalSpeedFromRate(tmp.UploadSpeed)
+	return
+}
+
+func (tid TorrentInfosDelta) MarshalJSON() ([]byte, error) {
+	type mask TorrentInfosDelta
+	tmp := struct {
+		mask
+		// Custom marshaling
+		AddedOn                  *int64  `json:"added_on,omitempty"`                    // Time (Unix Epoch) when the torrent was added to the client
+		AmountLeft               *int64  `json:"amount_left,omitempty"`                 // Amount of data left to download (bytes)
+		Completed                *int64  `json:"completed,omitempty"`                   // Amount of transfer data completed (bytes)
+		CompletionOn             *int64  `json:"completion_on,omitempty"`               // Time (Unix Epoch) when the torrent completed, -1 if not completed
+		CreationDate             *int64  `json:"creation_date,omitempty"`               // Torrent creation date (Unix Epoch), -1 while the metadata is missing
+		DownloadSpeedLimit       *int64  `json:"dl_limit,omitempty"`                    // Torrent download speed limit (bytes/s). 0 if unlimited.
+		DownloadSpeed            *int64  `json:"dlspeed,omitempty"`                     // Torrent download speed (bytes/s)
+		Downloaded               *int64  `json:"downloaded,omitempty"`                  // Amount of data downloaded (bytes)
+		DownloadedSession        *int64  `json:"downloaded_session,omitempty"`          // Amount of data downloaded this session (bytes)
+		ETA                      *int64  `json:"eta,omitempty"`                         // Torrent ETA (seconds), 8640000 if infinite
+		LastActivity             *int64  `json:"last_activity,omitempty"`               // Last time (Unix Epoch) when a chunk was downloaded/uploaded
+		MagnetURI                *string `json:"magnet_uri,omitempty"`                  // Magnet URI corresponding to this torrent
+		MaxSeedingTime           *int64  `json:"max_seeding_time,omitempty"`            // Maximum seeding time (minutes) until torrent is stopped from seeding
+		MaxInactiveSeedingTime   *int64  `json:"max_inactive_seeding_time,omitempty"`   // Maximum inactive seeding time (minutes) until torrent is stopped from seeding
+		PieceSize                *int64  `json:"piece_size,omitempty"`                  // Torrent piece size (bytes)
+		Reannounce               *int64  `json:"reannounce,omitempty"`                  // Time until the next tracker reannounce (seconds)
+		SeedingTime              *int64  `json:"seeding_time,omitempty"`                // Torrent elapsed time while complete (seconds)
+		SeedingTimeLimit         *int64  `json:"seeding_time_limit,omitempty"`          // Per-torrent configured seeding time limit (minutes). -1 means no limit, -2 means use global limit
+		InactiveSeedingTimeLimit *int64  `json:"inactive_seeding_time_limit,omitempty"` // Per-torrent configured inactive seeding time limit (minutes). -1 means no limit, -2 means use global limit
+		SeenComplete             *int64  `json:"seen_complete,omitempty"`               // Time (Unix Epoch) when this torrent was last seen complete, -1 if never
+		Size                     *int64  `json:"size,omitempty"`                        // Total size (bytes) of files selected for download
+		Tags                     *string `json:"tags,omitempty"`                        // Comma-concatenated tag list of the torrent
+		TimeActive               *int64  `json:"time_active,omitempty"`                 // Total active time (seconds)
+		TotalSize                *int64  `json:"total_size,omitempty"`                  // Total size (bytes) of all file in this torrent (including unselected ones)
+		TotalWasted              *int64  `json:"total_wasted,omitempty"`                // Total data wasted for torrent (bytes)
+		UploadSpeedLimit         *int64  `json:"up_limit,omitempty"`                    // Torrent upload speed limit (bytes/s). 0 if unlimited.
+		Uploaded                 *int64  `json:"uploaded,omitempty"`                    // Amount of data uploaded (bytes)
+		UploadedSession          *int64  `json:"uploaded_session,omitempty"`            // Amount of data uploaded this session (bytes)
+		UploadSpeed              *int64  `json:"upspeed,omitempty"`                     // Torrent upload speed (bytes/s)
+		// Marshal `private` to match the wire format used by qBittorrent v5+.
+		Private *bool `json:"private,omitempty"`
+	}{
+		mask:                     mask(tid),
+		AddedOn:                  optionalTimeToUnix(tid.AddedOn, timeNeverWireValue),
+		AmountLeft:               optionalBitsToBytes(tid.AmountLeft),
+		Completed:                optionalBitsToBytes(tid.Completed),
+		CompletionOn:             optionalTimeToUnix(tid.CompletionOn, timeNeverWireValue),
+		CreationDate:             optionalTimeToUnix(tid.CreationDate, timeNeverWireValue),
+		DownloadSpeedLimit:       optionalSpeedToLimit(tid.DownloadSpeedLimit, 0),
+		DownloadSpeed:            optionalSpeedToRate(tid.DownloadSpeed),
+		Downloaded:               optionalBitsToBytes(tid.Downloaded),
+		DownloadedSession:        optionalBitsToBytes(tid.DownloadedSession),
+		ETA:                      optionalDurationToSeconds(tid.ETA),
+		LastActivity:             optionalTimeToUnix(tid.LastActivity, timeNeverWireValue),
+		MaxSeedingTime:           optionalDurationToMinutes(tid.MaxSeedingTime),
+		MaxInactiveSeedingTime:   optionalDurationToMinutes(tid.MaxInactiveSeedingTime),
+		PieceSize:                optionalBitsToBytes(tid.PieceSize),
+		Reannounce:               optionalDurationToSeconds(tid.Reannounce),
+		SeedingTime:              optionalDurationToSeconds(tid.SeedingTime),
+		SeedingTimeLimit:         optionalDurationToMinutes(tid.SeedingTimeLimit),
+		InactiveSeedingTimeLimit: optionalDurationToMinutes(tid.InactiveSeedingTimeLimit),
+		SeenComplete:             optionalTimeToUnix(tid.SeenComplete, timeNeverWireValue),
+		Size:                     optionalBitsToBytes(tid.Size),
+		TimeActive:               optionalDurationToSeconds(tid.TimeActive),
+		TotalSize:                optionalBitsToBytes(tid.TotalSize),
+		TotalWasted:              optionalBitsToBytes(tid.TotalWasted),
+		UploadSpeedLimit:         optionalSpeedToLimit(tid.UploadSpeedLimit, 0),
+		Uploaded:                 optionalBitsToBytes(tid.Uploaded),
+		UploadedSession:          optionalBitsToBytes(tid.UploadedSession),
+		UploadSpeed:              optionalSpeedToRate(tid.UploadSpeed),
+		Private:                  tid.Private,
+	}
+	if tid.MagnetURI != nil {
+		tmp.MagnetURI = String(tid.MagnetURI.String())
+	}
+	if tid.Tags != nil {
+		tmp.Tags = String(strings.Join(*tid.Tags, tagListSeparator))
+	}
+	return json.Marshal(tmp)
+}
+
+// ApplyTo copies the fields present in the delta to torrent.
+func (tid TorrentInfosDelta) ApplyTo(torrent *TorrentInfos) {
+	if tid.AddedOn != nil {
+		torrent.AddedOn = *tid.AddedOn
+	}
+	if tid.AmountLeft != nil {
+		torrent.AmountLeft = *tid.AmountLeft
+	}
+	if tid.AutoTMM != nil {
+		torrent.AutoTMM = *tid.AutoTMM
+	}
+	if tid.Availability != nil {
+		torrent.Availability = *tid.Availability
+	}
+	if tid.Category != nil {
+		torrent.Category = *tid.Category
+	}
+	if tid.Comment != nil {
+		torrent.Comment = *tid.Comment
+	}
+	if tid.Completed != nil {
+		torrent.Completed = *tid.Completed
+	}
+	if tid.CompletionOn != nil {
+		torrent.CompletionOn = *tid.CompletionOn
+	}
+	if tid.ConnectionsCount != nil {
+		torrent.ConnectionsCount = *tid.ConnectionsCount
+	}
+	if tid.ConnectionsLimit != nil {
+		torrent.ConnectionsLimit = *tid.ConnectionsLimit
+	}
+	if tid.ContentPath != nil {
+		torrent.ContentPath = *tid.ContentPath
+	}
+	if tid.CreatedBy != nil {
+		torrent.CreatedBy = *tid.CreatedBy
+	}
+	if tid.CreationDate != nil {
+		torrent.CreationDate = *tid.CreationDate
+	}
+	if tid.DownloadPath != nil {
+		torrent.DownloadPath = *tid.DownloadPath
+	}
+	if tid.DownloadSpeedLimit != nil {
+		torrent.DownloadSpeedLimit = *tid.DownloadSpeedLimit
+	}
+	if tid.DownloadSpeed != nil {
+		torrent.DownloadSpeed = *tid.DownloadSpeed
+	}
+	if tid.Downloaded != nil {
+		torrent.Downloaded = *tid.Downloaded
+	}
+	if tid.DownloadedSession != nil {
+		torrent.DownloadedSession = *tid.DownloadedSession
+	}
+	if tid.ETA != nil {
+		torrent.ETA = *tid.ETA
+	}
+	if tid.Files != nil {
+		torrent.Files = slices.Clone(*tid.Files)
+	}
+	if tid.FirstLastPiecePrio != nil {
+		torrent.FirstLastPiecePrio = *tid.FirstLastPiecePrio
+	}
+	if tid.ForceStart != nil {
+		torrent.ForceStart = *tid.ForceStart
+	}
+	if tid.HasMetadata != nil {
+		torrent.HasMetadata = *tid.HasMetadata
+	}
+	if tid.HasTrackerWarning != nil {
+		torrent.HasTrackerWarning = *tid.HasTrackerWarning
+	}
+	if tid.HasTrackerError != nil {
+		torrent.HasTrackerError = *tid.HasTrackerError
+	}
+	if tid.HasOtherAnnounceError != nil {
+		torrent.HasOtherAnnounceError = *tid.HasOtherAnnounceError
+	}
+	if tid.Hash != nil {
+		torrent.Hash = *tid.Hash
+	}
+	if tid.InfohashV1 != nil {
+		torrent.InfohashV1 = *tid.InfohashV1
+	}
+	if tid.InfohashV2 != nil {
+		torrent.InfohashV2 = *tid.InfohashV2
+	}
+	if tid.Private != nil {
+		torrent.Private = *tid.Private
+	}
+	if tid.LastActivity != nil {
+		torrent.LastActivity = *tid.LastActivity
+	}
+	if tid.MagnetURI != nil {
+		torrent.MagnetURI = tid.MagnetURI
+	}
+	if tid.MaxRatio != nil {
+		torrent.MaxRatio = *tid.MaxRatio
+	}
+	if tid.MaxSeedingTime != nil {
+		torrent.MaxSeedingTime = *tid.MaxSeedingTime
+	}
+	if tid.MaxInactiveSeedingTime != nil {
+		torrent.MaxInactiveSeedingTime = *tid.MaxInactiveSeedingTime
+	}
+	if tid.Name != nil {
+		torrent.Name = *tid.Name
+	}
+	if tid.NumComplete != nil {
+		torrent.NumComplete = *tid.NumComplete
+	}
+	if tid.NumIncomplete != nil {
+		torrent.NumIncomplete = *tid.NumIncomplete
+	}
+	if tid.NumLeechs != nil {
+		torrent.NumLeechs = *tid.NumLeechs
+	}
+	if tid.NumSeeds != nil {
+		torrent.NumSeeds = *tid.NumSeeds
+	}
+	if tid.PieceSize != nil {
+		torrent.PieceSize = *tid.PieceSize
+	}
+	if tid.PiecesHave != nil {
+		torrent.PiecesHave = *tid.PiecesHave
+	}
+	if tid.PiecesNum != nil {
+		torrent.PiecesNum = *tid.PiecesNum
+	}
+	if tid.Popularity != nil {
+		torrent.Popularity = *tid.Popularity
+	}
+	if tid.Priority != nil {
+		torrent.Priority = *tid.Priority
+	}
+	if tid.Progress != nil {
+		torrent.Progress = *tid.Progress
+	}
+	if tid.Ratio != nil {
+		torrent.Ratio = *tid.Ratio
+	}
+	if tid.RatioLimit != nil {
+		torrent.RatioLimit = *tid.RatioLimit
+	}
+	if tid.Reannounce != nil {
+		torrent.Reannounce = *tid.Reannounce
+	}
+	if tid.RootPath != nil {
+		torrent.RootPath = *tid.RootPath
+	}
+	if tid.SavePath != nil {
+		torrent.SavePath = *tid.SavePath
+	}
+	if tid.SeedingTime != nil {
+		torrent.SeedingTime = *tid.SeedingTime
+	}
+	if tid.SeedingTimeLimit != nil {
+		torrent.SeedingTimeLimit = *tid.SeedingTimeLimit
+	}
+	if tid.InactiveSeedingTimeLimit != nil {
+		torrent.InactiveSeedingTimeLimit = *tid.InactiveSeedingTimeLimit
+	}
+	if tid.SeenComplete != nil {
+		torrent.SeenComplete = *tid.SeenComplete
+	}
+	if tid.SequentialDownload != nil {
+		torrent.SequentialDownload = *tid.SequentialDownload
+	}
+	if tid.ShareLimitAction != nil {
+		torrent.ShareLimitAction = *tid.ShareLimitAction
+	}
+	if tid.ShareLimitsMode != nil {
+		torrent.ShareLimitsMode = *tid.ShareLimitsMode
+	}
+	if tid.Size != nil {
+		torrent.Size = *tid.Size
+	}
+	if tid.State != nil {
+		torrent.State = *tid.State
+	}
+	if tid.SuperSeeding != nil {
+		torrent.SuperSeeding = *tid.SuperSeeding
+	}
+	if tid.Tags != nil {
+		torrent.Tags = slices.Clone(*tid.Tags)
+	}
+	if tid.TimeActive != nil {
+		torrent.TimeActive = *tid.TimeActive
+	}
+	if tid.TotalSize != nil {
+		torrent.TotalSize = *tid.TotalSize
+	}
+	if tid.TotalWasted != nil {
+		torrent.TotalWasted = *tid.TotalWasted
+	}
+	if tid.Tracker != nil {
+		torrent.Tracker = *tid.Tracker
+	}
+	if tid.Trackers != nil {
+		torrent.Trackers = slices.Clone(*tid.Trackers)
+	}
+	if tid.TrackersCount != nil {
+		torrent.TrackersCount = *tid.TrackersCount
+	}
+	if tid.UploadSpeedLimit != nil {
+		torrent.UploadSpeedLimit = *tid.UploadSpeedLimit
+	}
+	if tid.Uploaded != nil {
+		torrent.Uploaded = *tid.Uploaded
+	}
+	if tid.UploadedSession != nil {
+		torrent.UploadedSession = *tid.UploadedSession
+	}
+	if tid.UploadSpeed != nil {
+		torrent.UploadSpeed = *tid.UploadSpeed
+	}
+}
+
+// delta returns a TorrentInfosDelta with every field of ti set (used to encode the full value), except
+// Files and Trackers which stay nil (key absent) when ti does not carry them.
+func (ti TorrentInfos) delta() (delta TorrentInfosDelta) {
+	delta = TorrentInfosDelta{
+		AddedOn:                  &ti.AddedOn,
+		AmountLeft:               &ti.AmountLeft,
+		AutoTMM:                  &ti.AutoTMM,
+		Availability:             &ti.Availability,
+		Category:                 &ti.Category,
+		Comment:                  &ti.Comment,
+		Completed:                &ti.Completed,
+		CompletionOn:             &ti.CompletionOn,
+		ConnectionsCount:         &ti.ConnectionsCount,
+		ConnectionsLimit:         &ti.ConnectionsLimit,
+		ContentPath:              &ti.ContentPath,
+		CreatedBy:                &ti.CreatedBy,
+		CreationDate:             &ti.CreationDate,
+		DownloadPath:             &ti.DownloadPath,
+		DownloadSpeedLimit:       &ti.DownloadSpeedLimit,
+		DownloadSpeed:            &ti.DownloadSpeed,
+		Downloaded:               &ti.Downloaded,
+		DownloadedSession:        &ti.DownloadedSession,
+		ETA:                      &ti.ETA,
+		FirstLastPiecePrio:       &ti.FirstLastPiecePrio,
+		ForceStart:               &ti.ForceStart,
+		HasMetadata:              &ti.HasMetadata,
+		HasTrackerWarning:        &ti.HasTrackerWarning,
+		HasTrackerError:          &ti.HasTrackerError,
+		HasOtherAnnounceError:    &ti.HasOtherAnnounceError,
+		Hash:                     &ti.Hash,
+		InfohashV1:               &ti.InfohashV1,
+		InfohashV2:               &ti.InfohashV2,
+		Private:                  &ti.Private,
+		LastActivity:             &ti.LastActivity,
+		MagnetURI:                ti.MagnetURI,
+		MaxRatio:                 &ti.MaxRatio,
+		MaxSeedingTime:           &ti.MaxSeedingTime,
+		MaxInactiveSeedingTime:   &ti.MaxInactiveSeedingTime,
+		Name:                     &ti.Name,
+		NumComplete:              &ti.NumComplete,
+		NumIncomplete:            &ti.NumIncomplete,
+		NumLeechs:                &ti.NumLeechs,
+		NumSeeds:                 &ti.NumSeeds,
+		PieceSize:                &ti.PieceSize,
+		PiecesHave:               &ti.PiecesHave,
+		PiecesNum:                &ti.PiecesNum,
+		Popularity:               &ti.Popularity,
+		Priority:                 &ti.Priority,
+		Progress:                 &ti.Progress,
+		Ratio:                    &ti.Ratio,
+		RatioLimit:               &ti.RatioLimit,
+		Reannounce:               &ti.Reannounce,
+		RootPath:                 &ti.RootPath,
+		SavePath:                 &ti.SavePath,
+		SeedingTime:              &ti.SeedingTime,
+		SeedingTimeLimit:         &ti.SeedingTimeLimit,
+		InactiveSeedingTimeLimit: &ti.InactiveSeedingTimeLimit,
+		SeenComplete:             &ti.SeenComplete,
+		SequentialDownload:       &ti.SequentialDownload,
+		ShareLimitAction:         &ti.ShareLimitAction,
+		ShareLimitsMode:          &ti.ShareLimitsMode,
+		Size:                     &ti.Size,
+		State:                    &ti.State,
+		SuperSeeding:             &ti.SuperSeeding,
+		Tags:                     &ti.Tags,
+		TimeActive:               &ti.TimeActive,
+		TotalSize:                &ti.TotalSize,
+		TotalWasted:              &ti.TotalWasted,
+		Tracker:                  &ti.Tracker,
+		TrackersCount:            &ti.TrackersCount,
+		UploadSpeedLimit:         &ti.UploadSpeedLimit,
+		Uploaded:                 &ti.Uploaded,
+		UploadedSession:          &ti.UploadedSession,
+		UploadSpeed:              &ti.UploadSpeed,
+	}
+	if ti.Files != nil {
+		delta.Files = &ti.Files
+	}
+	if ti.Trackers != nil {
+		delta.Trackers = &ti.Trackers
+	}
+	return
+}
+
+/*
+	Category delta
+*/
+
+// CategoryDownloadPath is the download path setting of a category in a CategoryDelta.
+type CategoryDownloadPath struct {
+	Enabled *bool  // nil means "follow the global setting", false means disabled, true means Path is used
+	Path    string // Folder used while the torrents of the category are incomplete (only meaningful when Enabled is true)
+}
+
+// CategoryDelta is a partial Category as sent by sync/maindata: nil fields were not sent (unchanged).
+// Its JSON decoding is the only place where the category wire values are converted (Category decodes
+// through it). The server does not send `name` for a changed category: the name is the key of
+// MainDataDelta.Categories.
+type CategoryDelta struct {
+	Name     *string `json:"name,omitempty"`     // Category name
+	SavePath *string `json:"savePath,omitempty"` // Category save path
+	// undocumented
+	DownloadPath *CategoryDownloadPath `json:"-"` // Download path setting (`download_path` on the wire: null, false or the path). qBittorrent ≤ 5.1 omits the key instead of sending null, so a category switching back to the global setting is not reported by those servers.
+	// undocumented
+	RatioLimit *float64 `json:"ratio_limit,omitempty"` // Category share ratio limit (qBittorrent ≥ 5.2)
+	// undocumented
+	SeedingTimeLimit *time.Duration `json:"-"` // Category seeding time limit (qBittorrent ≥ 5.2, minutes on the wire)
+	// undocumented
+	InactiveSeedingTimeLimit *time.Duration `json:"-"` // Category inactive seeding time limit (qBittorrent ≥ 5.2, minutes on the wire)
+	// undocumented
+	ShareLimitAction *ShareLimitAction `json:"share_limit_action,omitempty"` // Action taken when a share limit is reached (qBittorrent ≥ 5.2)
+	// undocumented
+	ShareLimitsMode *ShareLimitsMode `json:"share_limits_mode,omitempty"` // How the share limits combine (qBittorrent ≥ 5.3)
+}
+
+func (cd *CategoryDelta) UnmarshalJSON(data []byte) (err error) {
+	type mask CategoryDelta
+	tmp := struct {
+		*mask
+		// Custom unmarshaling
+		DownloadPath             optionalJSONValue `json:"download_path"`               // null (global setting), false (disabled) or the path (enabled)
+		SeedingTimeLimit         *int64            `json:"seeding_time_limit"`          // Category seeding time limit (minutes), -2 when using the global limit
+		InactiveSeedingTimeLimit *int64            `json:"inactive_seeding_time_limit"` // Category inactive seeding time limit (minutes), -2 when using the global limit
+	}{
+		mask: (*mask)(cd),
+	}
+	// Unmarshall to tmp struct
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	// Adapt to golang types
+	if tmp.DownloadPath.present {
+		switch downloadPath := tmp.DownloadPath.value.(type) {
+		case nil:
+			cd.DownloadPath = &CategoryDownloadPath{}
+		case bool:
+			cd.DownloadPath = &CategoryDownloadPath{Enabled: Bool(downloadPath)}
+		case string:
+			cd.DownloadPath = &CategoryDownloadPath{Enabled: Bool(true), Path: downloadPath}
+		default:
+			err = fmt.Errorf("unexpected download_path value %v (%T)", downloadPath, downloadPath)
+			return
+		}
+	}
+	cd.SeedingTimeLimit = optionalMinutesToDuration(tmp.SeedingTimeLimit)
+	cd.InactiveSeedingTimeLimit = optionalMinutesToDuration(tmp.InactiveSeedingTimeLimit)
+	return
+}
+
+func (cd CategoryDelta) MarshalJSON() ([]byte, error) {
+	type mask CategoryDelta
+	tmp := struct {
+		mask
+		// Custom marshaling
+		DownloadPath             *any   `json:"download_path,omitempty"`               // null (global setting), false (disabled) or the path (enabled)
+		SeedingTimeLimit         *int64 `json:"seeding_time_limit,omitempty"`          // Category seeding time limit (minutes)
+		InactiveSeedingTimeLimit *int64 `json:"inactive_seeding_time_limit,omitempty"` // Category inactive seeding time limit (minutes)
+	}{
+		mask:                     mask(cd),
+		SeedingTimeLimit:         optionalDurationToMinutes(cd.SeedingTimeLimit),
+		InactiveSeedingTimeLimit: optionalDurationToMinutes(cd.InactiveSeedingTimeLimit),
+	}
+	if cd.DownloadPath != nil {
+		var downloadPath any // null: global setting
+		if cd.DownloadPath.Enabled != nil {
+			if *cd.DownloadPath.Enabled {
+				downloadPath = cd.DownloadPath.Path
+			} else {
+				downloadPath = false
+			}
+		}
+		tmp.DownloadPath = &downloadPath
+	}
+	return json.Marshal(tmp)
+}
+
+// ApplyTo copies the fields present in the delta to category.
+func (cd CategoryDelta) ApplyTo(category *Category) {
+	if cd.Name != nil {
+		category.Name = *cd.Name
+	}
+	if cd.SavePath != nil {
+		category.SavePath = *cd.SavePath
+	}
+	if cd.DownloadPath != nil {
+		category.DownloadPathEnabled = nil
+		if cd.DownloadPath.Enabled != nil {
+			category.DownloadPathEnabled = Bool(*cd.DownloadPath.Enabled)
+		}
+		category.DownloadPath = cd.DownloadPath.Path
+	}
+	if cd.RatioLimit != nil {
+		category.RatioLimit = *cd.RatioLimit
+	}
+	if cd.SeedingTimeLimit != nil {
+		category.SeedingTimeLimit = *cd.SeedingTimeLimit
+	}
+	if cd.InactiveSeedingTimeLimit != nil {
+		category.InactiveSeedingTimeLimit = *cd.InactiveSeedingTimeLimit
+	}
+	if cd.ShareLimitAction != nil {
+		category.ShareLimitAction = *cd.ShareLimitAction
+	}
+	if cd.ShareLimitsMode != nil {
+		category.ShareLimitsMode = *cd.ShareLimitsMode
+	}
+}
+
+// delta returns a CategoryDelta with every field of cat set (used to encode the full value).
+func (cat Category) delta() CategoryDelta {
+	downloadPath := CategoryDownloadPath{Path: cat.DownloadPath}
+	if cat.DownloadPathEnabled != nil {
+		downloadPath.Enabled = Bool(*cat.DownloadPathEnabled)
+	}
+	return CategoryDelta{
+		Name:                     &cat.Name,
+		SavePath:                 &cat.SavePath,
+		DownloadPath:             &downloadPath,
+		RatioLimit:               &cat.RatioLimit,
+		SeedingTimeLimit:         &cat.SeedingTimeLimit,
+		InactiveSeedingTimeLimit: &cat.InactiveSeedingTimeLimit,
+		ShareLimitAction:         &cat.ShareLimitAction,
+		ShareLimitsMode:          &cat.ShareLimitsMode,
+	}
+}
+
+/*
+	Get torrent peers data
+*/
+
+// GetTorrentPeersData returns the peers of a torrent changed since the response identified by rid
+// (0 requests a full update). With rid > 0 only what changed is sent: absent keys are nil in the
+// returned delta. Use a TorrentPeers value and SyncTorrentPeers (or TorrentPeers.Apply) to maintain
+// the merged state.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
-func (c *Client) GetTorrentPeersData(ctx context.Context, hash string, rid int) (data SyncTorrentPeersData, err error) {
+func (c *Client) GetTorrentPeersData(ctx context.Context, hash string, rid int) (delta TorrentPeersDelta, err error) {
 	req, err := c.requestBuild(ctx, "GET", syncAPIName, "torrentPeers", map[string]string{
 		"hash": hash,
 		"rid":  strconv.Itoa(rid),
@@ -86,8 +1283,287 @@ func (c *Client) GetTorrentPeersData(ctx context.Context, hash string, rid int) 
 		err = fmt.Errorf("building request failed: %w", err)
 		return
 	}
-	if err = c.requestExecute(req, &data, true); err != nil {
+	if err = c.requestExecute(req, &delta, true); err != nil {
 		err = fmt.Errorf("executing request failed: %w", err)
 	}
 	return
+}
+
+// SyncTorrentPeers fetches the peers changes of the torrent state.Hash since the last response applied
+// to state and applies them (one call per poll). The delta is returned as well. state is left untouched
+// on error.
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
+func (c *Client) SyncTorrentPeers(ctx context.Context, state *TorrentPeers) (delta TorrentPeersDelta, err error) {
+	if state == nil {
+		err = errors.New("state can not be nil")
+		return
+	}
+	if state.Hash == "" {
+		err = errors.New("state hash can not be empty")
+		return
+	}
+	if delta, err = c.GetTorrentPeersData(ctx, state.Hash, state.RID); err != nil {
+		err = fmt.Errorf("getting torrent peers data failed: %w", err)
+		return
+	}
+	state.Apply(delta)
+	return
+}
+
+// TorrentPeersDelta is a sync/torrentPeers response. When FullUpdate is false only the changes since the
+// previous response are present: nil pointers (and nil maps or slices) mean "unchanged".
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
+type TorrentPeersDelta struct {
+	RID        int  `json:"rid"`                   // Response ID, to send back for the next request
+	FullUpdate bool `json:"full_update,omitempty"` // Whether the response contains all the data or partial data
+	// undocumented
+	ShowFlags    *bool                       `json:"show_flags,omitempty"`    // True if the peer countries are resolved (Country and CountryCode are then filled)
+	Peers        map[string]TorrentPeerDelta `json:"peers,omitempty"`         // Property: peer address ("ip:port", or the I2P destination), value: peer (new peers are complete, changed ones only carry the changed keys)
+	PeersRemoved []string                    `json:"peers_removed,omitempty"` // List of the peers removed since last request
+}
+
+// TorrentPeers is the state maintained from successive sync/torrentPeers responses (see SyncTorrentPeers).
+// Set Hash; the rest of the zero value is ready to use (the first call gets a full update).
+type TorrentPeers struct {
+	Hash      string                 // Hash of the torrent (set it before the first call)
+	RID       int                    // ID of the last response applied
+	ShowFlags bool                   // True if the peer countries are resolved
+	Peers     map[string]TorrentPeer // Peers by address ("ip:port", or the I2P destination)
+}
+
+// Apply merges a sync/torrentPeers response into the state: a full update replaces every peer, a partial
+// update only overwrites the keys present in the delta and drops the removed peers.
+func (tp *TorrentPeers) Apply(delta TorrentPeersDelta) {
+	if delta.FullUpdate {
+		tp.Peers = nil
+		tp.ShowFlags = false
+	}
+	tp.RID = delta.RID
+	if delta.ShowFlags != nil {
+		tp.ShowFlags = *delta.ShowFlags
+	}
+	if tp.Peers == nil {
+		tp.Peers = make(map[string]TorrentPeer, len(delta.Peers))
+	}
+	for address, peerDelta := range delta.Peers {
+		peer := tp.Peers[address] // zero value for a new peer (the server sends it complete)
+		peerDelta.ApplyTo(&peer)
+		tp.Peers[address] = peer
+	}
+	for _, address := range delta.PeersRemoved {
+		delete(tp.Peers, address)
+	}
+}
+
+// TorrentPeer represents a peer of a torrent.
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
+type TorrentPeer struct {
+	Client string `json:"client"` // Client name and version (from the extension handshake)
+	// undocumented
+	PeerIDClient  string      `json:"peer_id_client"` // Client name and version deduced from the peer ID
+	Connection    string      `json:"connection"`     // Connection type (e.g. BT, μTP, Web)
+	Country       string      `json:"country"`        // Country name (empty unless ShowFlags)
+	CountryCode   string      `json:"country_code"`   // Lower case ISO 3166-1 alpha-2 country code (empty unless ShowFlags)
+	DownloadSpeed Speed       `json:"-"`              // Payload download speed from the peer
+	Downloaded    cunits.Bits `json:"-"`              // Data downloaded from the peer
+	Files         []string    `json:"-"`              // Files of the piece being downloaded from the peer (newline-separated on the wire, absent while the metadata is missing)
+	Flags         string      `json:"flags"`          // Peer flags (space-separated one letter codes, see FlagsDesc)
+	FlagsDesc     string      `json:"flags_desc"`     // Description of the flags (newline-separated)
+	IP            string      `json:"ip"`             // Peer IP address (empty for I2P peers)
+	Port          int         `json:"port"`           // Peer port (0 for I2P peers)
+	Progress      float64     `json:"progress"`       // Peer progress (percentage/100)
+	Relevance     float64     `json:"relevance"`      // Share of the pieces the peer has that we miss (percentage/100)
+	UploadSpeed   Speed       `json:"-"`              // Payload upload speed to the peer
+	Uploaded      cunits.Bits `json:"-"`              // Data uploaded to the peer
+	// undocumented
+	HostName string `json:"host_name"` // Peer host name, empty unless host name resolution is enabled (qBittorrent ≥ 5.2)
+	// undocumented
+	I2PDest string `json:"i2p_dest"` // I2P destination, only for I2P peers (qBittorrent ≥ 5.2)
+	// undocumented
+	Contribution float64 `json:"contribution"` // Data uploaded to the peer relative to its progress (qBittorrent ≥ 5.3)
+}
+
+func (tp *TorrentPeer) UnmarshalJSON(data []byte) (err error) {
+	var delta TorrentPeerDelta
+	if err = json.Unmarshal(data, &delta); err != nil {
+		return
+	}
+	*tp = TorrentPeer{}
+	delta.ApplyTo(tp)
+	return
+}
+
+func (tp TorrentPeer) MarshalJSON() ([]byte, error) {
+	return json.Marshal(tp.delta())
+}
+
+// delta returns a TorrentPeerDelta with every field set (used to encode the full value).
+func (tp TorrentPeer) delta() TorrentPeerDelta {
+	return TorrentPeerDelta{
+		Client:        &tp.Client,
+		PeerIDClient:  &tp.PeerIDClient,
+		Connection:    &tp.Connection,
+		Country:       &tp.Country,
+		CountryCode:   &tp.CountryCode,
+		DownloadSpeed: &tp.DownloadSpeed,
+		Downloaded:    &tp.Downloaded,
+		Files:         &tp.Files,
+		Flags:         &tp.Flags,
+		FlagsDesc:     &tp.FlagsDesc,
+		IP:            &tp.IP,
+		Port:          &tp.Port,
+		Progress:      &tp.Progress,
+		Relevance:     &tp.Relevance,
+		UploadSpeed:   &tp.UploadSpeed,
+		Uploaded:      &tp.Uploaded,
+		HostName:      &tp.HostName,
+		I2PDest:       &tp.I2PDest,
+		Contribution:  &tp.Contribution,
+	}
+}
+
+// TorrentPeerDelta is a partial TorrentPeer: nil fields were not sent (unchanged). Its JSON decoding is
+// the only place where the peer wire values are converted (TorrentPeer decodes through it).
+// qBittorrent ≥ 5.3 sends null for Country and CountryCode when the countries are not resolved: they
+// decode as nil, like absent keys.
+type TorrentPeerDelta struct {
+	Client *string `json:"client,omitempty"` // Client name and version
+	// undocumented
+	PeerIDClient  *string      `json:"peer_id_client,omitempty"` // Client name and version deduced from the peer ID
+	Connection    *string      `json:"connection,omitempty"`     // Connection type
+	Country       *string      `json:"country,omitempty"`        // Country name
+	CountryCode   *string      `json:"country_code,omitempty"`   // Lower case country code
+	DownloadSpeed *Speed       `json:"-"`                        // Payload download speed from the peer
+	Downloaded    *cunits.Bits `json:"-"`                        // Data downloaded from the peer
+	Files         *[]string    `json:"-"`                        // Files of the piece being downloaded from the peer
+	Flags         *string      `json:"flags,omitempty"`          // Peer flags
+	FlagsDesc     *string      `json:"flags_desc,omitempty"`     // Description of the flags
+	IP            *string      `json:"ip,omitempty"`             // Peer IP address
+	Port          *int         `json:"port,omitempty"`           // Peer port
+	Progress      *float64     `json:"progress,omitempty"`       // Peer progress (percentage/100)
+	Relevance     *float64     `json:"relevance,omitempty"`      // Peer relevance (percentage/100)
+	UploadSpeed   *Speed       `json:"-"`                        // Payload upload speed to the peer
+	Uploaded      *cunits.Bits `json:"-"`                        // Data uploaded to the peer
+	// undocumented
+	HostName *string `json:"host_name,omitempty"` // Peer host name (qBittorrent ≥ 5.2)
+	// undocumented
+	I2PDest *string `json:"i2p_dest,omitempty"` // I2P destination (qBittorrent ≥ 5.2)
+	// undocumented
+	Contribution *float64 `json:"contribution,omitempty"` // Data uploaded to the peer relative to its progress (qBittorrent ≥ 5.3)
+}
+
+func (tpd *TorrentPeerDelta) UnmarshalJSON(data []byte) (err error) {
+	type mask TorrentPeerDelta
+	tmp := struct {
+		*mask
+		// Custom unmarshaling
+		DownloadSpeed *int64  `json:"dl_speed"`   // Payload download speed (bytes/s)
+		Downloaded    *int64  `json:"downloaded"` // Data downloaded (bytes)
+		Files         *string `json:"files"`      // Newline-separated files
+		UploadSpeed   *int64  `json:"up_speed"`   // Payload upload speed (bytes/s)
+		Uploaded      *int64  `json:"uploaded"`   // Data uploaded (bytes)
+	}{
+		mask: (*mask)(tpd),
+	}
+	// Unmarshall to tmp struct
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	// Adapt to golang types
+	tpd.DownloadSpeed = optionalSpeedFromRate(tmp.DownloadSpeed)
+	tpd.Downloaded = optionalBitsFromBytes(tmp.Downloaded)
+	if tmp.Files != nil {
+		files := []string{}
+		if *tmp.Files != "" {
+			files = strings.Split(*tmp.Files, peerFilesSeparator)
+		}
+		tpd.Files = &files
+	}
+	tpd.UploadSpeed = optionalSpeedFromRate(tmp.UploadSpeed)
+	tpd.Uploaded = optionalBitsFromBytes(tmp.Uploaded)
+	return
+}
+
+func (tpd TorrentPeerDelta) MarshalJSON() ([]byte, error) {
+	type mask TorrentPeerDelta
+	tmp := struct {
+		mask
+		// Custom marshaling
+		DownloadSpeed *int64  `json:"dl_speed,omitempty"`   // Payload download speed (bytes/s)
+		Downloaded    *int64  `json:"downloaded,omitempty"` // Data downloaded (bytes)
+		Files         *string `json:"files,omitempty"`      // Newline-separated files
+		UploadSpeed   *int64  `json:"up_speed,omitempty"`   // Payload upload speed (bytes/s)
+		Uploaded      *int64  `json:"uploaded,omitempty"`   // Data uploaded (bytes)
+	}{
+		mask:          mask(tpd),
+		DownloadSpeed: optionalSpeedToRate(tpd.DownloadSpeed),
+		Downloaded:    optionalBitsToBytes(tpd.Downloaded),
+		UploadSpeed:   optionalSpeedToRate(tpd.UploadSpeed),
+		Uploaded:      optionalBitsToBytes(tpd.Uploaded),
+	}
+	if tpd.Files != nil {
+		tmp.Files = String(strings.Join(*tpd.Files, peerFilesSeparator))
+	}
+	return json.Marshal(tmp)
+}
+
+// ApplyTo copies the fields present in the delta to peer.
+func (tpd TorrentPeerDelta) ApplyTo(peer *TorrentPeer) {
+	if tpd.Client != nil {
+		peer.Client = *tpd.Client
+	}
+	if tpd.PeerIDClient != nil {
+		peer.PeerIDClient = *tpd.PeerIDClient
+	}
+	if tpd.Connection != nil {
+		peer.Connection = *tpd.Connection
+	}
+	if tpd.Country != nil {
+		peer.Country = *tpd.Country
+	}
+	if tpd.CountryCode != nil {
+		peer.CountryCode = *tpd.CountryCode
+	}
+	if tpd.DownloadSpeed != nil {
+		peer.DownloadSpeed = *tpd.DownloadSpeed
+	}
+	if tpd.Downloaded != nil {
+		peer.Downloaded = *tpd.Downloaded
+	}
+	if tpd.Files != nil {
+		peer.Files = slices.Clone(*tpd.Files)
+	}
+	if tpd.Flags != nil {
+		peer.Flags = *tpd.Flags
+	}
+	if tpd.FlagsDesc != nil {
+		peer.FlagsDesc = *tpd.FlagsDesc
+	}
+	if tpd.IP != nil {
+		peer.IP = *tpd.IP
+	}
+	if tpd.Port != nil {
+		peer.Port = *tpd.Port
+	}
+	if tpd.Progress != nil {
+		peer.Progress = *tpd.Progress
+	}
+	if tpd.Relevance != nil {
+		peer.Relevance = *tpd.Relevance
+	}
+	if tpd.UploadSpeed != nil {
+		peer.UploadSpeed = *tpd.UploadSpeed
+	}
+	if tpd.Uploaded != nil {
+		peer.Uploaded = *tpd.Uploaded
+	}
+	if tpd.HostName != nil {
+		peer.HostName = *tpd.HostName
+	}
+	if tpd.I2PDest != nil {
+		peer.I2PDest = *tpd.I2PDest
+	}
+	if tpd.Contribution != nil {
+		peer.Contribution = *tpd.Contribution
+	}
 }

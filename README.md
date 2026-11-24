@@ -100,13 +100,15 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	err = client.AddNewTorrents(context.TODO(), files, []*url.URL{trURL}, &qbtapi.AddNewTorrentsOptions{
-		Paused: qbtapi.Bool(true),
+	result, err := client.AddNewTorrents(context.TODO(), files, []*url.URL{trURL}, &qbtapi.AddNewTorrentsOptions{
+		Stopped:       qbtapi.Bool(true),
+		ContentLayout: qbtapi.ContentLayoutSubfolder.Ptr(),
 	})
 	if err != nil {
 		panic(err)
 	}
-	fmt.Println("torrents added")
+	// the summary is only filled by qBittorrent >= 5.2 (older servers stay at zero values)
+	fmt.Printf("torrents added: %d added, %d pending, %d failed\n", result.SuccessCount, result.PendingCount, result.FailureCount)
 	time.Sleep(3 * time.Second)
 
 	// List all torrents for deletion
@@ -139,6 +141,42 @@ prefs := qbtapi.ApplicationPreferences{
 }
 ```
 
+## Share limits
+
+A zero `qbtapi.ShareLimits` means "limits of 0" (the limit action triggers immediately). Start from `qbtapi.GlobalShareLimits` and override what you need; the `No*Limit` / `Global*Limit` constants express "no limit" and "use the global limit":
+
+```go
+limits := qbtapi.GlobalShareLimits
+limits.RatioLimit = 2
+limits.SeedingTimeLimit = 48 * time.Hour
+limits.InactiveSeedingTimeLimit = qbtapi.NoSeedingTimeLimit
+limits.Action = qbtapi.ShareLimitActionStop // qBittorrent >= 5.2
+err = client.SetTorrentShareLimits(ctx, []string{hash}, limits)
+```
+
+## Incremental sync
+
+`GetMainData` returns the raw delta of the `sync/maindata` endpoint: after the first (full) response, only the changed keys are sent and the absent ones are `nil` pointers. To follow the server state, keep a `qbtapi.MainData` value and call `SyncMainData` once per poll: it requests the changes since the last response and merges them (new, changed and removed torrents, categories, tags, trackers and the server state). The zero value is ready for the first call.
+
+```go
+var state qbtapi.MainData
+for range time.Tick(2 * time.Second) {
+	delta, err := client.SyncMainData(ctx, &state)
+	if err != nil {
+		panic(err)
+	}
+	for hash := range delta.Torrents {
+		torrent := state.Torrents[hash] // complete, merged TorrentInfos
+		fmt.Printf("%s: %s %.1f%% %v\n", torrent.Name, torrent.State, torrent.Progress*100, torrent.DownloadSpeed)
+	}
+	for _, hash := range delta.TorrentsRemoved {
+		fmt.Println("removed:", hash)
+	}
+}
+```
+
+The peers of a torrent work the same way with `qbtapi.TorrentPeers` (set its `Hash`) and `SyncTorrentPeers`.
+
 ## Client options
 
 You can customize the underlying HTTP client or the User-Agent:
@@ -153,14 +191,23 @@ client, err := qbtapi.New(endpoint, "admin", "password",
 
 ## Error handling
 
-The library returns wrapped errors. You can type-assert on two specific error types:
+The library returns wrapped errors. You can match two specific error types with `errors.As()`:
 
-- `qbtapi.HTTPError(int)` — unexpected HTTP status code (e.g., `403 Forbidden`, `404 Not Found`).
+- `qbtapi.HTTPError` — unexpected HTTP status code. `StatusCode` holds the code and `Message` the (trimmed) body returned by the server, which often explains the failure (e.g. `409 Conflict: Incorrect torrent name`).
 - `qbtapi.InternalError(string)` — states that should never happen (unsupported content type, invalid output pointer kind, etc.).
+
+```go
+if err = client.RenameTorrent(ctx, hash, ""); err != nil {
+	var httpErr qbtapi.HTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict {
+		fmt.Println("rename refused:", httpErr.Message)
+	}
+}
+```
 
 ## Endpoints implementation
 
-All documented endpoints of the qBittorrent v5 Web API are implemented.
+All documented endpoints of the qBittorrent v5 Web API are implemented, plus the torrent management endpoints the wiki does not document (marked below with the first qBittorrent version that has them).
 
 ### Authentication
 
@@ -178,6 +225,14 @@ All documented endpoints of the qBittorrent v5 Web API are implemented.
 - [x] Get default save path
 - [x] Get cookies
 - [x] Set cookies
+- [x] Get directory content, with metadata on qBittorrent ≥ 5.2 (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Get network interfaces (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Get network interface addresses (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Get process info (not documented in the wiki, qBittorrent ≥ 5.2)
+- [x] Get free space at path (not documented in the wiki, qBittorrent ≥ 5.3)
+- [ ] Send test e-mail (not documented in the wiki, qBittorrent ≥ 5.0)
+- [ ] Rotate API key (not documented in the wiki, qBittorrent ≥ 5.2)
+- [ ] Delete API key (not documented in the wiki, qBittorrent ≥ 5.2)
 
 ### Log
 
@@ -199,6 +254,11 @@ All documented endpoints of the qBittorrent v5 Web API are implemented.
 - [x] Get global upload limit
 - [x] Set global upload limit
 - [x] Ban peers
+- [x] Set alternative speed limits state (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Get speed limits (not documented in the wiki, qBittorrent ≥ 5.3)
+- [x] Set speed limits (not documented in the wiki, qBittorrent ≥ 5.3)
+- [x] Pause session (not documented in the wiki, qBittorrent ≥ 5.3)
+- [x] Resume session (not documented in the wiki, qBittorrent ≥ 5.3)
 
 ### Torrent management
 
@@ -248,8 +308,24 @@ All documented endpoints of the qBittorrent v5 Web API are implemented.
 - [x] Set super seeding
 - [x] Rename file
 - [x] Rename folder
+- [x] Get torrent count (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Export torrent (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Set torrent save path (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Set torrent download path (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Get torrent SSL parameters (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Set torrent SSL parameters (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Set torrent tags (not documented in the wiki, qBittorrent ≥ 5.1)
+- [x] Add torrent web seeds (not documented in the wiki, qBittorrent ≥ 5.1)
+- [x] Edit torrent web seed (not documented in the wiki, qBittorrent ≥ 5.1)
+- [x] Remove torrent web seeds (not documented in the wiki, qBittorrent ≥ 5.1)
+- [x] Set torrent comment (not documented in the wiki, qBittorrent ≥ 5.2)
+- [x] Fetch torrent metadata (not documented in the wiki, qBittorrent ≥ 5.2)
+- [x] Parse torrent metadata (not documented in the wiki, qBittorrent ≥ 5.2)
+- [x] Save torrent metadata (not documented in the wiki, qBittorrent ≥ 5.2)
+- [x] Get torrent pieces' availability (not documented in the wiki, qBittorrent ≥ 5.2)
+- [x] Download torrent file (not documented in the wiki, qBittorrent ≥ 5.3)
 
-### RSS (experimental, untested)
+### RSS (experimental)
 
 - [x] Add folder
 - [x] Add feed
@@ -263,6 +339,11 @@ All documented endpoints of the qBittorrent v5 Web API are implemented.
 - [x] Remove auto-downloading rule
 - [x] Get all auto-downloading rules
 - [x] Get all articles matching a rule
+- [x] Set feed URL (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Set feed refresh interval (not documented in the wiki, qBittorrent ≥ 5.2)
+- [x] Clone auto-downloading rule (not documented in the wiki, qBittorrent ≥ 5.3)
+- [x] Export auto-downloading rules (not documented in the wiki, qBittorrent ≥ 5.3)
+- [x] Import auto-downloading rules (not documented in the wiki, qBittorrent ≥ 5.3)
 
 ### Search
 
@@ -276,6 +357,19 @@ All documented endpoints of the qBittorrent v5 Web API are implemented.
 - [x] Uninstall search plugin
 - [x] Enable search plugin
 - [x] Update search plugins
+- [x] Download search result torrent (not documented in the wiki, qBittorrent ≥ 5.0)
+
+### Torrent creator (not documented in the wiki, qBittorrent ≥ 5.0)
+
+- [x] Add task
+- [x] Get task status
+- [x] Get task torrent file
+- [x] Delete task
+
+### Client data (not documented in the wiki, qBittorrent ≥ 5.2)
+
+- [x] Load
+- [x] Store
 
 ---
 

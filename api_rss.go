@@ -1,34 +1,29 @@
 package qbtapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"mime/multipart"
+	"slices"
 	"strconv"
+	"time"
 )
 
-const rssAPIName = "rss"
+/*
+	RSS (experimental)
+	https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#rss-experimental
+*/
 
-// RSSAutoDownloadingRule represents an auto-downloading rule for RSS feeds.
-type RSSAutoDownloadingRule struct {
-	Enabled                   bool     `json:"enabled"`
-	MustContain               string   `json:"mustContain"`
-	MustNotContain            string   `json:"mustNotContain"`
-	UseRegex                  bool     `json:"useRegex"`
-	EpisodeFilter             string   `json:"episodeFilter"`
-	SmartFilter               bool     `json:"smartFilter"`
-	PreviouslyMatchedEpisodes []string `json:"previouslyMatchedEpisodes"`
-	AffectedFeeds             []string `json:"affectedFeeds"`
-	IgnoreDays                int      `json:"ignoreDays"`
-	LastMatch                 string   `json:"lastMatch"`
-	AddPaused                 bool     `json:"addPaused"`
-	AssignedCategory          string   `json:"assignedCategory"`
-	SavePath                  string   `json:"savePath"`
-}
+const (
+	rssAPIName = "rss"
+)
 
-// RSSItems represents the tree structure of RSS feeds and folders returned by GetAllRSSItems.
-// Values can be either string (feed URL) or RSSItems (subfolder).
-type RSSItems map[string]interface{}
+/*
+	Add folder
+*/
 
 // AddRSSFolder adds a new RSS folder at the given path.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-folder
@@ -45,6 +40,10 @@ func (c *Client) AddRSSFolder(ctx context.Context, path string) (err error) {
 	}
 	return
 }
+
+/*
+	Add feed
+*/
 
 // AddRSSFeed adds a new RSS feed. The optional path parameter specifies the folder path.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-feed
@@ -66,6 +65,10 @@ func (c *Client) AddRSSFeed(ctx context.Context, url string, path *string) (err 
 	return
 }
 
+/*
+	Remove item
+*/
+
 // RemoveRSSItem removes a folder or feed at the given path.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-item
 func (c *Client) RemoveRSSItem(ctx context.Context, path string) (err error) {
@@ -81,6 +84,10 @@ func (c *Client) RemoveRSSItem(ctx context.Context, path string) (err error) {
 	}
 	return
 }
+
+/*
+	Move item
+*/
 
 // MoveRSSItem moves or renames a folder or feed.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#move-item
@@ -99,24 +106,298 @@ func (c *Client) MoveRSSItem(ctx context.Context, itemPath, destPath string) (er
 	return
 }
 
-// GetAllRSSItems returns all RSS items (feeds and folders).
-// If withData is true, current feed articles are included.
+/*
+	Get all items
+*/
+
+// GetAllRSSItems returns the RSS tree: the root folder, containing feeds and sub-folders.
+// If withData is true, the feeds also carry their current data (title, last build date, loading and error
+// flags, articles). withData is optional and can be nil (false).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-all-items
-func (c *Client) GetAllRSSItems(ctx context.Context, withData *bool) (items RSSItems, err error) {
-	params := make(map[string]string)
+func (c *Client) GetAllRSSItems(ctx context.Context, withData *bool) (root RSSFolder, err error) {
+	var params map[string]string
 	if withData != nil {
-		params["withData"] = strconv.FormatBool(*withData)
+		params = map[string]string{
+			"withData": strconv.FormatBool(*withData),
+		}
 	}
 	req, err := c.requestBuild(ctx, "GET", rssAPIName, "items", params, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
 		return
 	}
-	if err = c.requestExecute(req, &items, true); err != nil {
+	if err = c.requestExecute(req, &root, true); err != nil {
 		err = fmt.Errorf("executing request failed: %w", err)
 	}
 	return
 }
+
+// RSSFolder is a folder of the RSS tree: its items (feeds and sub-folders) by name.
+type RSSFolder map[string]RSSItem
+
+// RSSItem is an item of the RSS tree: either a feed (Feed is non nil) or a folder (Folder is non nil,
+// possibly empty). On the wire a feed is an object with a string `uid`, a folder is an object of items.
+type RSSItem struct {
+	Feed   *RSSFeed  `json:"-"` // The feed, nil if the item is a folder
+	Folder RSSFolder `json:"-"` // The folder content, nil if the item is a feed
+}
+
+// IsFeed returns true if the item is a feed (false for a folder).
+func (ri RSSItem) IsFeed() bool {
+	return ri.Feed != nil
+}
+
+func (ri *RSSItem) UnmarshalJSON(data []byte) (err error) {
+	// a feed always has a string uid (a folder may contain an item named "uid", but it is an object)
+	var probe struct {
+		UID optionalJSONValue `json:"uid"`
+	}
+	if err = json.Unmarshal(data, &probe); err != nil {
+		return
+	}
+	*ri = RSSItem{}
+	if _, isString := probe.UID.value.(string); probe.UID.present && isString {
+		ri.Feed = new(RSSFeed)
+		if err = json.Unmarshal(data, ri.Feed); err != nil {
+			err = fmt.Errorf("decoding feed failed: %w", err)
+		}
+		return
+	}
+	ri.Folder = RSSFolder{}
+	if err = json.Unmarshal(data, &ri.Folder); err != nil {
+		err = fmt.Errorf("decoding folder failed: %w", err)
+	}
+	return
+}
+
+func (ri RSSItem) MarshalJSON() ([]byte, error) {
+	if ri.Feed != nil {
+		return json.Marshal(ri.Feed)
+	}
+	if ri.Folder == nil {
+		return json.Marshal(RSSFolder{})
+	}
+	return json.Marshal(ri.Folder)
+}
+
+// RSSFeed is a feed of the RSS tree. The data fields (Title to Articles) are only sent when the items are
+// requested with data: HasData tells whether they were.
+type RSSFeed struct {
+	UID string `json:"uid"` // Unique ID of the feed (UUID between braces)
+	URL string `json:"url"` // URL of the feed
+	// undocumented
+	RefreshInterval time.Duration `json:"-"` // Refresh interval of this feed, 0 when the global interval is used (qBittorrent ≥ 5.2, seconds on the wire)
+	HasData         bool          `json:"-"` // True if the data fields below were sent (items requested with data)
+	// undocumented
+	Title string `json:"-"` // Title of the feed (data)
+	// undocumented
+	LastBuildDate string `json:"-"` // Last build date, as written in the feed (data)
+	// undocumented
+	IsLoading bool `json:"-"` // True while the feed is being downloaded (data)
+	// undocumented
+	HasError bool `json:"-"` // True if the last download or parsing of the feed failed (data)
+	// undocumented
+	Articles []RSSArticle `json:"-"` // Articles of the feed (data)
+}
+
+func (rf *RSSFeed) UnmarshalJSON(data []byte) (err error) {
+	type mask RSSFeed
+	tmp := struct {
+		*mask
+		// Custom unmarshaling
+		RefreshInterval int64        `json:"refreshInterval"` // Refresh interval (seconds), absent when the global interval is used
+		Title           *string      `json:"title"`           // Title of the feed (data)
+		LastBuildDate   *string      `json:"lastBuildDate"`   // Last build date (data)
+		IsLoading       *bool        `json:"isLoading"`       // Loading flag (data)
+		HasError        *bool        `json:"hasError"`        // Error flag (data)
+		Articles        []RSSArticle `json:"articles"`        // Articles (data)
+	}{
+		mask: (*mask)(rf),
+	}
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	rf.RefreshInterval = time.Duration(tmp.RefreshInterval) * time.Second
+	rf.HasData = tmp.IsLoading != nil
+	rf.Title, rf.LastBuildDate, rf.IsLoading, rf.HasError, rf.Articles = "", "", false, false, nil
+	if rf.HasData {
+		if tmp.Title != nil {
+			rf.Title = *tmp.Title
+		}
+		if tmp.LastBuildDate != nil {
+			rf.LastBuildDate = *tmp.LastBuildDate
+		}
+		rf.IsLoading = *tmp.IsLoading
+		if tmp.HasError != nil {
+			rf.HasError = *tmp.HasError
+		}
+		rf.Articles = tmp.Articles
+		if rf.Articles == nil {
+			rf.Articles = []RSSArticle{}
+		}
+	}
+	return
+}
+
+func (rf RSSFeed) MarshalJSON() ([]byte, error) {
+	type mask RSSFeed
+	refreshInterval := int64(rf.RefreshInterval / time.Second)
+	if !rf.HasData {
+		return json.Marshal(struct {
+			mask
+			// Custom marshaling
+			RefreshInterval int64 `json:"refreshInterval,omitempty"` // Refresh interval (seconds), absent when the global interval is used
+		}{
+			mask:            mask(rf),
+			RefreshInterval: refreshInterval,
+		})
+	}
+	articles := rf.Articles
+	if articles == nil {
+		articles = []RSSArticle{}
+	}
+	return json.Marshal(struct {
+		mask
+		// Custom marshaling
+		RefreshInterval int64        `json:"refreshInterval,omitempty"` // Refresh interval (seconds), absent when the global interval is used
+		Title           string       `json:"title"`                     // Title of the feed (data)
+		LastBuildDate   string       `json:"lastBuildDate"`             // Last build date (data)
+		IsLoading       bool         `json:"isLoading"`                 // Loading flag (data)
+		HasError        bool         `json:"hasError"`                  // Error flag (data)
+		Articles        []RSSArticle `json:"articles"`                  // Articles (data)
+	}{
+		mask:            mask(rf),
+		RefreshInterval: refreshInterval,
+		Title:           rf.Title,
+		LastBuildDate:   rf.LastBuildDate,
+		IsLoading:       rf.IsLoading,
+		HasError:        rf.HasError,
+		Articles:        articles,
+	})
+}
+
+// RSSArticle is an article of a feed. Keys parsed from the feed that are not known by the server (any other
+// element of the item, e.g. "creator" for dc:creator) are kept in Extra.
+type RSSArticle struct {
+	// undocumented
+	ID string `json:"id"` // Article ID (guid of the item, or its torrent URL or title when absent): use it with MarkRSSItemAsRead
+	// undocumented
+	Date time.Time `json:"-"` // Publication date (RFC 2822 on the wire, zero if unknown)
+	// undocumented
+	Title string `json:"title"` // Title of the article
+	// undocumented
+	Author string `json:"author,omitempty"` // Author of the article (empty if not provided)
+	// undocumented
+	Description string `json:"description,omitempty"` // Description of the article (HTML, empty if not provided)
+	// undocumented
+	TorrentURL string `json:"torrentURL"` // URL of the torrent (enclosure, magnet link or article link)
+	// undocumented
+	Link string `json:"link,omitempty"` // Link of the article (empty if not provided)
+	// undocumented
+	IsRead bool `json:"isRead,omitempty"` // True if the article was marked as read (the key is only sent once marked)
+	// undocumented
+	Extra map[string]string `json:"-"` // Other elements of the item, by element name
+}
+
+// rssDateLayouts are the RFC 2822 layouts the server writes (Qt::RFC2822Date, without then with the week day).
+var rssDateLayouts = []string{"02 Jan 2006 15:04:05 -0700", time.RFC1123Z}
+
+// rssArticleKnownKeys are the article keys mapped to the RSSArticle fields.
+var rssArticleKnownKeys = []string{"id", "date", "title", "author", "description", "torrentURL", "link", "isRead"}
+
+// parseRSSDate parses a date written by the server, an empty string is the zero time.Time.
+func parseRSSDate(value string) (date time.Time, err error) {
+	if value == "" {
+		return
+	}
+	for _, layout := range rssDateLayouts {
+		if date, err = time.Parse(layout, value); err == nil {
+			return
+		}
+	}
+	err = fmt.Errorf("unexpected RFC 2822 date %q: %w", value, err)
+	return
+}
+
+// formatRSSDate is the reverse of parseRSSDate.
+func formatRSSDate(date time.Time) string {
+	if date.IsZero() {
+		return ""
+	}
+	return date.Format(rssDateLayouts[0])
+}
+
+func (ra *RSSArticle) UnmarshalJSON(data []byte) (err error) {
+	type mask RSSArticle
+	tmp := struct {
+		*mask
+		// Custom unmarshaling
+		Date string `json:"date"` // Publication date (RFC 2822)
+	}{
+		mask: (*mask)(ra),
+	}
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	if ra.Date, err = parseRSSDate(tmp.Date); err != nil {
+		err = fmt.Errorf("parsing date failed: %w", err)
+		return
+	}
+	// keep the other elements of the item
+	var all map[string]any
+	if err = json.Unmarshal(data, &all); err != nil {
+		return
+	}
+	ra.Extra = nil
+	for key, value := range all {
+		if slices.Contains(rssArticleKnownKeys, key) {
+			continue
+		}
+		if ra.Extra == nil {
+			ra.Extra = make(map[string]string, len(all)-len(rssArticleKnownKeys))
+		}
+		if text, isString := value.(string); isString {
+			ra.Extra[key] = text
+		} else {
+			ra.Extra[key] = fmt.Sprint(value)
+		}
+	}
+	return
+}
+
+func (ra RSSArticle) MarshalJSON() ([]byte, error) {
+	type mask RSSArticle
+	tmp := struct {
+		mask
+		// Custom marshaling
+		Date string `json:"date"` // Publication date (RFC 2822)
+	}{
+		mask: mask(ra),
+		Date: formatRSSDate(ra.Date),
+	}
+	if len(ra.Extra) == 0 {
+		return json.Marshal(tmp)
+	}
+	// add the other elements of the item
+	known, err := json.Marshal(tmp)
+	if err != nil {
+		return nil, err
+	}
+	var all map[string]any
+	if err = json.Unmarshal(known, &all); err != nil {
+		return nil, err
+	}
+	for key, value := range ra.Extra {
+		if _, exists := all[key]; !exists {
+			all[key] = value
+		}
+	}
+	return json.Marshal(all)
+}
+
+/*
+	Mark as read
+*/
 
 // MarkRSSItemAsRead marks an RSS feed or a specific article as read.
 // If articleID is provided, only that article is marked as read.
@@ -139,6 +420,10 @@ func (c *Client) MarkRSSItemAsRead(ctx context.Context, itemPath string, article
 	return
 }
 
+/*
+	Refresh item
+*/
+
 // RefreshRSSItem refreshes a folder or feed.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#refresh-item
 func (c *Client) RefreshRSSItem(ctx context.Context, itemPath string) (err error) {
@@ -153,6 +438,152 @@ func (c *Client) RefreshRSSItem(ctx context.Context, itemPath string) (err error
 		err = fmt.Errorf("executing request failed: %w", err)
 	}
 	return
+}
+
+/*
+	Set auto-downloading rule
+*/
+
+// RSSAutoDownloadingRule represents an auto-downloading rule for RSS feeds. A rule returned by
+// GetAllRSSAutoDownloadingRules can be passed back to SetRSSAutoDownloadingRule unchanged.
+//
+// When TorrentParams is non nil (every rule returned by the server has it), the server reads the options of
+// the added torrents from it and ignores the legacy SavePath, AssignedCategory, AddPaused and
+// TorrentContentLayout fields: edit TorrentParams, or set it to nil to use the legacy fields.
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-auto-downloading-rule
+type RSSAutoDownloadingRule struct {
+	Enabled bool `json:"enabled"` // Whether the rule is enabled
+	// undocumented
+	Priority                  int       `json:"priority"`                  // Priority of the rule (rules are applied by ascending priority)
+	MustContain               string    `json:"mustContain"`               // The substring that the torrent name must contain
+	MustNotContain            string    `json:"mustNotContain"`            // The substring that the torrent name must not contain
+	UseRegex                  bool      `json:"useRegex"`                  // Enable regex mode in "mustContain" and "mustNotContain"
+	EpisodeFilter             string    `json:"episodeFilter"`             // Episode filter definition
+	SmartFilter               bool      `json:"smartFilter"`               // Enable smart episode filter
+	PreviouslyMatchedEpisodes []string  `json:"previouslyMatchedEpisodes"` // The list of episode IDs already matched by smart filter
+	AffectedFeeds             []string  `json:"affectedFeeds"`             // The feed URLs the rule applied to
+	IgnoreDays                int       `json:"ignoreDays"`                // Ignore subsequent rule matches for this number of days (0 to never ignore)
+	LastMatch                 time.Time `json:"-"`                         // The rule last match time (RFC 2822 on the wire, zero if never)
+	AddPaused                 *bool     `json:"addPaused"`                 // Add matched torrent in paused (stopped) mode, nil to use the global setting (legacy: see TorrentParams)
+	// undocumented
+	TorrentContentLayout *ContentLayout `json:"torrentContentLayout"` // Content layout of the added torrents, nil to use the global setting (legacy: see TorrentParams)
+	AssignedCategory     string         `json:"assignedCategory"`     // Assign category to the torrent (legacy: see TorrentParams)
+	SavePath             string         `json:"savePath"`             // Save torrent to the given directory, empty for the default (legacy: see TorrentParams)
+	// undocumented
+	TorrentParams *RSSTorrentParams `json:"torrentParams,omitempty"` // Options of the added torrents (replaces the legacy fields when non nil)
+}
+
+func (rule *RSSAutoDownloadingRule) UnmarshalJSON(data []byte) (err error) {
+	type mask RSSAutoDownloadingRule
+	tmp := struct {
+		*mask
+		// Custom unmarshaling
+		LastMatch string `json:"lastMatch"` // The rule last match time (RFC 2822), empty if never
+	}{
+		mask: (*mask)(rule),
+	}
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	if rule.LastMatch, err = parseRSSDate(tmp.LastMatch); err != nil {
+		err = fmt.Errorf("parsing lastMatch failed: %w", err)
+	}
+	return
+}
+
+func (rule RSSAutoDownloadingRule) MarshalJSON() ([]byte, error) {
+	type mask RSSAutoDownloadingRule
+	tmp := struct {
+		mask
+		// Custom marshaling
+		LastMatch string `json:"lastMatch"` // The rule last match time (RFC 2822), empty if never
+	}{
+		mask:      mask(rule),
+		LastMatch: formatRSSDate(rule.LastMatch),
+	}
+	return json.Marshal(tmp)
+}
+
+// TorrentOperatingMode is the operating mode of the torrents added by an RSS rule.
+type TorrentOperatingMode string
+
+const (
+	TorrentOperatingModeAutoManaged TorrentOperatingMode = "AutoManaged" // The torrent follows the queueing system
+	TorrentOperatingModeForced      TorrentOperatingMode = "Forced"      // The torrent is forced to start, ignoring the queueing system
+)
+
+func (tom TorrentOperatingMode) Ptr() *TorrentOperatingMode {
+	return &tom
+}
+
+// RSSTorrentParams are the options of the torrents added by an RSS rule (`torrentParams` on the wire).
+// Every field is optional: a nil field is not sent and the server applies its default.
+type RSSTorrentParams struct {
+	Category *string  `json:"category,omitempty"`  // Category of the added torrents
+	Tags     []string `json:"tags"`                // Tags of the added torrents (null when nil, accepted as no tag)
+	SavePath *string  `json:"save_path,omitempty"` // Save path, empty for the default
+	// undocumented
+	UseDownloadPath          *bool                 `json:"use_download_path,omitempty"`   // Whether the download path is used, nil for the default
+	DownloadPath             *string               `json:"download_path,omitempty"`       // Path of the incomplete torrents
+	OperatingMode            *TorrentOperatingMode `json:"operating_mode,omitempty"`      // Operating mode (default TorrentOperatingModeAutoManaged)
+	AddToTopOfQueue          *bool                 `json:"add_to_top_of_queue,omitempty"` // Add to the top of the queue, nil for the global setting
+	Stopped                  *bool                 `json:"stopped,omitempty"`             // Add stopped, nil for the global setting
+	StopCondition            *StopCondition        `json:"stop_condition,omitempty"`      // Stop condition, nil for the global setting
+	SkipChecking             *bool                 `json:"skip_checking,omitempty"`       // Skip the hash check (qBittorrent ≤ 5.2, still accepted by qBittorrent ≥ 5.3 when SeedMode is absent)
+	SeedMode                 *bool                 `json:"seed_mode,omitempty"`           // Add in seed mode, skipping the hash check (qBittorrent ≥ 5.3)
+	ContentLayout            *ContentLayout        `json:"content_layout,omitempty"`      // Content layout, nil for the global setting
+	UseAutoTMM               *bool                 `json:"use_auto_tmm,omitempty"`        // Use Automatic Torrent Management, nil for the global setting
+	UploadLimit              *Speed                `json:"-"`                             // Upload speed limit. UnlimitedSpeedLimit if unlimited (-1 on the wire).
+	DownloadLimit            *Speed                `json:"-"`                             // Download speed limit. UnlimitedSpeedLimit if unlimited (-1 on the wire).
+	RatioLimit               *float64              `json:"ratio_limit,omitempty"`         // Share ratio limit. NoRatioLimit means no limit, GlobalRatioLimit means use the global limit.
+	SeedingTimeLimit         *time.Duration        `json:"-"`                             // Seeding time limit (minutes on the wire). NoSeedingTimeLimit means no limit, GlobalSeedingTimeLimit means use the global limit.
+	InactiveSeedingTimeLimit *time.Duration        `json:"-"`                             // Inactive seeding time limit (minutes on the wire). NoSeedingTimeLimit means no limit, GlobalSeedingTimeLimit means use the global limit.
+	ShareLimitAction         *ShareLimitAction     `json:"share_limit_action,omitempty"`  // Action taken when a share limit is reached
+	ShareLimitsMode          *ShareLimitsMode      `json:"share_limits_mode,omitempty"`   // How the share limits combine (qBittorrent ≥ 5.3)
+	SSLCertificate           *string               `json:"ssl_certificate,omitempty"`     // SSL certificate (PEM) of SSL torrents
+	SSLPrivateKey            *string               `json:"ssl_private_key,omitempty"`     // SSL private key (PEM) of SSL torrents
+	SSLDHParams              *string               `json:"ssl_dh_params,omitempty"`       // SSL Diffie-Hellman parameters (PEM) of SSL torrents
+}
+
+func (rtp *RSSTorrentParams) UnmarshalJSON(data []byte) (err error) {
+	type mask RSSTorrentParams
+	tmp := struct {
+		*mask
+		// Custom unmarshaling
+		UploadLimit              *int64 `json:"upload_limit"`                // Upload speed limit (bytes/s), -1 if unlimited
+		DownloadLimit            *int64 `json:"download_limit"`              // Download speed limit (bytes/s), -1 if unlimited
+		SeedingTimeLimit         *int64 `json:"seeding_time_limit"`          // Seeding time limit (minutes), -1 no limit, -2 global limit
+		InactiveSeedingTimeLimit *int64 `json:"inactive_seeding_time_limit"` // Inactive seeding time limit (minutes), -1 no limit, -2 global limit
+	}{
+		mask: (*mask)(rtp),
+	}
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	rtp.UploadLimit = optionalSpeedFromLimit(tmp.UploadLimit)
+	rtp.DownloadLimit = optionalSpeedFromLimit(tmp.DownloadLimit)
+	rtp.SeedingTimeLimit = optionalMinutesToDuration(tmp.SeedingTimeLimit)
+	rtp.InactiveSeedingTimeLimit = optionalMinutesToDuration(tmp.InactiveSeedingTimeLimit)
+	return
+}
+
+func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
+	type mask RSSTorrentParams
+	tmp := struct {
+		mask
+		// Custom marshaling
+		UploadLimit              *int64 `json:"upload_limit,omitempty"`                // Upload speed limit (bytes/s), -1 if unlimited
+		DownloadLimit            *int64 `json:"download_limit,omitempty"`              // Download speed limit (bytes/s), -1 if unlimited
+		SeedingTimeLimit         *int64 `json:"seeding_time_limit,omitempty"`          // Seeding time limit (minutes)
+		InactiveSeedingTimeLimit *int64 `json:"inactive_seeding_time_limit,omitempty"` // Inactive seeding time limit (minutes)
+	}{
+		mask:                     mask(rtp),
+		UploadLimit:              optionalSpeedToLimit(rtp.UploadLimit, -1),
+		DownloadLimit:            optionalSpeedToLimit(rtp.DownloadLimit, -1),
+		SeedingTimeLimit:         optionalDurationToMinutes(rtp.SeedingTimeLimit),
+		InactiveSeedingTimeLimit: optionalDurationToMinutes(rtp.InactiveSeedingTimeLimit),
+	}
+	return json.Marshal(tmp)
 }
 
 // SetRSSAutoDownloadingRule creates or updates an auto-downloading rule.
@@ -177,6 +608,10 @@ func (c *Client) SetRSSAutoDownloadingRule(ctx context.Context, ruleName string,
 	return
 }
 
+/*
+	Rename auto-downloading rule
+*/
+
 // RenameRSSAutoDownloadingRule renames an existing auto-downloading rule.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#rename-auto-downloading-rule
 func (c *Client) RenameRSSAutoDownloadingRule(ctx context.Context, ruleName, newRuleName string) (err error) {
@@ -194,6 +629,10 @@ func (c *Client) RenameRSSAutoDownloadingRule(ctx context.Context, ruleName, new
 	return
 }
 
+/*
+	Remove auto-downloading rule
+*/
+
 // RemoveRSSAutoDownloadingRule removes an auto-downloading rule.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-auto-downloading-rule
 func (c *Client) RemoveRSSAutoDownloadingRule(ctx context.Context, ruleName string) (err error) {
@@ -210,6 +649,10 @@ func (c *Client) RemoveRSSAutoDownloadingRule(ctx context.Context, ruleName stri
 	return
 }
 
+/*
+	Get all auto-downloading rules
+*/
+
 // GetAllRSSAutoDownloadingRules returns all auto-downloading rules.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-all-auto-downloading-rules
 func (c *Client) GetAllRSSAutoDownloadingRules(ctx context.Context) (rules map[string]RSSAutoDownloadingRule, err error) {
@@ -218,14 +661,15 @@ func (c *Client) GetAllRSSAutoDownloadingRules(ctx context.Context) (rules map[s
 		err = fmt.Errorf("building request failed: %w", err)
 		return
 	}
-	var raw map[string]RSSAutoDownloadingRule
-	if err = c.requestExecute(req, &raw, true); err != nil {
+	if err = c.requestExecute(req, &rules, true); err != nil {
 		err = fmt.Errorf("executing request failed: %w", err)
-		return
 	}
-	rules = raw
 	return
 }
+
+/*
+	Get all articles matching a rule
+*/
 
 // GetAllArticlesMatchingRule returns all articles that match a given rule, grouped by feed name.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-all-articles-matching-a-rule
@@ -237,11 +681,145 @@ func (c *Client) GetAllArticlesMatchingRule(ctx context.Context, ruleName string
 		err = fmt.Errorf("building request failed: %w", err)
 		return
 	}
-	var raw map[string][]string
-	if err = c.requestExecute(req, &raw, true); err != nil {
+	if err = c.requestExecute(req, &articles, true); err != nil {
 		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+/*
+	Feed settings (not documented in the wiki)
+*/
+
+// SetRSSFeedURL changes the URL of the feed at feedPath. An unknown feed or a URL already used by another
+// feed gives a 409 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.0).
+func (c *Client) SetRSSFeedURL(ctx context.Context, feedPath, feedURL string) (err error) {
+	if feedPath == "" || feedURL == "" {
+		err = errors.New("feedPath and feedURL can't be empty")
 		return
 	}
-	articles = raw
+	req, err := c.requestBuild(ctx, "POST", rssAPIName, "setFeedURL", map[string]string{
+		"path": feedPath,
+		"url":  feedURL,
+	}, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, nil, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+// SetRSSFeedRefreshInterval sets the refresh interval of the feed at feedPath (whole seconds, truncated);
+// 0 makes the feed use the global interval (ApplicationPreferences.RSSRefreshInterval). It is read back
+// through RSSFeed.RefreshInterval. An unknown feed gives a 409 HTTPError, older servers a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.2).
+func (c *Client) SetRSSFeedRefreshInterval(ctx context.Context, feedPath string, interval time.Duration) (err error) {
+	if feedPath == "" {
+		err = errors.New("feedPath can't be empty")
+		return
+	}
+	if interval < 0 {
+		err = fmt.Errorf("interval can't be negative (got %v)", interval)
+		return
+	}
+	req, err := c.requestBuild(ctx, "POST", rssAPIName, "setFeedRefreshInterval", map[string]string{
+		"path":            feedPath,
+		"refreshInterval": strconv.FormatInt(int64(interval/time.Second), 10),
+	}, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, nil, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+/*
+	Clone auto-downloading rule (not documented in the wiki)
+*/
+
+// CloneRSSAutoDownloadingRule copies the auto-downloading rule sourceName as a new rule cloneName.
+// The server reports no error (an unknown source or an existing clone name is silently ignored): read the
+// rules back to check. Older servers answer with a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24056).
+func (c *Client) CloneRSSAutoDownloadingRule(ctx context.Context, sourceName, cloneName string) (err error) {
+	if sourceName == "" || cloneName == "" {
+		err = errors.New("sourceName and cloneName can't be empty")
+		return
+	}
+	req, err := c.requestBuild(ctx, "POST", rssAPIName, "cloneRule", map[string]string{
+		"sourceName": sourceName,
+		"cloneName":  cloneName,
+	}, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, nil, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+/*
+	Export / import auto-downloading rules (not documented in the wiki)
+*/
+
+// ExportRSSAutoDownloadingRules returns the auto-downloading rules as a JSON rules file (the
+// "rss-downloader-rules.json" document of the WebUI, an object keyed by rule name), suitable for
+// ImportRSSAutoDownloadingRules on this or another server. Use GetAllRSSAutoDownloadingRules for typed rules.
+// Older servers answer with a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24842).
+func (c *Client) ExportRSSAutoDownloadingRules(ctx context.Context) (rulesFile []byte, err error) {
+	req, err := c.requestBuild(ctx, "GET", rssAPIName, "exportRules", nil, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, &rulesFile, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+// ImportRSSAutoDownloadingRules imports a JSON rules file (see ExportRSSAutoDownloadingRules): its rules are
+// added, replacing the existing rules of the same name. A file the server cannot parse gives a 400 HTTPError,
+// older servers a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24842).
+func (c *Client) ImportRSSAutoDownloadingRules(ctx context.Context, rulesFile []byte) (err error) {
+	if !json.Valid(rulesFile) {
+		err = errors.New("rulesFile is not a valid JSON document")
+		return
+	}
+	var payload bytes.Buffer
+	mp := multipart.NewWriter(&payload)
+	part, err := mp.CreateFormFile("rules", "rss-downloader-rules.json")
+	if err != nil {
+		err = fmt.Errorf("creating rules form file failed: %w", err)
+		return
+	}
+	if _, err = part.Write(rulesFile); err != nil {
+		err = fmt.Errorf("writing rules form file failed: %w", err)
+		return
+	}
+	if err = mp.Close(); err != nil {
+		err = fmt.Errorf("closing multipart writer failed: %w", err)
+		return
+	}
+	req, err := c.requestBuild(ctx, "POST", rssAPIName, "importRules", nil, &payload)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	req.Header.Set(contentTypeHeader, mp.FormDataContentType())
+	if err = c.requestExecute(req, nil, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
 	return
 }

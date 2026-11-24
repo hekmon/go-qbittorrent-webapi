@@ -2,12 +2,18 @@ package qbtapi
 
 import (
 	"context"
+	"os"
+	"reflect"
+	"slices"
+	"strconv"
 	"testing"
+	"time"
 )
 
 func TestSearchDomain(t *testing.T) {
 	c := newTestClient(t)
 	ctx := context.Background()
+	atLeast53 := serverVersionAtLeast(t, c, ctx, 5, 3)
 
 	// Clean up any leftover search jobs from previous runs
 	jobs, _ := c.GetSearchStatus(ctx, nil)
@@ -15,25 +21,106 @@ func TestSearchDomain(t *testing.T) {
 		_ = c.DeleteSearch(ctx, job.ID)
 	}
 
+	// ── input validation ────────────────────────────────────
+	if _, err := c.StartSearch(ctx, "", []string{SearchPluginsAll}, SearchCategoryAll); err == nil {
+		t.Error("StartSearch with an empty pattern: expected an error")
+	}
+	if _, err := c.StartSearch(ctx, "ubuntu", nil, SearchCategoryAll); err == nil {
+		t.Error("StartSearch without plugins: expected an error")
+	}
+
+	// ── download a result given as a magnet link (no plugin involved) ─
+	t.Run("download_magnet_result", func(t *testing.T) {
+		const (
+			magnet = "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Big+Buck+Bunny"
+			hash   = "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c"
+		)
+		_ = c.DeleteTorrents(ctx, []string{hash}, true)
+		defer func() { _ = c.DeleteTorrents(ctx, []string{hash}, true) }()
+		if err := c.DownloadSearchResult(ctx, "", "qbtapi"); err == nil {
+			t.Error("DownloadSearchResult with an empty URL: expected an error")
+		}
+		if err := c.DownloadSearchResult(ctx, magnet, "qbtapi_unused_plugin"); err != nil {
+			t.Fatalf("DownloadSearchResult: %v", err)
+		}
+		if _, found := waitTorrent(t, c, ctx, hash, nil, 10*time.Second); !found {
+			t.Fatal("torrent of the downloaded search result not listed")
+		}
+	})
+
 	// ── get search plugins ──────────────────────────────────
 	plugins, err := c.GetSearchPlugins(ctx)
 	if err != nil {
 		t.Fatalf("GetSearchPlugins: %v", err)
 	}
 	t.Logf("search plugins: %d", len(plugins))
-	for i, p := range plugins {
-		if i >= 3 {
-			break
-		}
-		t.Logf("plugin[%d]: %s (%s) enabled=%v", i, p.Name, p.FullName, p.Enabled)
-	}
 
-	// ── search job lifecycle (requires at least one plugin) ─
+	// The server has no plugin by default. QBT_TEST_SEARCH_PLUGIN may name a plugin source (a path as seen
+	// by the server, or a URL) to install for the duration of the test.
 	if len(plugins) == 0 {
-		t.Skip("no search plugins available, skipping search job tests")
+		source := os.Getenv("QBT_TEST_SEARCH_PLUGIN")
+		if source == "" {
+			t.Skip("no search plugins available (set QBT_TEST_SEARCH_PLUGIN to install one), skipping search job tests")
+		}
+		if err := c.InstallSearchPlugin(ctx, []string{source}); err != nil {
+			t.Fatalf("InstallSearchPlugin: %v", err)
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		for len(plugins) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("plugin %s not installed after 30s", source)
+			}
+			time.Sleep(time.Second)
+			if plugins, err = c.GetSearchPlugins(ctx); err != nil {
+				t.Fatalf("GetSearchPlugins (after install): %v", err)
+			}
+		}
+		installed := plugins[0].Name
+		defer func() {
+			if err := c.UninstallSearchPlugin(ctx, []string{installed}); err != nil {
+				t.Errorf("UninstallSearchPlugin: %v", err)
+			}
+			deadline := time.Now().Add(30 * time.Second)
+			for {
+				left, err := c.GetSearchPlugins(ctx)
+				if err != nil {
+					t.Fatalf("GetSearchPlugins (after uninstall): %v", err)
+				}
+				if len(left) == 0 {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("plugin %s still installed after 30s", installed)
+				}
+				time.Sleep(time.Second)
+			}
+		}()
+	}
+	for i, p := range plugins {
+		if p.Name == "" || len(p.SupportedCategories) == 0 || p.SupportedCategories[0].ID != SearchCategoryAll {
+			t.Errorf("plugin[%d] not decoded: %+v", i, p)
+		}
+		t.Logf("plugin[%d]: %s (%s) enabled=%v categories=%v", i, p.Name, p.FullName, p.Enabled, p.SupportedCategories)
+	}
+	plugin := plugins[0]
+
+	// ── enable / disable a plugin ───────────────────────────
+	if err := c.EnableSearchPlugin(ctx, []string{plugin.Name}, !plugin.Enabled); err != nil {
+		t.Fatalf("EnableSearchPlugin: %v", err)
+	}
+	if plugins, err = c.GetSearchPlugins(ctx); err != nil || plugins[0].Enabled == plugin.Enabled {
+		t.Errorf("EnableSearchPlugin not applied: %+v (%v)", plugins, err)
+	}
+	if err := c.EnableSearchPlugin(ctx, []string{plugin.Name}, true); err != nil {
+		t.Fatalf("EnableSearchPlugin (restore): %v", err)
 	}
 
-	jobID, err := c.StartSearch(ctx, "ubuntu", "all", "all")
+	// ── search job lifecycle (only with the first plugin: others may query real sites) ─
+	selector := []string{plugin.Name}
+	if len(plugins) == 1 {
+		selector = []string{SearchPluginsEnabled}
+	}
+	jobID, err := c.StartSearch(ctx, "ubuntu", selector, SearchCategoryAll)
 	if err != nil {
 		t.Fatalf("StartSearch: %v", err)
 	}
@@ -47,36 +134,75 @@ func TestSearchDomain(t *testing.T) {
 	if len(status) != 1 {
 		t.Fatalf("expected 1 status entry, got %d", len(status))
 	}
-	if status[0].ID != jobID {
-		t.Fatalf("status ID mismatch: expected %d, got %d", jobID, status[0].ID)
+	if status[0].ID != jobID || (status[0].Status != SearchJobStatusRunning && status[0].Status != SearchJobStatusStopped) {
+		t.Fatalf("unexpected status entry %+v", status[0])
 	}
-	t.Logf("search status: %s, total: %d", status[0].Status, status[0].Total)
+	if atLeast53 && (status[0].Pattern != "ubuntu" || status[0].Category != SearchCategoryAll || !slices.Contains(status[0].Plugins, plugin.Name)) {
+		t.Errorf("search status pattern / category / plugins not decoded: %+v", status[0])
+	}
+	t.Logf("search status: %+v", status[0])
+	if rawStatus, _ := getRawJSON(t, c, ctx, searchAPIName, "status", map[string]string{"id": strconv.Itoa(jobID)}).([]any); len(rawStatus) == 1 {
+		var decoded []SearchJob
+		decodeRaw(t, rawStatus, &decoded)
+		encoded := encodedKeys(t, map[string]any{"status": decoded})["status"].([]any)[0].(map[string]any)
+		sent := rawStatus[0].(map[string]any)
+		for key := range sent {
+			if _, found := encoded[key]; !found {
+				t.Errorf("search status key %q not mapped", key)
+			}
+		}
+	}
 
 	// Get all statuses (should include our job)
 	allStatus, err := c.GetSearchStatus(ctx, nil)
 	if err != nil {
 		t.Fatalf("GetSearchStatus (all): %v", err)
 	}
-	found := false
-	for _, s := range allStatus {
-		if s.ID == jobID {
-			found = true
-			break
-		}
-	}
-	if !found {
+	if !slices.ContainsFunc(allStatus, func(job SearchJob) bool { return job.ID == jobID }) {
 		t.Fatalf("job %d not found in global status list", jobID)
 	}
 
-	// Get results
-	results, err := c.GetSearchResults(ctx, jobID, nil, nil)
-	if err != nil {
-		t.Fatalf("GetSearchResults: %v", err)
+	// Wait for the results
+	var results SearchResults
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if results, err = c.GetSearchResults(ctx, jobID, nil, nil); err != nil {
+			t.Fatalf("GetSearchResults: %v", err)
+		}
+		if results.Status == SearchJobStatusStopped || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Second)
 	}
 	t.Logf("search results: %d returned (status: %s, total: %d)", len(results.Results), results.Status, results.Total)
+	for i, result := range results.Results {
+		if result.FileName == "" || result.FileURL == "" || result.EngineName != plugin.Name || result.NbSeeders < -1 || result.NbLeechers < -1 {
+			t.Errorf("result[%d] not decoded: %+v", i, result)
+		}
+		if i < 3 {
+			t.Logf("result[%d]: %+v", i, result)
+		}
+	}
+	if len(results.Results) > 0 {
+		raw, _ := getRawJSON(t, c, ctx, searchAPIName, "results", map[string]string{"id": strconv.Itoa(jobID)}).(map[string]any)
+		var decoded SearchResults
+		decodeRaw(t, raw, &decoded)
+		for _, result := range raw["results"].([]any) {
+			if fields := result.(map[string]any); fields["fileSize"].(float64) < 0 {
+				fields["fileSize"] = float64(0) // unknown sizes (-1) decode to 0
+			}
+		}
+		if encoded := encodedKeys(t, decoded); !reflect.DeepEqual(encoded, raw) {
+			t.Errorf("search results not encoded back as sent:\n got %v\nwant %v", encoded, raw)
+		}
+		limited, err := c.GetSearchResults(ctx, jobID, Int(1), Int(0))
+		if err != nil || len(limited.Results) != 1 {
+			t.Errorf("GetSearchResults (limit 1): %d results (%v)", len(limited.Results), err)
+		}
+	}
 
 	// Stop search
-	if err := c.StopSearch(ctx, jobID); err != nil {
+	if err := c.StopSearch(ctx, jobID); err != nil && !isHTTPStatus(err, 404) {
 		t.Fatalf("StopSearch: %v", err)
 	}
 
@@ -96,8 +222,6 @@ func TestSearchDomain(t *testing.T) {
 		}
 	}
 
-	// ── plugin management (safe ops) ────────────────────────
-	if err := c.UpdateSearchPlugins(ctx); err != nil {
-		t.Logf("UpdateSearchPlugins: %v", err)
-	}
+	// UpdateSearchPlugins is not called: it also installs every official plugin that is missing,
+	// a side effect the test could not reliably undo.
 }

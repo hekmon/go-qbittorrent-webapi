@@ -3,9 +3,14 @@ package qbtapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/netip"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hekmon/cunits/v3"
 )
 
 /*
@@ -85,7 +90,13 @@ func (c *Client) Shutdown(ctx context.Context) (err error) {
 	return
 }
 
-// GetApplicationPreferences retrieves the application preferences.
+/*
+	Get application preferences
+*/
+
+// GetApplicationPreferences retrieves the application preferences. Only the keys sent by the server are
+// non nil: the set of keys depends on the server version (see the version notes of each field).
+// The result contains secrets (passwords, and the WebUI API key on qBittorrent ≥ 5.2): do not log it carelessly.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-application-preferences
 func (c *Client) GetApplicationPreferences(ctx context.Context) (appPrefs ApplicationPreferences, err error) {
 	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "preferences", nil, nil)
@@ -99,7 +110,23 @@ func (c *Client) GetApplicationPreferences(ctx context.Context) (appPrefs Applic
 	return
 }
 
-// SetApplicationPreferences updates the application preferences. Only instanciate preferences you want to change.
+/*
+	Set application preferences
+*/
+
+// SetApplicationPreferences updates the application preferences: only the non nil fields are sent
+// (targeted update). Keys unknown to the server (see the version notes of each field) are silently ignored.
+//
+// Passing back the whole result of GetApplicationPreferences is supported and changes nothing.
+// Keep in mind the pairs the server handles together:
+//   - share limits (MaxRatioEnabled / MaxRatio, MaxSeedingTimeEnabled / MaxSeedingTime,
+//     MaxInactiveSeedingTimeEnabled / MaxInactiveSeedingTime): a false *Enabled field disables the limit
+//     whatever its value. To set a limit, send the *Enabled field as true together with the value:
+//     qBittorrent ≤ 5.1 ignores the value sent alone, qBittorrent ≥ 5.2 accepts the value alone.
+//   - scheduler times (ScheduleFromHour / ScheduleFromMin, ScheduleToHour / ScheduleToMin): an hour is only
+//     applied when its minute is sent too.
+//   - RandomPort: true picks a random listening port and makes the server ignore ListenPort.
+//
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-application-preferences
 func (c *Client) SetApplicationPreferences(ctx context.Context, appPrefs ApplicationPreferences) (err error) {
 	// First we need to marshal the prefs as json
@@ -123,154 +150,384 @@ func (c *Client) SetApplicationPreferences(ctx context.Context, appPrefs Applica
 }
 
 // ApplicationPreferences references all the user preferences within the remote server.
-// When getting preferences, all fields should be instanciated. When setting preferences only
-// non nil pointers will be pass to the final payload (targeted update).
+// When getting preferences, every key sent by the server is instanciated. When setting preferences only
+// non nil pointers will be passed to the final payload (targeted update).
+//
+// Unlike the other structs of this library, the fields keep the raw wire scalar types (no Speed, time.Duration
+// or cunits.Bits conversion): the unit of every numeric field is given in its comment (taken from the server
+// sources, which sometimes contradict the wiki). Fields not sent by every qBittorrent v5 version carry a
+// version note.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-application-preferences
 type ApplicationPreferences struct {
-	Locale                             *string                 `json:"locale,omitempty"`                                 // True if a subfolder should be created when adding a torrent
-	CreateSubfolderEnabled             *bool                   `json:"create_subfolder_enabled,omitempty"`               // True if a subfolder should be created when adding a torrent
-	StartPausedEnabled                 *bool                   `json:"start_paused_enabled,omitempty"`                   // True if torrents should be added in a Paused state
-	AutoDeleteMode                     *int                    `json:"auto_delete_mode,omitempty"`                       // Auto-delete mode for .torrent files. 0 = Never, 1 = If added, 2 = Always
-	PreallocateAll                     *bool                   `json:"preallocate_all,omitempty"`                        // True if disk space should be pre-allocated for all files
-	IncompleteFilesExt                 *bool                   `json:"incomplete_files_ext,omitempty"`                   // True if ".!qB" should be appended to incomplete files
-	AutoTMMEnabled                     *bool                   `json:"auto_tmm_enabled,omitempty"`                       // True if Automatic Torrent Management is enabled by default
-	TorrentChangedTmmEnabled           *bool                   `json:"torrent_changed_tmm_enabled,omitempty"`            // True if torrent should be relocated when its Category changes
-	SavePathChangedTmmEnabled          *bool                   `json:"save_path_changed_tmm_enabled,omitempty"`          // True if torrent should be relocated when the default save path changes
-	CategoryChangedTmmEnabled          *bool                   `json:"category_changed_tmm_enabled,omitempty"`           // True if torrent should be relocated when its Category's save path changes
-	SavePath                           *string                 `json:"save_path,omitempty"`                              // Default save path for torrents, separated by slashes
-	TempPathEnabled                    *bool                   `json:"temp_path_enabled,omitempty"`                      // True if folder for incomplete torrents is enabled
-	TempPath                           *string                 `json:"temp_path,omitempty"`                              // Path for incomplete torrents, separated by slashes
-	ScanDirs                           map[string]any          `json:"scan_dirs,omitempty"`                              // Directories to watch for torrent files, value: where torrents loaded from this directory should be downloaded to. Slashes are used as path separators. Keys are paths. Possibles values 0: Download to the monitored folder, 1: Download to the default save path, <string>: a destination path
-	ExportDir                          *string                 `json:"export_dir,omitempty"`                             // Path to directory to copy .torrent files to. Slashes are used as path separators
-	ExportDirFin                       *string                 `json:"export_dir_fin,omitempty"`                         // Path to directory to copy .torrent files of completed downloads to. Slashes are used as path separators
-	MailNotificationEnabled            *bool                   `json:"mail_notification_enabled,omitempty"`              // True if e-mail notification should be enabled
-	MailNotificationSender             *string                 `json:"mail_notification_sender,omitempty"`               // e-mail where notifications should originate from
-	MailNotificationEmail              *string                 `json:"mail_notification_email,omitempty"`                // e-mail to send notifications to
-	MailNotificationSMTP               *string                 `json:"mail_notification_smtp,omitempty"`                 // smtp server for e-mail notifications
-	MailNotificationSslEnabled         *bool                   `json:"mail_notification_ssl_enabled,omitempty"`          // True if smtp server requires SSL connection
-	MailNotificationAuthEnabled        *bool                   `json:"mail_notification_auth_enabled,omitempty"`         // True if smtp server requires authentication
-	MailNotificationUsername           *string                 `json:"mail_notification_username,omitempty"`             // Username for smtp authentication
-	MailNotificationPassword           *string                 `json:"mail_notification_password,omitempty"`             // Password for smtp authentication
-	AutorunEnabled                     *bool                   `json:"autorun_enabled,omitempty"`                        // True if external program should be run after torrent has finished downloading
-	AutorunProgram                     *string                 `json:"autorun_program,omitempty"`                        // Program path/name/arguments to run if autorun_enabled is enabled; path is separated by slashes; you can use %f and %n arguments, which will be expanded by qBittorent as path_to_torrent_file and torrent_name (from the GUI; not the .torrent file name) respectively
-	QueueingEnabled                    *bool                   `json:"queueing_enabled,omitempty"`                       // True if torrent queuing is enabled
-	MaxActiveDownloads                 *int                    `json:"max_active_downloads,omitempty"`                   // Maximum number of active simultaneous downloads
-	MaxActiveTorrents                  *int                    `json:"max_active_torrents,omitempty"`                    // Maximum number of active simultaneous downloads and uploads
-	MaxActiveUploads                   *int                    `json:"max_active_uploads,omitempty"`                     // Maximum number of active simultaneous uploads
-	DontCountSlowTorrents              *bool                   `json:"dont_count_slow_torrents,omitempty"`               // If true torrents w/o any activity (stalled ones) will not be counted towards max_active_* limits; see https://www.libtorrent.org/reference-Settings.html#dont_count_slow_torrents for more information
-	SlowTorrentDlRateThreshold         *int                    `json:"slow_torrent_dl_rate_threshold,omitempty"`         // Download rate in KiB/s for a torrent to be considered "slow"
-	SlowTorrentUlRateThreshold         *int                    `json:"slow_torrent_ul_rate_threshold,omitempty"`         // Upload rate in KiB/s for a torrent to be considered "slow"
-	SlowTorrentInactiveTimer           *int                    `json:"slow_torrent_inactive_timer,omitempty"`            // Seconds a torrent should be inactive before considered "slow"
-	MaxRatioEnabled                    *bool                   `json:"max_ratio_enabled,omitempty"`                      // True if share ratio limit is enabled
-	MaxRatio                           *float64                `json:"max_ratio,omitempty"`                              // Get the global share ratio limit
-	MaxRatioAct                        *MaxRatioAct            `json:"max_ratio_act,omitempty"`                          // Action performed when a torrent reaches the maximum share ratio.
-	ListenPort                         *int                    `json:"listen_port,omitempty"`                            // Port for incoming connections
-	UPnP                               *bool                   `json:"upnp,omitempty"`                                   // True if UPnP/NAT-PMP is enabled
-	RandomPort                         *bool                   `json:"random_port,omitempty"`                            // True if the port is randomly selected
-	DlLimit                            *int                    `json:"dl_limit,omitempty"`                               // Global download speed limit in KiB/s; -1 means no limit is applied
-	UpLimit                            *int                    `json:"up_limit,omitempty"`                               // Global upload speed limit in KiB/s; -1 means no limit is applied
-	MaxConnec                          *int                    `json:"max_connec,omitempty"`                             // Maximum global number of simultaneous connections
-	MaxConnecPerTorrent                *int                    `json:"max_connec_per_torrent,omitempty"`                 // Maximum number of simultaneous connections per torrent
-	MaxUploads                         *int                    `json:"max_uploads,omitempty"`                            // Maximum number of upload slots
-	MaxUploadsPerTorrent               *int                    `json:"max_uploads_per_torrent,omitempty"`                // Maximum number of upload slots per torrent
-	StopTrackerTimeout                 *int                    `json:"stop_tracker_timeout,omitempty"`                   // Timeout in seconds for a stopped announce request to trackers
-	EnablePieceExtentAffinity          *bool                   `json:"enable_piece_extent_affinity,omitempty"`           // True if the advanced libtorrent option https://www.libtorrent.org/reference-Settings.html#piece_extent_affinity is enabled
-	BittorrentProtocol                 *BittorrentProtocol     `json:"bittorrent_protocol,omitempty"`                    // Bittorrent Protocol to use
-	LimitUtpRate                       *bool                   `json:"limit_utp_rate,omitempty"`                         // True if [du]l_limit should be applied to uTP connections; this option is only available in qBittorent built against libtorrent version 0.16.X and higher
-	LimitTCPOverhead                   *bool                   `json:"limit_tcp_overhead,omitempty"`                     // True if [du]l_limit should be applied to estimated TCP overhead (service data: e.g. packet headers)
-	LimitLanPeers                      *bool                   `json:"limit_lan_peers,omitempty"`                        // True if [du]l_limit should be applied to peers on the LAN
-	AltDlLimit                         *int                    `json:"alt_dl_limit,omitempty"`                           // Alternative global download speed limit in KiB/s
-	AltUpLimit                         *int                    `json:"alt_up_limit,omitempty"`                           // Alternative global upload speed limit in KiB/s
-	SchedulerEnabled                   *bool                   `json:"scheduler_enabled,omitempty"`                      // True if alternative limits should be applied according to schedule
-	ScheduleFromHour                   *int                    `json:"schedule_from_hour,omitempty"`                     // Scheduler starting hour
-	ScheduleFromMin                    *int                    `json:"schedule_from_min,omitempty"`                      // Scheduler starting minute
-	ScheduleToHour                     *int                    `json:"schedule_to_hour,omitempty"`                       // Scheduler ending hour
-	ScheduleToMin                      *int                    `json:"schedule_to_min,omitempty"`                        // Scheduler ending minute
-	SchedulerDays                      *SchedulerDays          `json:"scheduler_days,omitempty"`                         // Scheduler days. See possible values here below
-	DHT                                *bool                   `json:"dht,omitempty"`                                    // True if DHT is enabled
-	PeX                                *bool                   `json:"pex,omitempty"`                                    // True if PeX is enabled
-	LSD                                *bool                   `json:"lsd,omitempty"`                                    // True if LSD is enabled
-	Encryption                         *EncryptionMode         `json:"encryption,omitempty"`                             // Transmission encryption usage
-	AnonymousMode                      *bool                   `json:"anonymous_mode,omitempty"`                         // If true anonymous mode will be enabled; read more at https://github.com/qbittorrent/qBittorrent/wiki/Anonymous-Mode; this option is only available in qBittorent built against libtorrent version 0.16.X and higher
-	ProxyType                          *ProxyType              `json:"proxy_type,omitempty"`                             // Proxy usage
-	ProxyIP                            *string                 `json:"proxy_ip,omitempty"`                               // Proxy IP address or domain name
-	ProxyPort                          *int                    `json:"proxy_port,omitempty"`                             // Proxy port
-	ProxyPeerConnections               *bool                   `json:"proxy_peer_connections,omitempty"`                 // True if peer and web seed connections should be proxified; this option will have any effect only in qBittorent built against libtorrent version 0.16.X and higher
-	ProxyAuthEnabled                   *bool                   `json:"proxy_auth_enabled,omitempty"`                     // True proxy requires authentication; doesn't apply to SOCKS4 proxies
-	ProxyUsername                      *string                 `json:"proxy_username,omitempty"`                         // Username for proxy authentication
-	ProxyPassword                      *string                 `json:"proxy_password,omitempty"`                         // Password for proxy authentication
-	ProxyTorrentsOnly                  *bool                   `json:"proxy_torrents_only,omitempty"`                    // True if proxy is only used for torrents
-	IPFilterEnabled                    *bool                   `json:"ip_filter_enabled,omitempty"`                      // True if external IP filter should be enabled
-	IPFilterPath                       *string                 `json:"ip_filter_path,omitempty"`                         // Path to IP filter file (.dat, .p2p, .p2b files are supported); path is separated by slashes
-	IPFilterTrackers                   *bool                   `json:"ip_filter_trackers,omitempty"`                     // True if IP filters are applied to trackers
-	WebUIDomainList                    *string                 `json:"web_ui_domain_list,omitempty"`                     // Semicolon-separated list of domains to accept when performing Host header validation
-	WebUIAddress                       *string                 `json:"web_ui_address,omitempty"`                         // IP address to use for the WebUI
-	WebUIPort                          *int                    `json:"web_ui_port,omitempty"`                            // WebUI
-	WebUIUpnp                          *bool                   `json:"web_ui_upnp,omitempty"`                            // True if UPnP is used for the WebUI port
-	WebUIUsername                      *string                 `json:"web_ui_username,omitempty"`                        // WebUI username
-	WebUIPassword                      *string                 `json:"web_ui_password,omitempty"`                        // For API ≥ v2.3.0: Plaintext WebUI password, not readable, write-only. For API < v2.3.0: MD5 hash of WebUI password, hash is generated from the following string: username:Web UI Access:plain_text_web_ui_password
-	WebUICsrfProtectionEnabled         *bool                   `json:"web_ui_csrf_protection_enabled,omitempty"`         // True if WebUI CSRF protection is enabled
-	WebUIClickjackingProtectionEnabled *bool                   `json:"web_ui_clickjacking_protection_enabled,omitempty"` // True if WebUI clickjacking protection is enabled
-	WebUISecureCookieEnabled           *bool                   `json:"web_ui_secure_cookie_enabled,omitempty"`           // True if WebUI cookie Secure flag is enabled
-	WebUIMaxAuthFailCount              *int                    `json:"web_ui_max_auth_fail_count,omitempty"`             // Maximum number of authentication failures before WebUI access ban
-	WebUIBanDuration                   *int                    `json:"web_ui_ban_duration,omitempty"`                    // WebUI access ban duration in seconds
-	WebUISessionTimeout                *int                    `json:"web_ui_session_timeout,omitempty"`                 // 	Seconds until WebUI is automatically signed off
-	WebUIHostHeaderValidationEnabled   *bool                   `json:"web_ui_host_header_validation_enabled,omitempty"`  // True if WebUI host header validation is enabled
-	BypassLocalAuth                    *bool                   `json:"bypass_local_auth,omitempty"`                      // True if authentication challenge for loopback address (127.0.0.1) should be disabled
-	BypassAuthSubnetWhitelistEnabled   *bool                   `json:"bypass_auth_subnet_whitelist_enabled,omitempty"`   // True if webui authentication should be bypassed for clients whose ip resides within (at least) one of the subnets on the whitelist
-	BypassAuthSubnetWhitelist          *string                 `json:"bypass_auth_subnet_whitelist,omitempty"`           // (White)list of ipv4/ipv6 subnets for which webui authentication should be bypassed; list entries are separated by commas
-	AlternativeWebuiEnabled            *bool                   `json:"alternative_webui_enabled,omitempty"`              // True if an alternative WebUI should be used
-	AlternativeWebuiPath               *string                 `json:"alternative_webui_path,omitempty"`                 // File path to the alternative WebUI
-	UseHTTPS                           *bool                   `json:"use_https,omitempty"`                              // True if WebUI HTTPS access is enabled
-	WebUIHTTPSKeyPath                  *string                 `json:"web_ui_https_key_path,omitempty"`                  // Path to SSL keyfile
-	WebUIHTTPSCertPath                 *string                 `json:"web_ui_https_cert_path,omitempty"`                 // Path to SSL certificate
-	DynDNSEnabled                      *bool                   `json:"dyndns_enabled,omitempty"`                         // True if server DNS should be updated dynamically
-	DynDNSService                      *DynDNSService          `json:"dyndns_service,omitempty"`                         // DynDNS service to use
-	DynDNSUsername                     *string                 `json:"dyndns_username,omitempty"`                        // Username for DDNS service
-	DynDNSPassword                     *string                 `json:"dyndns_password,omitempty"`                        // Password for DDNS service
-	DynDNSDomain                       *string                 `json:"dyndns_domain,omitempty"`                          // Your DDNS domain name
-	RSSRefreshInterval                 *int                    `json:"rss_refresh_interval,omitempty"`                   // RSS refresh interval
-	RSSMaxArticlesPerFeed              *int                    `json:"rss_max_articles_per_feed,omitempty"`              // Max stored articles per RSS feed
-	RSSProcessingEnabled               *bool                   `json:"rss_processing_enabled,omitempty"`                 // Enable processing of RSS feeds
-	RSSAutoDownloadingEnabled          *bool                   `json:"rss_auto_downloading_enabled,omitempty"`           // Enable auto-downloading of torrents from the RSS feeds
-	RSSDownloadRepackProperEpisodes    *bool                   `json:"rss_download_repack_proper_episodes,omitempty"`    // Enable downloading of repack/proper Episodes
-	RSSSmartEpisodeFilters             *string                 `json:"rss_smart_episode_filters,omitempty"`              // List of RSS Smart Episode Filters
-	AddTrackersEnabled                 *bool                   `json:"add_trackers_enabled,omitempty"`                   // Enable automatic adding of trackers to new torrents
-	AddTrackers                        *string                 `json:"add_trackers,omitempty"`                           // List of trackers to add to new torrent
-	WebUIUseCustomHTTPHeadersEnabled   *bool                   `json:"web_ui_use_custom_http_headers_enabled,omitempty"` // Enable custom http headers
-	WebUICustomHTTPHeaders             *string                 `json:"web_ui_custom_http_headers,omitempty"`             // List of custom http headers
-	MaxSeedingTimeEnabled              *bool                   `json:"max_seeding_time_enabled,omitempty"`               // True enables max seeding time
-	MaxSeedingTime                     *int                    `json:"max_seeding_time,omitempty"`                       // Number of minutes to seed a torrent
-	AnnounceIP                         *string                 `json:"announce_ip,omitempty"`                            // IP address reported to trackers. Empty string means automatic detection
-	AnnounceToAllTiers                 *bool                   `json:"announce_to_all_tiers,omitempty"`                  // True always announce to all tiers
-	AnnounceToAllTrackers              *bool                   `json:"announce_to_all_trackers,omitempty"`               // True always announce to all trackers in a tier
-	AsyncIoThreads                     *int                    `json:"async_io_threads,omitempty"`                       // Number of asynchronous I/O threads
-	BannedIPs                          *string                 `json:"banned_IPs,omitempty"`                             // List of banned IPs
-	CheckingMemoryUse                  *int                    `json:"checking_memory_use,omitempty"`                    // Outstanding memory when checking torrents in MiB
-	CurrentInterfaceAddress            *string                 `json:"current_interface_address,omitempty"`              // IP Address to bind to. Empty String means All addresses
-	CurrentNetworkInterface            *string                 `json:"current_network_interface,omitempty"`              // Network Interface used
-	DiskCache                          *int                    `json:"disk_cache,omitempty"`                             // Disk cache used in MiB
-	DiskCacheTTL                       *int                    `json:"disk_cache_ttl,omitempty"`                         // Disk cache expiry interval in seconds
-	EmbeddedTrackerPort                *int                    `json:"embedded_tracker_port,omitempty"`                  // Port used for embedded tracker
-	EnableCoalesceReadWrite            *bool                   `json:"enable_coalesce_read_write,omitempty"`             // True enables coalesce reads & writes
-	EnableEmbeddedTracker              *bool                   `json:"enable_embedded_tracker,omitempty"`                // True enables embedded tracker
-	EnableMultiConnectionsFromSameIP   *bool                   `json:"enable_multi_connections_from_same_ip,omitempty"`  // True allows multiple connections from the same IP address
-	EnableOSCache                      *bool                   `json:"enable_os_cache,omitempty"`                        // True enables OS cache
-	EnableUploadSuggestions            *bool                   `json:"enable_upload_suggestions,omitempty"`              // True enables sending of upload piece suggestions
-	FilePoolSize                       *int                    `json:"file_pool_size,omitempty"`                         // File pool size
-	OutgoingPortsMax                   *int                    `json:"outgoing_ports_max,omitempty"`                     // Maximal outgoing port (0: Disabled)
-	OutgoingPortsMin                   *int                    `json:"outgoing_ports_min,omitempty"`                     // Minimal outgoing port (0: Disabled)
-	RecheckCompletedTorrents           *bool                   `json:"recheck_completed_torrents,omitempty"`             // True rechecks torrents on completion
-	ResolvePeerCountries               *bool                   `json:"resolve_peer_countries,omitempty"`                 // True resolves peer countries
-	SaveResumeDataInterval             *int                    `json:"save_resume_data_interval,omitempty"`              // Save resume data interval in min
-	SendBufferLowWatermark             *int                    `json:"send_buffer_low_watermark,omitempty"`              // Send buffer low watermark in KiB
-	SendBufferWatermark                *int                    `json:"send_buffer_watermark,omitempty"`                  // Send buffer watermark in KiB
-	SendBufferWatermarkFactor          *int                    `json:"send_buffer_watermark_factor,omitempty"`           // Send buffer watermark factor in percent
-	SocketBacklogSize                  *int                    `json:"socket_backlog_size,omitempty"`                    // Socket backlog size
-	UploadChokingAlgorithm             *UploadChokingAlgorithm `json:"upload_choking_algorithm,omitempty"`               // Upload choking algorithm used (see list of possible values below)
-	UploadSlotsBehavior                *UploadSlotsBehavior    `json:"upload_slots_behavior,omitempty"`                  // Upload slots behavior used (see list of possible values below)
-	UPnPLeaseDuration                  *int                    `json:"upnp_lease_duration,omitempty"`                    // UPnP lease duration (0: Permanent lease)
-	UTPTCPMixedMode                    *UTPTCPMixedMode        `json:"utp_tcp_mixed_mode,omitempty"`                     // μTP-TCP mixed mode algorithm (see list of possible values below)
+	/* Behavior */
+	Locale *string `json:"locale,omitempty"` // Currently selected language (e.g. en_GB for English)
+	// undocumented
+	PerformanceWarning *bool `json:"performance_warning,omitempty"` // True if libtorrent performance warnings are logged
+	// undocumented
+	StatusBarExternalIP *bool `json:"status_bar_external_ip,omitempty"` // True if the external IP addresses are displayed in the status bar (qBittorrent ≥ 5.1)
+	// undocumented
+	ConfirmTorrentDeletion *bool `json:"confirm_torrent_deletion,omitempty"` // True if a confirmation is asked before deleting torrents (qBittorrent ≥ 5.1)
+	// undocumented
+	StoreSearchJobs *bool `json:"store_search_jobs,omitempty"` // True if search jobs are saved and restored on restart (qBittorrent ≥ 5.3)
+	// undocumented
+	StoreSearchJobResults *bool `json:"store_search_job_results,omitempty"` // True if the results of the saved search jobs are saved too (qBittorrent ≥ 5.3)
+	// undocumented
+	FileLogEnabled *bool `json:"file_log_enabled,omitempty"` // True if the log is written to a file
+	// undocumented
+	FileLogPath *string `json:"file_log_path,omitempty"` // Folder where the log file is written
+	// undocumented
+	FileLogBackupEnabled *bool `json:"file_log_backup_enabled,omitempty"` // True if the log file is backed up (rotated) once it reaches FileLogMaxSize
+	// undocumented
+	FileLogMaxSize *int `json:"file_log_max_size,omitempty"` // Size of the log file that triggers a backup (KiB)
+	// undocumented
+	FileLogDeleteOld *bool `json:"file_log_delete_old,omitempty"` // True if the log backups older than FileLogAge are deleted
+	// undocumented
+	FileLogAge *int `json:"file_log_age,omitempty"` // Age of the log backups to delete, in FileLogAgeType units
+	// undocumented
+	FileLogAgeType *int `json:"file_log_age_type,omitempty"` // Unit of FileLogAge: 0 = days, 1 = months, 2 = years
+	// undocumented
+	DeleteTorrentContentFiles *bool `json:"delete_torrent_content_files,omitempty"` // True if deleting the content files is preselected when removing a torrent
+
+	/* Downloads */
+	// undocumented
+	TorrentContentLayout *ContentLayout `json:"torrent_content_layout,omitempty"` // Default content layout of the new torrents (replaces create_subfolder_enabled)
+	// undocumented
+	AddToTopOfQueue *bool `json:"add_to_top_of_queue,omitempty"` // True if new torrents are added to the top of the queue
+	// undocumented
+	AddStoppedEnabled *bool `json:"add_stopped_enabled,omitempty"` // True if new torrents are added stopped (replaces start_paused_enabled)
+	// undocumented
+	TorrentStopCondition *StopCondition `json:"torrent_stop_condition,omitempty"` // Default condition that stops the new torrents
+	// undocumented
+	MergeTrackers      *bool                      `json:"merge_trackers,omitempty"`       // True if the trackers of a torrent added again are merged into the existing torrent
+	AutoDeleteMode     *TorrentFileAutoDeleteMode `json:"auto_delete_mode,omitempty"`     // Deletion of the .torrent files once added
+	PreallocateAll     *bool                      `json:"preallocate_all,omitempty"`      // True if disk space should be pre-allocated for all files
+	IncompleteFilesExt *bool                      `json:"incomplete_files_ext,omitempty"` // True if ".!qB" should be appended to incomplete files
+	// undocumented
+	UseUnwantedFolder         *bool   `json:"use_unwanted_folder,omitempty"`           // True if the files not selected for download are kept in a ".unwanted" folder
+	AutoTMMEnabled            *bool   `json:"auto_tmm_enabled,omitempty"`              // True if Automatic Torrent Management is enabled by default
+	TorrentChangedTmmEnabled  *bool   `json:"torrent_changed_tmm_enabled,omitempty"`   // True if torrent should be relocated when its Category changes
+	SavePathChangedTmmEnabled *bool   `json:"save_path_changed_tmm_enabled,omitempty"` // True if torrent should be relocated when the default save path changes
+	CategoryChangedTmmEnabled *bool   `json:"category_changed_tmm_enabled,omitempty"`  // True if torrent should be relocated when its Category's save path changes
+	SavePath                  *string `json:"save_path,omitempty"`                     // Default save path for torrents, separated by slashes
+	TempPathEnabled           *bool   `json:"temp_path_enabled,omitempty"`             // True if folder for incomplete torrents is enabled
+	TempPath                  *string `json:"temp_path,omitempty"`                     // Path for incomplete torrents, separated by slashes
+	// undocumented
+	UseCategoryPathsInManualMode *bool `json:"use_category_paths_in_manual_mode,omitempty"` // True if the category paths are used by the torrents not managed by Automatic Torrent Management
+	// undocumented
+	UseSubcategories *bool `json:"use_subcategories,omitempty"` // True if subcategories are enabled (qBittorrent ≤ 5.1, always enabled since 5.2)
+	// undocumented
+	TorrentFilesBackupEnabled *bool `json:"torrent_files_backup_enabled,omitempty"` // True if a backup copy of the added .torrent files is saved (qBittorrent ≥ 5.3, replaces export_dir)
+	// undocumented
+	TorrentFilesBackupDir *string `json:"torrent_files_backup_dir,omitempty"` // Folder of the .torrent files backup copies (qBittorrent ≥ 5.3)
+	// undocumented
+	TorrentFilesFinishedBackupDirEnabled *bool `json:"torrent_files_finished_backup_dir_enabled,omitempty"` // True if the backup copies are moved to TorrentFilesFinishedBackupDir once the torrent is finished (qBittorrent ≥ 5.3, replaces export_dir_fin)
+	// undocumented
+	TorrentFilesFinishedBackupDir *string `json:"torrent_files_finished_backup_dir,omitempty"` // Folder of the backup copies of the finished torrents (qBittorrent ≥ 5.3)
+	// undocumented
+	RemoveTorrentFileBackup *bool           `json:"remove_torrent_file_backup,omitempty"` // True if the .torrent file backup is deleted when the torrent is removed (qBittorrent ≥ 5.3)
+	ScanDirs                *map[string]any `json:"scan_dirs,omitempty"`                  // Directories to watch for torrent files (deprecated by the server). Keys are paths, values are 0 (download to the monitored folder), 1 (download to the default save path) or a destination path. A pointer so that an empty map (sent as {}) removes every watched folder, while nil leaves them unchanged
+	ExportDir               *string         `json:"export_dir,omitempty"`                 // Path to directory to copy .torrent files to. Slashes are used as path separators (qBittorrent ≤ 5.2, see TorrentFilesBackupDir)
+	ExportDirFin            *string         `json:"export_dir_fin,omitempty"`             // Path to directory to copy .torrent files of completed downloads to. Slashes are used as path separators (qBittorrent ≤ 5.2, see TorrentFilesFinishedBackupDir)
+	// undocumented
+	ExcludedFileNamesEnabled *bool `json:"excluded_file_names_enabled,omitempty"` // True if the files matching ExcludedFileNames are not downloaded
+	// undocumented
+	ExcludedFileNames       *string `json:"excluded_file_names,omitempty"`       // Newline-separated list of file name patterns excluded from download
+	MailNotificationEnabled *bool   `json:"mail_notification_enabled,omitempty"` // True if e-mail notification should be enabled
+	MailNotificationSender  *string `json:"mail_notification_sender,omitempty"`  // e-mail where notifications should originate from
+	MailNotificationEmail   *string `json:"mail_notification_email,omitempty"`   // e-mail to send notifications to
+	MailNotificationSMTP    *string `json:"mail_notification_smtp,omitempty"`    // smtp server for e-mail notifications
+	// undocumented
+	MailNotificationEncryptionType *SMTPEncryptionType `json:"mail_notification_encryption_type,omitempty"` // Encryption of the smtp connection (qBittorrent ≥ 5.3, replaces mail_notification_ssl_enabled)
+	MailNotificationSslEnabled     *bool               `json:"mail_notification_ssl_enabled,omitempty"`     // True if smtp server requires SSL connection (qBittorrent ≤ 5.2, see MailNotificationEncryptionType)
+	MailNotificationAuthEnabled    *bool               `json:"mail_notification_auth_enabled,omitempty"`    // True if smtp server requires authentication
+	MailNotificationUsername       *string             `json:"mail_notification_username,omitempty"`        // Username for smtp authentication
+	MailNotificationPassword       *string             `json:"mail_notification_password,omitempty"`        // Password for smtp authentication
+	// undocumented
+	AutorunOnTorrentAddedEnabled *bool `json:"autorun_on_torrent_added_enabled,omitempty"` // True if an external program should be run when a torrent is added
+	// undocumented
+	AutorunOnTorrentAddedProgram *string `json:"autorun_on_torrent_added_program,omitempty"` // Program to run if AutorunOnTorrentAddedEnabled is enabled (same placeholders as AutorunProgram)
+	AutorunEnabled               *bool   `json:"autorun_enabled,omitempty"`                  // True if external program should be run after torrent has finished downloading
+	AutorunProgram               *string `json:"autorun_program,omitempty"`                  // Program path/name/arguments to run if AutorunEnabled is enabled; path is separated by slashes; you can use %f and %n arguments, which will be expanded by qBittorrent as path_to_torrent_file and torrent_name (from the GUI; not the .torrent file name) respectively
+
+	/* Connection */
+	ListenPort *int `json:"listen_port,omitempty"` // Port for incoming connections
+	// undocumented
+	SSLEnabled *bool `json:"ssl_enabled,omitempty"` // True if SSL torrents are supported (dedicated listening port SSLListenPort)
+	// undocumented
+	SSLListenPort        *int  `json:"ssl_listen_port,omitempty"`         // Listening port of the SSL torrents
+	RandomPort           *bool `json:"random_port,omitempty"`             // True if the port is randomly selected (deprecated by the server: true when ListenPort is 0)
+	UPnP                 *bool `json:"upnp,omitempty"`                    // True if UPnP/NAT-PMP is enabled
+	MaxConnec            *int  `json:"max_connec,omitempty"`              // Maximum global number of simultaneous connections (-1 if unlimited)
+	MaxConnecPerTorrent  *int  `json:"max_connec_per_torrent,omitempty"`  // Maximum number of simultaneous connections per torrent (-1 if unlimited)
+	MaxUploads           *int  `json:"max_uploads,omitempty"`             // Maximum number of upload slots (-1 if unlimited)
+	MaxUploadsPerTorrent *int  `json:"max_uploads_per_torrent,omitempty"` // Maximum number of upload slots per torrent (-1 if unlimited)
+	// undocumented
+	I2PEnabled *bool `json:"i2p_enabled,omitempty"` // True if the I2P network is enabled
+	// undocumented
+	I2PAddress *string `json:"i2p_address,omitempty"` // Address of the I2P SAM bridge
+	// undocumented
+	I2PPort *int `json:"i2p_port,omitempty"` // Port of the I2P SAM bridge
+	// undocumented
+	I2PMixedMode *bool `json:"i2p_mixed_mode,omitempty"` // True if I2P torrents may also connect to regular (non I2P) peers
+	// undocumented
+	I2PPeXEnabled *bool `json:"i2p_pex_enabled,omitempty"` // True if Peer Exchange is enabled for I2P torrents (qBittorrent ≥ 5.3)
+	// undocumented
+	I2PInboundQuantity *int `json:"i2p_inbound_quantity,omitempty"` // Number of I2P inbound tunnels
+	// undocumented
+	I2POutboundQuantity *int `json:"i2p_outbound_quantity,omitempty"` // Number of I2P outbound tunnels
+	// undocumented
+	I2PInboundLength *int `json:"i2p_inbound_length,omitempty"` // Length (hops) of the I2P inbound tunnels
+	// undocumented
+	I2POutboundLength *int `json:"i2p_outbound_length,omitempty"` // Length (hops) of the I2P outbound tunnels
+	// undocumented
+	I2PInboundLengthVariance *int `json:"i2p_inbound_length_variance,omitempty"` // Random variance (hops) of the I2P inbound tunnels length (qBittorrent ≥ 5.3)
+	// undocumented
+	I2POutboundLengthVariance *int       `json:"i2p_outbound_length_variance,omitempty"` // Random variance (hops) of the I2P outbound tunnels length (qBittorrent ≥ 5.3)
+	ProxyType                 *ProxyType `json:"proxy_type,omitempty"`                   // Proxy usage
+	ProxyIP                   *string    `json:"proxy_ip,omitempty"`                     // Proxy IP address or domain name
+	ProxyPort                 *int       `json:"proxy_port,omitempty"`                   // Proxy port
+	ProxyAuthEnabled          *bool      `json:"proxy_auth_enabled,omitempty"`           // True proxy requires authentication; doesn't apply to SOCKS4 proxies
+	ProxyUsername             *string    `json:"proxy_username,omitempty"`               // Username for proxy authentication
+	ProxyPassword             *string    `json:"proxy_password,omitempty"`               // Password for proxy authentication
+	// undocumented
+	ProxyHostnameLookup *bool `json:"proxy_hostname_lookup,omitempty"` // True if host names are resolved through the proxy
+	// undocumented
+	ProxyBittorrent      *bool `json:"proxy_bittorrent,omitempty"`       // True if the proxy is used for BitTorrent purposes
+	ProxyPeerConnections *bool `json:"proxy_peer_connections,omitempty"` // True if peer and web seed connections should be proxified
+	// undocumented
+	ProxyRSS *bool `json:"proxy_rss,omitempty"` // True if the proxy is used for RSS purposes
+	// undocumented
+	ProxyMisc        *bool   `json:"proxy_misc,omitempty"`         // True if the proxy is used for general purposes
+	IPFilterEnabled  *bool   `json:"ip_filter_enabled,omitempty"`  // True if external IP filter should be enabled
+	IPFilterPath     *string `json:"ip_filter_path,omitempty"`     // Path to IP filter file (.dat, .p2p, .p2b files are supported); path is separated by slashes
+	IPFilterTrackers *bool   `json:"ip_filter_trackers,omitempty"` // True if IP filters are applied to trackers
+	BannedIPs        *string `json:"banned_IPs,omitempty"`         // Newline-separated list of banned IP addresses
+
+	/* Speed */
+	DlLimit            *int                `json:"dl_limit,omitempty"`            // Global download speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
+	UpLimit            *int                `json:"up_limit,omitempty"`            // Global upload speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
+	AltDlLimit         *int                `json:"alt_dl_limit,omitempty"`        // Alternative global download speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
+	AltUpLimit         *int                `json:"alt_up_limit,omitempty"`        // Alternative global upload speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
+	BittorrentProtocol *BittorrentProtocol `json:"bittorrent_protocol,omitempty"` // Bittorrent Protocol to use
+	LimitUtpRate       *bool               `json:"limit_utp_rate,omitempty"`      // True if [du]l_limit should be applied to uTP connections
+	LimitTCPOverhead   *bool               `json:"limit_tcp_overhead,omitempty"`  // True if [du]l_limit should be applied to estimated TCP overhead (service data: e.g. packet headers)
+	LimitLanPeers      *bool               `json:"limit_lan_peers,omitempty"`     // True if [du]l_limit should be applied to peers on the LAN
+	SchedulerEnabled   *bool               `json:"scheduler_enabled,omitempty"`   // True if alternative limits should be applied according to schedule
+	ScheduleFromHour   *int                `json:"schedule_from_hour,omitempty"`  // Scheduler starting hour (only applied together with ScheduleFromMin)
+	ScheduleFromMin    *int                `json:"schedule_from_min,omitempty"`   // Scheduler starting minute (only applied together with ScheduleFromHour)
+	ScheduleToHour     *int                `json:"schedule_to_hour,omitempty"`    // Scheduler ending hour (only applied together with ScheduleToMin)
+	ScheduleToMin      *int                `json:"schedule_to_min,omitempty"`     // Scheduler ending minute (only applied together with ScheduleToHour)
+	SchedulerDays      *SchedulerDays      `json:"scheduler_days,omitempty"`      // Scheduler days
+
+	/* BitTorrent */
+	DHT           *bool           `json:"dht,omitempty"`            // True if DHT is enabled
+	PeX           *bool           `json:"pex,omitempty"`            // True if PeX is enabled
+	LSD           *bool           `json:"lsd,omitempty"`            // True if LSD is enabled
+	Encryption    *EncryptionMode `json:"encryption,omitempty"`     // Transmission encryption usage
+	AnonymousMode *bool           `json:"anonymous_mode,omitempty"` // If true anonymous mode will be enabled; read more at https://github.com/qbittorrent/qBittorrent/wiki/Anonymous-Mode
+	// undocumented
+	MaxActiveCheckingTorrents  *int     `json:"max_active_checking_torrents,omitempty"`   // Maximum number of torrents checked simultaneously
+	QueueingEnabled            *bool    `json:"queueing_enabled,omitempty"`               // True if torrent queuing is enabled
+	MaxActiveDownloads         *int     `json:"max_active_downloads,omitempty"`           // Maximum number of active simultaneous downloads (-1 if unlimited)
+	MaxActiveTorrents          *int     `json:"max_active_torrents,omitempty"`            // Maximum number of active simultaneous downloads and uploads (-1 if unlimited)
+	MaxActiveUploads           *int     `json:"max_active_uploads,omitempty"`             // Maximum number of active simultaneous uploads (-1 if unlimited)
+	DontCountSlowTorrents      *bool    `json:"dont_count_slow_torrents,omitempty"`       // If true torrents w/o any activity (stalled ones) will not be counted towards max_active_* limits; see https://www.libtorrent.org/reference-Settings.html#dont_count_slow_torrents for more information
+	SlowTorrentDlRateThreshold *int     `json:"slow_torrent_dl_rate_threshold,omitempty"` // Download rate in KiB/s for a torrent to be considered "slow"
+	SlowTorrentUlRateThreshold *int     `json:"slow_torrent_ul_rate_threshold,omitempty"` // Upload rate in KiB/s for a torrent to be considered "slow"
+	SlowTorrentInactiveTimer   *int     `json:"slow_torrent_inactive_timer,omitempty"`    // Seconds a torrent should be inactive before considered "slow"
+	MaxRatioEnabled            *bool    `json:"max_ratio_enabled,omitempty"`              // True if share ratio limit is enabled (see SetApplicationPreferences for how it combines with MaxRatio)
+	MaxRatio                   *float64 `json:"max_ratio,omitempty"`                      // Global share ratio limit (-1 if disabled)
+	MaxSeedingTimeEnabled      *bool    `json:"max_seeding_time_enabled,omitempty"`       // True enables max seeding time (see SetApplicationPreferences for how it combines with MaxSeedingTime)
+	MaxSeedingTime             *int     `json:"max_seeding_time,omitempty"`               // Global seeding time limit in minutes (-1 if disabled)
+	// undocumented
+	MaxInactiveSeedingTimeEnabled *bool `json:"max_inactive_seeding_time_enabled,omitempty"` // True enables max inactive seeding time (see SetApplicationPreferences for how it combines with MaxInactiveSeedingTime)
+	// undocumented
+	MaxInactiveSeedingTime *int `json:"max_inactive_seeding_time,omitempty"` // Global inactive seeding time limit in minutes (-1 if disabled)
+	// undocumented
+	ShareLimitsMode    *ShareLimitsMode `json:"share_limits_mode,omitempty"`    // How the global share limits combine (qBittorrent ≥ 5.3)
+	MaxRatioAct        *MaxRatioAct     `json:"max_ratio_act,omitempty"`        // Action performed when a torrent reaches a global share limit
+	AddTrackersEnabled *bool            `json:"add_trackers_enabled,omitempty"` // Enable automatic adding of trackers to new torrents
+	AddTrackers        *string          `json:"add_trackers,omitempty"`         // Newline-separated list of trackers to add to new torrents
+	// undocumented
+	AddTrackersFromURLEnabled *bool `json:"add_trackers_from_url_enabled,omitempty"` // True if the trackers listed at AddTrackersURL are added to new torrents (qBittorrent ≥ 5.1)
+	// undocumented
+	AddTrackersURL *string `json:"add_trackers_url,omitempty"` // URL of a tracker list to add to new torrents (qBittorrent ≥ 5.1)
+	// undocumented
+	AddTrackersURLList *string `json:"add_trackers_url_list,omitempty"` // Newline-separated trackers last downloaded from AddTrackersURL (qBittorrent ≥ 5.1, read-only: ignored when setting)
+
+	/* WebUI */
+	WebUIDomainList                  *string `json:"web_ui_domain_list,omitempty"`                   // Semicolon-separated list of domains to accept when performing Host header validation
+	WebUIAddress                     *string `json:"web_ui_address,omitempty"`                       // IP address to use for the WebUI
+	WebUIPort                        *int    `json:"web_ui_port,omitempty"`                          // WebUI port
+	WebUIUpnp                        *bool   `json:"web_ui_upnp,omitempty"`                          // True if UPnP is used for the WebUI port
+	UseHTTPS                         *bool   `json:"use_https,omitempty"`                            // True if WebUI HTTPS access is enabled
+	WebUIHTTPSCertPath               *string `json:"web_ui_https_cert_path,omitempty"`               // Path to SSL certificate
+	WebUIHTTPSKeyPath                *string `json:"web_ui_https_key_path,omitempty"`                // Path to SSL keyfile
+	WebUIUsername                    *string `json:"web_ui_username,omitempty"`                      // WebUI username
+	WebUIPassword                    *string `json:"web_ui_password,omitempty"`                      // Plaintext WebUI password, write-only (never sent by the server)
+	BypassLocalAuth                  *bool   `json:"bypass_local_auth,omitempty"`                    // True if authentication challenge for loopback address (127.0.0.1) should be disabled
+	BypassAuthSubnetWhitelistEnabled *bool   `json:"bypass_auth_subnet_whitelist_enabled,omitempty"` // True if webui authentication should be bypassed for clients whose ip resides within (at least) one of the subnets on the whitelist
+	BypassAuthSubnetWhitelist        *string `json:"bypass_auth_subnet_whitelist,omitempty"`         // (White)list of ipv4/ipv6 subnets for which webui authentication should be bypassed: newline-separated when sent by the server, newlines and commas are both accepted when setting
+	WebUIMaxAuthFailCount            *int    `json:"web_ui_max_auth_fail_count,omitempty"`           // Maximum number of authentication failures before WebUI access ban
+	WebUIBanDuration                 *int    `json:"web_ui_ban_duration,omitempty"`                  // WebUI access ban duration in seconds
+	WebUISessionTimeout              *int    `json:"web_ui_session_timeout,omitempty"`               // Seconds until WebUI is automatically signed off
+	// undocumented
+	WebUISessionsCountLimit *int `json:"web_ui_sessions_count_limit,omitempty"` // Maximum number of simultaneous WebUI sessions (qBittorrent ≥ 5.3)
+	// undocumented
+	WebUIAPIKey                        *string `json:"web_ui_api_key,omitempty"`                         // WebUI API key, empty if none (qBittorrent ≥ 5.2, read-only: ignored when setting). This is a secret.
+	AlternativeWebuiEnabled            *bool   `json:"alternative_webui_enabled,omitempty"`              // True if an alternative WebUI should be used
+	AlternativeWebuiPath               *string `json:"alternative_webui_path,omitempty"`                 // File path to the alternative WebUI
+	WebUIClickjackingProtectionEnabled *bool   `json:"web_ui_clickjacking_protection_enabled,omitempty"` // True if WebUI clickjacking protection is enabled
+	WebUICsrfProtectionEnabled         *bool   `json:"web_ui_csrf_protection_enabled,omitempty"`         // True if WebUI CSRF protection is enabled
+	WebUISecureCookieEnabled           *bool   `json:"web_ui_secure_cookie_enabled,omitempty"`           // True if WebUI cookie Secure flag is enabled
+	WebUIHostHeaderValidationEnabled   *bool   `json:"web_ui_host_header_validation_enabled,omitempty"`  // True if WebUI host header validation is enabled
+	WebUIUseCustomHTTPHeadersEnabled   *bool   `json:"web_ui_use_custom_http_headers_enabled,omitempty"` // Enable custom http headers
+	WebUICustomHTTPHeaders             *string `json:"web_ui_custom_http_headers,omitempty"`             // Newline-separated list of custom http headers
+	// undocumented
+	WebUIReverseProxyEnabled *bool `json:"web_ui_reverse_proxy_enabled,omitempty"` // True if reverse proxy support is enabled
+	// undocumented
+	WebUIReverseProxiesList *string        `json:"web_ui_reverse_proxies_list,omitempty"` // Semicolon-separated list of trusted reverse proxies
+	DynDNSEnabled           *bool          `json:"dyndns_enabled,omitempty"`              // True if server DNS should be updated dynamically
+	DynDNSService           *DynDNSService `json:"dyndns_service,omitempty"`              // DynDNS service to use
+	DynDNSUsername          *string        `json:"dyndns_username,omitempty"`             // Username for DDNS service
+	DynDNSPassword          *string        `json:"dyndns_password,omitempty"`             // Password for DDNS service
+	DynDNSDomain            *string        `json:"dyndns_domain,omitempty"`               // Your DDNS domain name
+
+	/* RSS */
+	RSSRefreshInterval *int `json:"rss_refresh_interval,omitempty"` // RSS feeds refresh interval in minutes
+	// undocumented
+	RSSFetchDelay                   *int64  `json:"rss_fetch_delay,omitempty"`                     // Delay between two fetches of the same RSS host in seconds
+	RSSMaxArticlesPerFeed           *int    `json:"rss_max_articles_per_feed,omitempty"`           // Max stored articles per RSS feed
+	RSSProcessingEnabled            *bool   `json:"rss_processing_enabled,omitempty"`              // Enable processing of RSS feeds
+	RSSAutoDownloadingEnabled       *bool   `json:"rss_auto_downloading_enabled,omitempty"`        // Enable auto-downloading of torrents from the RSS feeds
+	RSSDownloadRepackProperEpisodes *bool   `json:"rss_download_repack_proper_episodes,omitempty"` // Enable downloading of repack/proper Episodes
+	RSSSmartEpisodeFilters          *string `json:"rss_smart_episode_filters,omitempty"`           // Newline-separated list of RSS Smart Episode Filters
+
+	/* Advanced: qBittorrent */
+	// undocumented
+	ResumeDataStorageType *ResumeDataStorageType `json:"resume_data_storage_type,omitempty"` // Storage of the resume data (applied on restart)
+	// undocumented
+	TorrentContentRemoveOption *TorrentContentRemoveOption `json:"torrent_content_remove_option,omitempty"` // What happens to the content files deleted with a torrent
+	// undocumented
+	MemoryWorkingSetLimit   *int    `json:"memory_working_set_limit,omitempty"`  // Physical memory (RAM) usage limit in MiB (only applied on Windows)
+	CurrentNetworkInterface *string `json:"current_network_interface,omitempty"` // Network interface to bind to (identifier, empty for any interface)
+	// undocumented
+	CurrentInterfaceName    *string `json:"current_interface_name,omitempty"`    // Name of CurrentNetworkInterface (read-only: ignored when setting)
+	CurrentInterfaceAddress *string `json:"current_interface_address,omitempty"` // IP Address to bind to. Empty String means All addresses
+	SaveResumeDataInterval  *int    `json:"save_resume_data_interval,omitempty"` // Save resume data interval in minutes
+	// undocumented
+	SaveStatisticsInterval *int `json:"save_statistics_interval,omitempty"` // Save statistics interval in minutes (qBittorrent ≥ 5.1)
+	// undocumented
+	TorrentFileSizeLimit *int64 `json:"torrent_file_size_limit,omitempty"` // Maximum size of a .torrent file in bytes
+	// undocumented
+	ConfirmTorrentRecheck    *bool `json:"confirm_torrent_recheck,omitempty"`    // True if a confirmation is asked before rechecking torrents (qBittorrent ≥ 5.1)
+	RecheckCompletedTorrents *bool `json:"recheck_completed_torrents,omitempty"` // True rechecks torrents on completion
+	// undocumented
+	AppInstanceName *string `json:"app_instance_name,omitempty"` // Custom application instance name (shown in the WebUI title)
+	// undocumented
+	RefreshInterval *int `json:"refresh_interval,omitempty"` // Transfer list refresh interval in milliseconds
+	// undocumented
+	ResolvePeerHostNames *bool `json:"resolve_peer_host_names,omitempty"` // True resolves peer host names (qBittorrent ≥ 5.2)
+	ResolvePeerCountries *bool `json:"resolve_peer_countries,omitempty"`  // True resolves peer countries
+	// undocumented
+	ConfirmRemoveAllTags *bool `json:"confirm_remove_all_tags,omitempty"` // True if a confirmation is asked before removing all tags (qBittorrent ≥ 5.3)
+	// undocumented
+	ConfirmRemoveTrackerFromAllTorrents *bool `json:"confirm_remove_tracker_from_all_torrents,omitempty"` // True if a confirmation is asked before removing a tracker from all torrents (qBittorrent ≥ 5.3)
+	// undocumented
+	ReannounceWhenAddressChanged *bool `json:"reannounce_when_address_changed,omitempty"` // True reannounces to all trackers when the IP address or port changes
+	EnableEmbeddedTracker        *bool `json:"enable_embedded_tracker,omitempty"`         // True enables embedded tracker
+	EmbeddedTrackerPort          *int  `json:"embedded_tracker_port,omitempty"`           // Port used for embedded tracker
+	// undocumented
+	EmbeddedTrackerPortForwarding *bool `json:"embedded_tracker_port_forwarding,omitempty"` // True forwards the embedded tracker port with UPnP/NAT-PMP
+	// undocumented
+	MarkOfTheWeb *bool `json:"mark_of_the_web,omitempty"` // True marks the downloaded files with the Mark-of-the-Web (only applied on Windows and macOS)
+	// undocumented
+	IgnoreSSLErrors *bool `json:"ignore_ssl_errors,omitempty"` // True ignores the SSL errors of the HTTP downloads (qBittorrent ≥ 5.0.1)
+	// undocumented
+	PythonExecutablePath *string `json:"python_executable_path,omitempty"` // Path of the Python executable used by the search engine (empty for auto detection)
+	// undocumented
+	StartPaused *bool `json:"start_paused,omitempty"` // True starts the BitTorrent session paused (qBittorrent ≥ 5.3)
+	// undocumented
+	ShutdownTimeout *int `json:"shutdown_timeout,omitempty"` // Maximum time to wait for the session to shut down in seconds, -1 for no limit (qBittorrent ≥ 5.3)
+
+	/* Advanced: libtorrent */
+	// undocumented
+	BdecodeDepthLimit *int `json:"bdecode_depth_limit,omitempty"` // Maximum nesting depth of a bdecoded .torrent file
+	// undocumented
+	BdecodeTokenLimit *int `json:"bdecode_token_limit,omitempty"` // Maximum number of tokens of a bdecoded .torrent file
+	AsyncIoThreads    *int `json:"async_io_threads,omitempty"`    // Number of asynchronous I/O threads
+	// undocumented
+	HashingThreads    *int `json:"hashing_threads,omitempty"`     // Number of piece hashing threads
+	FilePoolSize      *int `json:"file_pool_size,omitempty"`      // Maximum number of simultaneously open files
+	CheckingMemoryUse *int `json:"checking_memory_use,omitempty"` // Outstanding memory when checking torrents in MiB
+	DiskCache         *int `json:"disk_cache,omitempty"`          // Disk cache used in MiB (-1 for automatic, only applied with libtorrent 1.2)
+	DiskCacheTTL      *int `json:"disk_cache_ttl,omitempty"`      // Disk cache expiry interval in seconds (only applied with libtorrent 1.2)
+	// undocumented
+	DiskQueueSize *int64 `json:"disk_queue_size,omitempty"` // Maximum outstanding disk write bytes before the peers are throttled (bytes)
+	// undocumented
+	DiskIOType *DiskIOType `json:"disk_io_type,omitempty"` // Disk I/O backend (applied on restart, libtorrent ≥ 2.0)
+	// undocumented
+	DiskIOReadMode *DiskIOReadMode `json:"disk_io_read_mode,omitempty"` // Disk I/O read mode
+	// undocumented
+	DiskIOWriteMode           *DiskIOWriteMode `json:"disk_io_write_mode,omitempty"`           // Disk I/O write mode
+	EnableCoalesceReadWrite   *bool            `json:"enable_coalesce_read_write,omitempty"`   // True enables coalesce reads & writes (only applied with libtorrent 1.2)
+	EnablePieceExtentAffinity *bool            `json:"enable_piece_extent_affinity,omitempty"` // True if the advanced libtorrent option https://www.libtorrent.org/reference-Settings.html#piece_extent_affinity is enabled
+	EnableUploadSuggestions   *bool            `json:"enable_upload_suggestions,omitempty"`    // True enables sending of upload piece suggestions
+	SendBufferWatermark       *int             `json:"send_buffer_watermark,omitempty"`        // Send buffer watermark in KiB
+	SendBufferLowWatermark    *int             `json:"send_buffer_low_watermark,omitempty"`    // Send buffer low watermark in KiB
+	SendBufferWatermarkFactor *int             `json:"send_buffer_watermark_factor,omitempty"` // Send buffer watermark factor in percent
+	// undocumented
+	ConnectionSpeed *int `json:"connection_speed,omitempty"` // Maximum number of outgoing connection attempts per second
+	// undocumented
+	SeedingOutgoingConnections *bool `json:"seeding_outgoing_connections,omitempty"` // True allows outgoing connections while seeding (qBittorrent ≥ 5.3)
+	// undocumented
+	SocketSendBufferSize *int `json:"socket_send_buffer_size,omitempty"` // Socket send buffer size in bytes (0 for the system default)
+	// undocumented
+	SocketReceiveBufferSize *int `json:"socket_receive_buffer_size,omitempty"` // Socket receive buffer size in bytes (0 for the system default)
+	SocketBacklogSize       *int `json:"socket_backlog_size,omitempty"`        // Socket listen backlog size (number of pending connections)
+	OutgoingPortsMin        *int `json:"outgoing_ports_min,omitempty"`         // Minimal outgoing port (0: Disabled)
+	OutgoingPortsMax        *int `json:"outgoing_ports_max,omitempty"`         // Maximal outgoing port (0: Disabled)
+	UPnPLeaseDuration       *int `json:"upnp_lease_duration,omitempty"`        // UPnP lease duration in seconds (0: Permanent lease)
+	// undocumented
+	PeerTOS         *int             `json:"peer_tos,omitempty"`           // DSCP value (type of service) of the peer connections packets
+	UTPTCPMixedMode *UTPTCPMixedMode `json:"utp_tcp_mixed_mode,omitempty"` // μTP-TCP mixed mode algorithm
+	// undocumented
+	HostnameCacheTTL *int `json:"hostname_cache_ttl,omitempty"` // Host name resolver cache TTL in seconds (qBittorrent ≥ 5.2)
+	// undocumented
+	IDNSupportEnabled                *bool `json:"idn_support_enabled,omitempty"`                   // True enables internationalized domain names support
+	EnableMultiConnectionsFromSameIP *bool `json:"enable_multi_connections_from_same_ip,omitempty"` // True allows multiple connections from the same IP address
+	// undocumented
+	EnableMultiConnectionsFromSamePeerID *bool `json:"enable_multi_connections_from_same_peer_id,omitempty"` // True allows multiple connections from the same peer ID (qBittorrent ≥ 5.3)
+	// undocumented
+	ValidateHTTPSTrackerCertificate *bool `json:"validate_https_tracker_certificate,omitempty"` // True validates the certificates of the HTTPS trackers
+	// undocumented
+	SSRFMitigation *bool `json:"ssrf_mitigation,omitempty"` // True enables the server-side request forgery mitigation
+	// undocumented
+	BlockPeersOnPrivilegedPorts *bool                   `json:"block_peers_on_privileged_ports,omitempty"` // True disallows connections to peers on privileged ports
+	UploadSlotsBehavior         *UploadSlotsBehavior    `json:"upload_slots_behavior,omitempty"`           // Upload slots behavior used
+	UploadChokingAlgorithm      *UploadChokingAlgorithm `json:"upload_choking_algorithm,omitempty"`        // Upload choking algorithm used
+	AnnounceToAllTrackers       *bool                   `json:"announce_to_all_trackers,omitempty"`        // True always announce to all trackers in a tier
+	AnnounceToAllTiers          *bool                   `json:"announce_to_all_tiers,omitempty"`           // True always announce to all tiers
+	AnnounceIP                  *string                 `json:"announce_ip,omitempty"`                     // IP address reported to trackers. Empty string means automatic detection
+	// undocumented
+	AnnouncePort *int `json:"announce_port,omitempty"` // Port reported to trackers, 0 for the listening port (qBittorrent ≥ 5.1)
+	// undocumented
+	MaxConcurrentHTTPAnnounces *int `json:"max_concurrent_http_announces,omitempty"` // Maximum number of concurrent HTTP announces
+	StopTrackerTimeout         *int `json:"stop_tracker_timeout,omitempty"`          // Timeout in seconds for a stopped announce request to trackers
+	// undocumented
+	PeerTurnover *int `json:"peer_turnover,omitempty"` // Percentage of the peers disconnected at each turnover
+	// undocumented
+	PeerTurnoverCutoff *int `json:"peer_turnover_cutoff,omitempty"` // Peer turnover is applied when the number of peers exceeds this percentage of the connections limit
+	// undocumented
+	PeerTurnoverInterval *int `json:"peer_turnover_interval,omitempty"` // Peer turnover interval in seconds
+	// undocumented
+	RequestQueueSize *int `json:"request_queue_size,omitempty"` // Maximum number of outstanding requests to a single peer
+	// undocumented
+	MaxOutstandingBlockRequests *int `json:"max_outstanding_block_requests,omitempty"` // Maximum number of outstanding requests from a single peer (qBittorrent ≥ 5.3)
+	// undocumented
+	DHTBootstrapNodes *string `json:"dht_bootstrap_nodes,omitempty"` // Comma-separated host:port list of the DHT bootstrap nodes (empty for the default nodes)
+	// undocumented
+	WebTorrentSTUNServer *string `json:"webtorrent_stun_server,omitempty"` // STUN server used for WebTorrent NAT traversal (qBittorrent ≥ 5.3)
 }
 
 func (ap ApplicationPreferences) getMap() (data map[string]any) {
@@ -294,6 +551,39 @@ func (ap ApplicationPreferences) GoString() string {
 	return fmt.Sprintf("%+v", ap.getMap())
 }
 
+/*
+	Preferences enums
+	(values from the qBittorrent sources: preferences.h, session.h, torrentfileguard.h, proxytype.h,
+	smtpencryptiontype.h, torrentcontentremoveoption.h and sharelimits.h)
+*/
+
+// TorrentFileAutoDeleteMode controls the deletion of the .torrent files once added.
+type TorrentFileAutoDeleteMode uint8
+
+const (
+	TorrentFileAutoDeleteNever   TorrentFileAutoDeleteMode = 0 // Never delete the .torrent files
+	TorrentFileAutoDeleteIfAdded TorrentFileAutoDeleteMode = 1 // Delete the .torrent file once the torrent is added
+	TorrentFileAutoDeleteAlways  TorrentFileAutoDeleteMode = 2 // Delete the .torrent file even if adding the torrent failed or was cancelled
+)
+
+func (m TorrentFileAutoDeleteMode) String() string {
+	switch m {
+	case TorrentFileAutoDeleteNever:
+		return "Never"
+	case TorrentFileAutoDeleteIfAdded:
+		return "If added"
+	case TorrentFileAutoDeleteAlways:
+		return "Always"
+	default:
+		return "Unknown"
+	}
+}
+
+func (m TorrentFileAutoDeleteMode) Ptr() *TorrentFileAutoDeleteMode {
+	return &m
+}
+
+// SchedulerDays represents the days the alternative speed limits scheduler is active.
 type SchedulerDays uint8
 
 const (
@@ -366,96 +656,71 @@ func (em EncryptionMode) Ptr() *EncryptionMode {
 	return &em
 }
 
-// ProxyType represents the proxy type
-type ProxyType int8
+// ProxyType represents the proxy type. Every qBittorrent v5 server sends and accepts the type name
+// (the integer values documented in the wiki are obsolete); authentication is controlled by ProxyAuthEnabled.
+type ProxyType string
 
 const (
-	ProxyDisabled     ProxyType = -1 // Proxy is disabled
-	ProxyHTTPNoAuth   ProxyType = 1  // HTTP proxy without authentication
-	ProxySOCKS5NoAuth ProxyType = 2  // SOCKS5 proxy without authentication
-	ProxyHTTPAuth     ProxyType = 3  // HTTP proxy with authentication
-	ProxySOCKS5Auth   ProxyType = 4  // SOCKS5 proxy with authentication
-	ProxySOCKS4NoAuth ProxyType = 5  // SOCKS4 proxy without authentication
+	ProxyTypeNone   ProxyType = "None"   // Proxy is disabled
+	ProxyTypeHTTP   ProxyType = "HTTP"   // HTTP proxy
+	ProxyTypeSOCKS5 ProxyType = "SOCKS5" // SOCKS5 proxy
+	ProxyTypeSOCKS4 ProxyType = "SOCKS4" // SOCKS4 proxy (no authentication)
 )
-
-func (pt ProxyType) String() string {
-	switch pt {
-	case ProxyDisabled:
-		return "Proxy is disabled"
-	case ProxyHTTPNoAuth:
-		return "HTTP proxy without authentication"
-	case ProxySOCKS5NoAuth:
-		return "SOCKS5 proxy without authentication"
-	case ProxyHTTPAuth:
-		return "HTTP proxy with authentication"
-	case ProxySOCKS5Auth:
-		return "SOCKS5 proxy with authentication"
-	case ProxySOCKS4NoAuth:
-		return "SOCKS4 proxy without authentication"
-	default:
-		return "Unknown"
-	}
-}
 
 func (pt ProxyType) Ptr() *ProxyType {
 	return &pt
 }
 
-// UnmarshalJSON handles both integer (legacy API) and string (v5+) representations.
-func (pt *ProxyType) UnmarshalJSON(data []byte) error {
-	// Try integer first for backward compatibility with older API versions.
-	var i int8
-	if err := json.Unmarshal(data, &i); err == nil {
-		*pt = ProxyType(i)
-		return nil
-	}
-	// Fall back to string (qBittorrent v5+ sends enum names as strings).
-	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
-	}
-	switch strings.ToLower(s) {
-	case "none":
-		*pt = ProxyDisabled
-	case "socks4":
-		*pt = ProxySOCKS4NoAuth
-	case "socks5":
-		*pt = ProxySOCKS5NoAuth
-	case "http":
-		*pt = ProxyHTTPNoAuth
-	default:
-		return fmt.Errorf("unknown proxy_type value: %q", s)
-	}
-	return nil
-}
-
-// MarshalJSON encodes as string for forward compatibility with qBittorrent v5+.
-// Auth variants map to the base type string because authentication is controlled
-// by the separate ProxyAuthEnabled field.
-func (pt ProxyType) MarshalJSON() ([]byte, error) {
-	switch pt {
-	case ProxyDisabled:
-		return json.Marshal("None")
-	case ProxySOCKS4NoAuth:
-		return json.Marshal("SOCKS4")
-	case ProxySOCKS5NoAuth, ProxySOCKS5Auth:
-		return json.Marshal("SOCKS5")
-	case ProxyHTTPNoAuth, ProxyHTTPAuth:
-		return json.Marshal("HTTP")
-	default:
-		return json.Marshal(int8(pt))
-	}
-}
-
-type DynDNSService uint8
+// SMTPEncryptionType is the encryption of the connection to the e-mail notification smtp server (qBittorrent ≥ 5.3).
+type SMTPEncryptionType string
 
 const (
-	DynDNS DynDNSService = 0 // Use DynDNS
-	NoIP   DynDNSService = 1 // Use NOIP
+	SMTPEncryptionNone     SMTPEncryptionType = "None"     // No encryption
+	SMTPEncryptionSTARTTLS SMTPEncryptionType = "STARTTLS" // Upgrade a plain connection with STARTTLS
+	SMTPEncryptionSMTPS    SMTPEncryptionType = "SMTPS"    // Implicit TLS (SMTPS)
+)
+
+func (set SMTPEncryptionType) Ptr() *SMTPEncryptionType {
+	return &set
+}
+
+// ResumeDataStorageType is the storage of the torrents resume data.
+type ResumeDataStorageType string
+
+const (
+	ResumeDataStorageLegacy ResumeDataStorageType = "Legacy" // Fastresume files
+	ResumeDataStorageSQLite ResumeDataStorageType = "SQLite" // SQLite database
+)
+
+func (rdst ResumeDataStorageType) Ptr() *ResumeDataStorageType {
+	return &rdst
+}
+
+// TorrentContentRemoveOption is what happens to the content files deleted with a torrent.
+type TorrentContentRemoveOption string
+
+const (
+	TorrentContentRemoveDelete      TorrentContentRemoveOption = "Delete"      // Delete the files permanently
+	TorrentContentRemoveMoveToTrash TorrentContentRemoveOption = "MoveToTrash" // Move the files to the trash (if possible)
+)
+
+func (tcro TorrentContentRemoveOption) Ptr() *TorrentContentRemoveOption {
+	return &tcro
+}
+
+// DynDNSService is the dynamic DNS service.
+type DynDNSService int8
+
+const (
+	DynDNSNone DynDNSService = -1 // No service (invalid configuration)
+	DynDNS     DynDNSService = 0  // Use DynDNS
+	NoIP       DynDNSService = 1  // Use NOIP
 )
 
 func (d DynDNSService) String() string {
 	switch d {
+	case DynDNSNone:
+		return "None"
 	case DynDNS:
 		return "Use DynDNS"
 	case NoIP:
@@ -469,19 +734,27 @@ func (d DynDNSService) Ptr() *DynDNSService {
 	return &d
 }
 
+// MaxRatioAct is the action performed when a torrent reaches a global share limit.
+// Any other value is applied as MaxRatioActStop by the server.
 type MaxRatioAct uint8
 
 const (
-	MaxRatioActPauseTorrent  MaxRatioAct = 0 // Pause torrent
-	MaxRatioActRemoveTorrent MaxRatioAct = 1 // Remove torrent
+	MaxRatioActStop               MaxRatioAct = 0 // Stop torrent
+	MaxRatioActRemove             MaxRatioAct = 1 // Remove torrent (keeping its content)
+	MaxRatioActEnableSuperSeeding MaxRatioAct = 2 // Enable super seeding for the torrent
+	MaxRatioActRemoveWithContent  MaxRatioAct = 3 // Remove torrent and its content
 )
 
 func (m MaxRatioAct) String() string {
 	switch m {
-	case MaxRatioActPauseTorrent:
-		return "Pause torrent"
-	case MaxRatioActRemoveTorrent:
+	case MaxRatioActStop:
+		return "Stop torrent"
+	case MaxRatioActRemove:
 		return "Remove torrent"
+	case MaxRatioActEnableSuperSeeding:
+		return "Enable super seeding for torrent"
+	case MaxRatioActRemoveWithContent:
+		return "Remove torrent and its files"
 	default:
 		return "Unknown"
 	}
@@ -491,6 +764,7 @@ func (m MaxRatioAct) Ptr() *MaxRatioAct {
 	return &m
 }
 
+// BittorrentProtocol is the BitTorrent transport protocol used.
 type BittorrentProtocol uint8
 
 const (
@@ -516,6 +790,7 @@ func (b BittorrentProtocol) Ptr() *BittorrentProtocol {
 	return &b
 }
 
+// UploadChokingAlgorithm is the seed choking algorithm.
 type UploadChokingAlgorithm uint8
 
 const (
@@ -541,6 +816,7 @@ func (u UploadChokingAlgorithm) Ptr() *UploadChokingAlgorithm {
 	return &u
 }
 
+// UploadSlotsBehavior is the choking algorithm (upload slots behavior).
 type UploadSlotsBehavior uint8
 
 const (
@@ -563,6 +839,7 @@ func (u UploadSlotsBehavior) Ptr() *UploadSlotsBehavior {
 	return &u
 }
 
+// UTPTCPMixedMode is the μTP-TCP mixed mode algorithm.
 type UTPTCPMixedMode uint8
 
 const (
@@ -585,6 +862,91 @@ func (u UTPTCPMixedMode) Ptr() *UTPTCPMixedMode {
 	return &u
 }
 
+// DiskIOType is the libtorrent disk I/O backend (libtorrent ≥ 2.0).
+type DiskIOType uint8
+
+const (
+	DiskIOTypeDefault           DiskIOType = 0 // Default backend (memory mapped files)
+	DiskIOTypeMMap              DiskIOType = 1 // Memory mapped files
+	DiskIOTypePosix             DiskIOType = 2 // POSIX-compliant
+	DiskIOTypeSimplePreadPwrite DiskIOType = 3 // Simple pread/pwrite
+	DiskIOTypePreadPwrite       DiskIOType = 4 // pread/pwrite (qBittorrent ≥ 5.3 built with libtorrent ≥ 2.1)
+)
+
+func (d DiskIOType) String() string {
+	switch d {
+	case DiskIOTypeDefault:
+		return "Default"
+	case DiskIOTypeMMap:
+		return "Memory mapped files"
+	case DiskIOTypePosix:
+		return "POSIX-compliant"
+	case DiskIOTypeSimplePreadPwrite:
+		return "Simple pread/pwrite"
+	case DiskIOTypePreadPwrite:
+		return "pread/pwrite"
+	default:
+		return "Unknown"
+	}
+}
+
+func (d DiskIOType) Ptr() *DiskIOType {
+	return &d
+}
+
+// DiskIOReadMode is the libtorrent disk read mode.
+type DiskIOReadMode uint8
+
+const (
+	DiskIOReadModeDisableOSCache DiskIOReadMode = 0 // Disable OS cache
+	DiskIOReadModeEnableOSCache  DiskIOReadMode = 1 // Enable OS cache
+)
+
+func (d DiskIOReadMode) String() string {
+	switch d {
+	case DiskIOReadModeDisableOSCache:
+		return "Disable OS cache"
+	case DiskIOReadModeEnableOSCache:
+		return "Enable OS cache"
+	default:
+		return "Unknown"
+	}
+}
+
+func (d DiskIOReadMode) Ptr() *DiskIOReadMode {
+	return &d
+}
+
+// DiskIOWriteMode is the libtorrent disk write mode.
+type DiskIOWriteMode uint8
+
+const (
+	DiskIOWriteModeDisableOSCache DiskIOWriteMode = 0 // Disable OS cache
+	DiskIOWriteModeEnableOSCache  DiskIOWriteMode = 1 // Enable OS cache
+	DiskIOWriteModeWriteThrough   DiskIOWriteMode = 2 // Write-through (libtorrent ≥ 2.0)
+)
+
+func (d DiskIOWriteMode) String() string {
+	switch d {
+	case DiskIOWriteModeDisableOSCache:
+		return "Disable OS cache"
+	case DiskIOWriteModeEnableOSCache:
+		return "Enable OS cache"
+	case DiskIOWriteModeWriteThrough:
+		return "Write-through"
+	default:
+		return "Unknown"
+	}
+}
+
+func (d DiskIOWriteMode) Ptr() *DiskIOWriteMode {
+	return &d
+}
+
+/*
+	Default save path
+*/
+
 // GetDefaultSavePath retrieves the default save path.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-default-save-path
 func (c *Client) GetDefaultSavePath(ctx context.Context) (path string, err error) {
@@ -603,14 +965,15 @@ func (c *Client) GetDefaultSavePath(ctx context.Context) (path string, err error
 // See https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-cookies
 // and https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-cookies
 type Cookie struct {
-	Name           string    `json:"name,omitempty"`
-	Domain         string    `json:"domain,omitempty"`
-	Path           string    `json:"path,omitempty"`
-	Value          string    `json:"value,omitempty"`
-	ExpirationDate time.Time `json:"-"`
+	Name           string    `json:"name,omitempty"`   // Cookie name
+	Domain         string    `json:"domain,omitempty"` // Domain the cookie is sent to
+	Path           string    `json:"path,omitempty"`   // Path the cookie is sent to
+	Value          string    `json:"value,omitempty"`  // Cookie value
+	ExpirationDate time.Time `json:"-"`                // Expiration date, zero for a session cookie (the server sends -1)
 }
 
-// UnmarshalJSON implements json.Unmarshaler to convert the Unix timestamp into a time.Time.
+// UnmarshalJSON implements json.Unmarshaler to convert the Unix timestamp into a time.Time
+// (-1, sent for a session cookie, and 0 decode to the zero time.Time).
 func (c *Cookie) UnmarshalJSON(data []byte) error {
 	type mask Cookie
 	tmp := struct {
@@ -622,11 +985,12 @@ func (c *Cookie) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &tmp); err != nil {
 		return err
 	}
-	c.ExpirationDate = time.Unix(tmp.ExpirationDate, 0)
+	c.ExpirationDate = timeFromUnix(tmp.ExpirationDate)
 	return nil
 }
 
-// MarshalJSON implements json.Marshaler to convert the time.Time into a Unix timestamp.
+// MarshalJSON implements json.Marshaler to convert the time.Time into a Unix timestamp. A zero ExpirationDate
+// (session cookie) omits the key: the server would read -1 as a valid date in 1969 (an expired cookie).
 func (c Cookie) MarshalJSON() ([]byte, error) {
 	type mask Cookie
 	tmp := struct {
@@ -658,7 +1022,10 @@ func (c *Client) GetCookies(ctx context.Context) (cookies []Cookie, err error) {
 // SetCookies sets the cookies that are sent by qBittorrent when downloading .torrent files.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-cookies
 func (c *Client) SetCookies(ctx context.Context, cookies []Cookie) (err error) {
-	// First we need to marshal the cookies as json
+	// First we need to marshal the cookies as json (the server rejects `null`: send an empty array instead)
+	if cookies == nil {
+		cookies = []Cookie{}
+	}
 	data, err := json.Marshal(cookies)
 	if err != nil {
 		err = fmt.Errorf("marshaling cookies failed: %w", err)
@@ -673,6 +1040,280 @@ func (c *Client) SetCookies(ctx context.Context, cookies []Cookie) (err error) {
 		return
 	}
 	if err = c.requestExecute(req, nil, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+/*
+	Process info (not documented in the wiki)
+*/
+
+// ProcessInfo contains information about the running qBittorrent process (not documented in the wiki,
+// qBittorrent ≥ 5.2).
+type ProcessInfo struct {
+	LaunchTime time.Time `json:"-"` // Time the process was launched
+}
+
+// UnmarshalJSON implements json.Unmarshaler (launch_time is a Unix timestamp in seconds).
+func (pi *ProcessInfo) UnmarshalJSON(data []byte) (err error) {
+	var tmp struct {
+		LaunchTime int64 `json:"launch_time"`
+	}
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	pi.LaunchTime = timeFromUnix(tmp.LaunchTime)
+	return
+}
+
+// MarshalJSON implements json.Marshaler (the reverse of UnmarshalJSON).
+func (pi ProcessInfo) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		LaunchTime int64 `json:"launch_time"`
+	}{
+		LaunchTime: timeToUnix(pi.LaunchTime, timeNeverWireValue),
+	})
+}
+
+// GetProcessInfo returns information about the running qBittorrent process (its launch time).
+// Older servers answer with a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/23357).
+func (c *Client) GetProcessInfo(ctx context.Context) (info ProcessInfo, err error) {
+	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "processInfo", nil, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, &info, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+/*
+	Free space (not documented in the wiki)
+*/
+
+// GetFreeSpaceAtPath returns the free disk space of the file system holding path (as seen by the server).
+// Older servers answer with a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/23856).
+func (c *Client) GetFreeSpaceAtPath(ctx context.Context, path string) (freeSpace cunits.Bits, err error) {
+	if path == "" {
+		err = errors.New("path can't be empty")
+		return
+	}
+	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "getFreeSpaceAtPath", map[string]string{
+		"path": path,
+	}, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	var raw string
+	if err = c.requestExecute(req, &raw, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+		return
+	}
+	bytes, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		err = fmt.Errorf("parsing free space %q failed: %w", raw, err)
+		return
+	}
+	if bytes < 0 {
+		err = fmt.Errorf("the server could not compute the free space at %q", path)
+		return
+	}
+	freeSpace = bitsFromBytes(bytes)
+	return
+}
+
+/*
+	Directory content (not documented in the wiki)
+*/
+
+// DirectoryContentMode selects the entries listed by GetDirectoryContent.
+type DirectoryContentMode string
+
+const (
+	DirectoryContentAll   DirectoryContentMode = "all"   // Directories and files (the server default)
+	DirectoryContentDirs  DirectoryContentMode = "dirs"  // Directories only
+	DirectoryContentFiles DirectoryContentMode = "files" // Files only
+)
+
+func (dcm DirectoryContentMode) Ptr() *DirectoryContentMode {
+	return &dcm
+}
+
+func directoryContentParameters(dirPath string, mode DirectoryContentMode) (parameters map[string]string, err error) {
+	if !strings.HasPrefix(dirPath, "/") && !(len(dirPath) > 2 && dirPath[1] == ':') {
+		err = fmt.Errorf("dirPath must be an absolute path (got %q)", dirPath)
+		return
+	}
+	parameters = map[string]string{"dirPath": dirPath}
+	switch mode {
+	case "":
+	case DirectoryContentAll, DirectoryContentDirs, DirectoryContentFiles:
+		parameters["mode"] = string(mode)
+	default:
+		err = fmt.Errorf("invalid directory content mode %q", mode)
+	}
+	return
+}
+
+// GetDirectoryContent lists the entries of a directory of the server (absolute paths of its direct children).
+// mode can be empty (DirectoryContentAll). A directory that does not exist gives a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.0).
+func (c *Client) GetDirectoryContent(ctx context.Context, dirPath string, mode DirectoryContentMode) (paths []string, err error) {
+	parameters, err := directoryContentParameters(dirPath, mode)
+	if err != nil {
+		return
+	}
+	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "getDirectoryContent", parameters, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, &paths, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+// DirectoryEntryType is the type of a DirectoryEntry.
+type DirectoryEntryType string
+
+const (
+	DirectoryEntryDir   DirectoryEntryType = "dir"  // Directory
+	DirectoryEntryFile  DirectoryEntryType = "file" // Regular file
+	DirectoryEntryOther DirectoryEntryType = ""     // Anything else (no type sent by the server)
+)
+
+func (det DirectoryEntryType) Ptr() *DirectoryEntryType {
+	return &det
+}
+
+// DirectoryEntry is an entry of GetDirectoryContentWithMetadata (not documented in the wiki, qBittorrent ≥ 5.2).
+type DirectoryEntry struct {
+	Name                 string             `json:"name"`           // Entry name (not a full path)
+	Type                 DirectoryEntryType `json:"type,omitempty"` // Entry type
+	Size                 cunits.Bits        `json:"-"`              // Size of a file (0 for the other types)
+	CreationDate         time.Time          `json:"-"`              // Creation date, zero if unknown (not supported by every file system)
+	LastAccessDate       time.Time          `json:"-"`              // Last access date, zero if unknown
+	LastModificationDate time.Time          `json:"-"`              // Last modification date, zero if unknown
+}
+
+// UnmarshalJSON implements json.Unmarshaler (sizes in bytes, dates as Unix timestamps, -1 if unknown).
+func (de *DirectoryEntry) UnmarshalJSON(data []byte) (err error) {
+	type mask DirectoryEntry
+	tmp := struct {
+		*mask
+		Size                 int64 `json:"size"`
+		CreationDate         int64 `json:"creation_date"`
+		LastAccessDate       int64 `json:"last_access_date"`
+		LastModificationDate int64 `json:"last_modification_date"`
+	}{
+		mask: (*mask)(de),
+	}
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	de.Size = bitsFromBytes(tmp.Size)
+	de.CreationDate = timeFromUnix(tmp.CreationDate)
+	de.LastAccessDate = timeFromUnix(tmp.LastAccessDate)
+	de.LastModificationDate = timeFromUnix(tmp.LastModificationDate)
+	return
+}
+
+// MarshalJSON implements json.Marshaler (the reverse of UnmarshalJSON: size is only sent for files).
+func (de DirectoryEntry) MarshalJSON() ([]byte, error) {
+	type mask DirectoryEntry
+	tmp := struct {
+		mask
+		Size                 *int64 `json:"size,omitempty"`
+		CreationDate         int64  `json:"creation_date"`
+		LastAccessDate       int64  `json:"last_access_date"`
+		LastModificationDate int64  `json:"last_modification_date"`
+	}{
+		mask:                 mask(de),
+		CreationDate:         timeToUnix(de.CreationDate, timeNeverWireValue),
+		LastAccessDate:       timeToUnix(de.LastAccessDate, timeNeverWireValue),
+		LastModificationDate: timeToUnix(de.LastModificationDate, timeNeverWireValue),
+	}
+	if de.Type == DirectoryEntryFile {
+		tmp.Size = Int64(bitsToBytes(de.Size))
+	}
+	return json.Marshal(tmp)
+}
+
+// GetDirectoryContentWithMetadata lists the entries of a directory of the server with their metadata.
+// mode can be empty (DirectoryContentAll). A directory that does not exist gives a 404 HTTPError. Older
+// servers ignore the metadata request and send plain paths: this is reported as an error.
+// Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/22813).
+func (c *Client) GetDirectoryContentWithMetadata(ctx context.Context, dirPath string, mode DirectoryContentMode) (entries []DirectoryEntry, err error) {
+	parameters, err := directoryContentParameters(dirPath, mode)
+	if err != nil {
+		return
+	}
+	parameters["withMetadata"] = "true"
+	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "getDirectoryContent", parameters, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	var raw []byte
+	if err = c.requestExecute(req, &raw, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+		return
+	}
+	var plain []string
+	if json.Unmarshal(raw, &plain) == nil && len(plain) > 0 {
+		err = errors.New("the server ignored withMetadata (qBittorrent < 5.2)")
+		return
+	}
+	if err = json.Unmarshal(raw, &entries); err != nil {
+		err = fmt.Errorf("decoding directory entries failed: %w", err)
+	}
+	return
+}
+
+/*
+	Network interfaces (not documented in the wiki)
+*/
+
+// NetworkInterface is a network interface of the server that has at least one address.
+type NetworkInterface struct {
+	Name string `json:"name"`  // Human readable name
+	ID   string `json:"value"` // Interface identifier, as used by ApplicationPreferences.CurrentNetworkInterface and GetNetworkInterfaceAddresses
+}
+
+// GetNetworkInterfaces lists the network interfaces of the server that have at least one address.
+// Not documented in the wiki (qBittorrent ≥ 5.0).
+func (c *Client) GetNetworkInterfaces(ctx context.Context) (interfaces []NetworkInterface, err error) {
+	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "networkInterfaceList", nil, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, &interfaces, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+// GetNetworkInterfaceAddresses lists the IP addresses of a network interface of the server (its
+// NetworkInterface.ID), or of every interface when interfaceID is empty. An unknown interface gives an
+// empty list.
+// Not documented in the wiki (qBittorrent ≥ 5.0).
+func (c *Client) GetNetworkInterfaceAddresses(ctx context.Context, interfaceID string) (addresses []netip.Addr, err error) {
+	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "networkInterfaceAddressList", map[string]string{
+		"iface": interfaceID,
+	}, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, &addresses, true); err != nil {
 		err = fmt.Errorf("executing request failed: %w", err)
 	}
 	return

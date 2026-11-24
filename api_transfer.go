@@ -2,23 +2,97 @@ package qbtapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/hekmon/cunits/v3"
 )
 
-const transferAPIName = "transfer"
+/*
+	Transfer info
+	https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#transfer-info
+*/
+
+const (
+	transferAPIName = "transfer"
+	// separator of the peers list of the ban peers endpoint
+	peerListSeparator = "|"
+)
+
+/*
+	Get global transfer info
+*/
+
+// ConnectionStatus is the connection status of the server.
+type ConnectionStatus string
+
+const (
+	ConnectionStatusConnected    ConnectionStatus = "connected"    // Listening and incoming connections were received
+	ConnectionStatusFirewalled   ConnectionStatus = "firewalled"   // Listening but no incoming connection was received yet
+	ConnectionStatusDisconnected ConnectionStatus = "disconnected" // Not listening
+)
+
+func (cs ConnectionStatus) Ptr() *ConnectionStatus {
+	return &cs
+}
 
 // GlobalTransferInfo contains the global transfer information.
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-global-transfer-info
 type GlobalTransferInfo struct {
-	DlInfoSpeed      int    `json:"dl_info_speed"`     // Global download rate (bytes/s)
-	DlInfoData       int    `json:"dl_info_data"`      // Data downloaded this session (bytes)
-	UpInfoSpeed      int    `json:"up_info_speed"`     // Global upload rate (bytes/s)
-	UpInfoData       int    `json:"up_info_data"`      // Data uploaded this session (bytes)
-	DlRateLimit      int    `json:"dl_rate_limit"`     // Download rate limit (bytes/s)
-	UpRateLimit      int    `json:"up_rate_limit"`     // Upload rate limit (bytes/s)
-	DHTNodes         int    `json:"dht_nodes"`         // DHT nodes connected to
-	ConnectionStatus string `json:"connection_status"` // Connection status: connected, firewalled, disconnected
+	DownloadSpeed      Speed            `json:"-"`                 // Global download rate
+	DownloadedSession  cunits.Bits      `json:"-"`                 // Data downloaded this session
+	UploadSpeed        Speed            `json:"-"`                 // Global upload rate
+	UploadedSession    cunits.Bits      `json:"-"`                 // Data uploaded this session
+	DownloadSpeedLimit Speed            `json:"-"`                 // Current download rate limit (alternative limit when enabled). UnlimitedSpeedLimit if unlimited (0 on the wire).
+	UploadSpeedLimit   Speed            `json:"-"`                 // Current upload rate limit (alternative limit when enabled). UnlimitedSpeedLimit if unlimited (0 on the wire).
+	DHTNodes           int              `json:"dht_nodes"`         // DHT nodes connected to
+	ConnectionStatus   ConnectionStatus `json:"connection_status"` // Connection status
+	// undocumented
+	LastExternalAddressV4 string `json:"last_external_address_v4"` // Last external IPv4 address seen by the server, empty if unknown (qBittorrent ≥ 5.1)
+	// undocumented
+	LastExternalAddressV6 string `json:"last_external_address_v6"` // Last external IPv6 address seen by the server, empty if unknown (qBittorrent ≥ 5.1)
+}
+
+// UnmarshalJSON decodes through ServerStateDelta, the single place where the transfer info wire values are
+// converted (shared with the sync/maindata server state).
+func (gti *GlobalTransferInfo) UnmarshalJSON(data []byte) (err error) {
+	var delta ServerStateDelta
+	if err = json.Unmarshal(data, &delta); err != nil {
+		return
+	}
+	var state ServerState
+	delta.ApplyTo(&state)
+	*gti = GlobalTransferInfo{
+		DownloadSpeed:         state.DownloadSpeed,
+		DownloadedSession:     state.DownloadedSession,
+		UploadSpeed:           state.UploadSpeed,
+		UploadedSession:       state.UploadedSession,
+		DownloadSpeedLimit:    state.DownloadSpeedLimit,
+		UploadSpeedLimit:      state.UploadSpeedLimit,
+		DHTNodes:              state.DHTNodes,
+		ConnectionStatus:      state.ConnectionStatus,
+		LastExternalAddressV4: state.LastExternalAddressV4,
+		LastExternalAddressV6: state.LastExternalAddressV6,
+	}
+	return
+}
+
+// MarshalJSON encodes through ServerStateDelta.
+func (gti GlobalTransferInfo) MarshalJSON() ([]byte, error) {
+	return json.Marshal(ServerStateDelta{
+		DownloadSpeed:         &gti.DownloadSpeed,
+		DownloadedSession:     &gti.DownloadedSession,
+		UploadSpeed:           &gti.UploadSpeed,
+		UploadedSession:       &gti.UploadedSession,
+		DownloadSpeedLimit:    &gti.DownloadSpeedLimit,
+		UploadSpeedLimit:      &gti.UploadSpeedLimit,
+		DHTNodes:              &gti.DHTNodes,
+		ConnectionStatus:      &gti.ConnectionStatus,
+		LastExternalAddressV4: &gti.LastExternalAddressV4,
+		LastExternalAddressV6: &gti.LastExternalAddressV6,
+	})
 }
 
 // GetGlobalTransferInfo returns info you usually see in qBt status bar.
@@ -34,6 +108,10 @@ func (c *Client) GetGlobalTransferInfo(ctx context.Context) (info GlobalTransfer
 	}
 	return
 }
+
+/*
+	Get alternative speed limits state
+*/
 
 // GetAlternativeSpeedLimitsState returns true if alternative speed limits are enabled.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-alternative-speed-limits-state
@@ -59,6 +137,10 @@ func (c *Client) GetAlternativeSpeedLimitsState(ctx context.Context) (enabled bo
 	return
 }
 
+/*
+	Toggle alternative speed limits
+*/
+
 // ToggleAlternativeSpeedLimits toggles the alternative speed limits.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#toggle-alternative-speed-limits
 func (c *Client) ToggleAlternativeSpeedLimits(ctx context.Context) (err error) {
@@ -73,48 +155,57 @@ func (c *Client) ToggleAlternativeSpeedLimits(ctx context.Context) (err error) {
 	return
 }
 
-// GetGlobalDownloadLimit returns the value of current global download speed limit in bytes/second.
-// This value will be zero if no limit is applied.
+/*
+	Global speed limits
+*/
+
+// GetGlobalDownloadLimit returns the current global download speed limit: the alternative limit when the
+// alternative speed limits are enabled, the regular one otherwise. UnlimitedSpeedLimit if no limit is applied.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-global-download-limit
-func (c *Client) GetGlobalDownloadLimit(ctx context.Context) (limit int, err error) {
-	req, err := c.requestBuild(ctx, "GET", transferAPIName, "downloadLimit", nil, nil)
-	if err != nil {
-		err = fmt.Errorf("building request failed: %w", err)
-		return
-	}
-	var raw string
-	if err = c.requestExecute(req, &raw, true); err != nil {
-		err = fmt.Errorf("executing request failed: %w", err)
-		return
-	}
-	limit, err = strconv.Atoi(raw)
-	if err != nil {
-		err = fmt.Errorf("parsing download limit failed: %w", err)
+func (c *Client) GetGlobalDownloadLimit(ctx context.Context) (limit Speed, err error) {
+	if limit, err = c.getGlobalSpeedLimit(ctx, "downloadLimit"); err != nil {
+		err = fmt.Errorf("getting download limit failed: %w", err)
 	}
 	return
 }
 
-// SetGlobalDownloadLimit sets the global download speed limit in bytes/second.
+// SetGlobalDownloadLimit sets the current global download speed limit (the alternative limit when the
+// alternative speed limits are enabled, the regular one otherwise). UnlimitedSpeedLimit (or 0) removes the
+// limit. The server stores limits in whole KiB/s: the value is truncated to a multiple of 1024 bytes/s
+// (a value of 1024 bytes/s or less becomes 1024 bytes/s).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-global-download-limit
-func (c *Client) SetGlobalDownloadLimit(ctx context.Context, limit int) (err error) {
-	req, err := c.requestBuild(ctx, "POST", transferAPIName, "setDownloadLimit", map[string]string{
-		"limit": strconv.Itoa(limit),
-	}, nil)
-	if err != nil {
-		err = fmt.Errorf("building request failed: %w", err)
-		return
-	}
-	if err = c.requestExecute(req, nil, true); err != nil {
-		err = fmt.Errorf("executing request failed: %w", err)
+func (c *Client) SetGlobalDownloadLimit(ctx context.Context, limit Speed) (err error) {
+	if err = c.setGlobalSpeedLimit(ctx, "setDownloadLimit", limit); err != nil {
+		err = fmt.Errorf("setting download limit failed: %w", err)
 	}
 	return
 }
 
-// GetGlobalUploadLimit returns the value of current global upload speed limit in bytes/second.
-// This value will be zero if no limit is applied.
+// GetGlobalUploadLimit returns the current global upload speed limit: the alternative limit when the
+// alternative speed limits are enabled, the regular one otherwise. UnlimitedSpeedLimit if no limit is applied.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-global-upload-limit
-func (c *Client) GetGlobalUploadLimit(ctx context.Context) (limit int, err error) {
-	req, err := c.requestBuild(ctx, "GET", transferAPIName, "uploadLimit", nil, nil)
+func (c *Client) GetGlobalUploadLimit(ctx context.Context) (limit Speed, err error) {
+	if limit, err = c.getGlobalSpeedLimit(ctx, "uploadLimit"); err != nil {
+		err = fmt.Errorf("getting upload limit failed: %w", err)
+	}
+	return
+}
+
+// SetGlobalUploadLimit sets the current global upload speed limit (the alternative limit when the
+// alternative speed limits are enabled, the regular one otherwise). UnlimitedSpeedLimit (or 0) removes the
+// limit. The server stores limits in whole KiB/s: the value is truncated to a multiple of 1024 bytes/s
+// (a value of 1024 bytes/s or less becomes 1024 bytes/s).
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-global-upload-limit
+func (c *Client) SetGlobalUploadLimit(ctx context.Context, limit Speed) (err error) {
+	if err = c.setGlobalSpeedLimit(ctx, "setUploadLimit", limit); err != nil {
+		err = fmt.Errorf("setting upload limit failed: %w", err)
+	}
+	return
+}
+
+// getGlobalSpeedLimit reads a text/plain limit (bytes/s, 0 if unlimited).
+func (c *Client) getGlobalSpeedLimit(ctx context.Context, methodName string) (limit Speed, err error) {
+	req, err := c.requestBuild(ctx, "GET", transferAPIName, methodName, nil, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
 		return
@@ -124,18 +215,19 @@ func (c *Client) GetGlobalUploadLimit(ctx context.Context) (limit int, err error
 		err = fmt.Errorf("executing request failed: %w", err)
 		return
 	}
-	limit, err = strconv.Atoi(raw)
+	bytesPerSecond, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 	if err != nil {
-		err = fmt.Errorf("parsing upload limit failed: %w", err)
+		err = fmt.Errorf("parsing limit %q failed: %w", raw, err)
+		return
 	}
+	limit = speedFromLimit(bytesPerSecond)
 	return
 }
 
-// SetGlobalUploadLimit sets the global upload speed limit in bytes/second.
-// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-global-upload-limit
-func (c *Client) SetGlobalUploadLimit(ctx context.Context, limit int) (err error) {
-	req, err := c.requestBuild(ctx, "POST", transferAPIName, "setUploadLimit", map[string]string{
-		"limit": strconv.Itoa(limit),
+// setGlobalSpeedLimit sends a limit in bytes/s (0, which the server turns into -1, for no limit).
+func (c *Client) setGlobalSpeedLimit(ctx context.Context, methodName string, limit Speed) (err error) {
+	req, err := c.requestBuild(ctx, "POST", transferAPIName, methodName, map[string]string{
+		"limit": strconv.FormatInt(speedToLimit(limit, 0), 10),
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -147,13 +239,153 @@ func (c *Client) SetGlobalUploadLimit(ctx context.Context, limit int) (err error
 	return
 }
 
-// BanPeers bans the given peers. Each peer must be in the format host:port.
-// Multiple peers can be banned at once.
+/*
+	Ban peers
+*/
+
+// BanPeers bans the given peers. Each peer must be in the format host:port (the port is ignored: the
+// whole IP address is added to the banned_IPs preference, see ApplicationPreferences.BannedIPs).
+// Multiple peers can be banned at once. Invalid entries are silently ignored by the server.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#ban-peers
 func (c *Client) BanPeers(ctx context.Context, peers []string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", transferAPIName, "banPeers", map[string]string{
-		"peers": strings.Join(peers, "|"),
+		"peers": strings.Join(peers, peerListSeparator),
 	}, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, nil, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+/*
+	Set alternative speed limits state (not documented in the wiki)
+*/
+
+// SetAlternativeSpeedLimitsState enables (true) or disables (false) the alternative speed limits. Unlike
+// ToggleAlternativeSpeedLimits, the result does not depend on the current state.
+// Not documented in the wiki (qBittorrent ≥ 5.0).
+func (c *Client) SetAlternativeSpeedLimitsState(ctx context.Context, enabled bool) (err error) {
+	mode := "0"
+	if enabled {
+		mode = "1"
+	}
+	req, err := c.requestBuild(ctx, "POST", transferAPIName, "setSpeedLimitsMode", map[string]string{
+		"mode": mode,
+	}, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, nil, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+/*
+	Speed limits (not documented in the wiki)
+*/
+
+// SpeedLimits contains the regular and the alternative global speed limits, whichever is currently applied
+// (not documented in the wiki, qBittorrent ≥ 5.3). UnlimitedSpeedLimit means no limit (0 on the wire).
+type SpeedLimits struct {
+	UploadLimit              Speed `json:"-"` // Regular global upload speed limit
+	DownloadLimit            Speed `json:"-"` // Regular global download speed limit
+	AlternativeUploadLimit   Speed `json:"-"` // Alternative global upload speed limit
+	AlternativeDownloadLimit Speed `json:"-"` // Alternative global download speed limit
+}
+
+// UnmarshalJSON implements json.Unmarshaler (limits in bytes/s, 0 for no limit).
+func (sl *SpeedLimits) UnmarshalJSON(data []byte) (err error) {
+	var tmp struct {
+		UpLimit    int64 `json:"up_limit"`     // bytes/s, 0 if unlimited
+		DlLimit    int64 `json:"dl_limit"`     // bytes/s, 0 if unlimited
+		AltUpLimit int64 `json:"alt_up_limit"` // bytes/s, 0 if unlimited
+		AltDlLimit int64 `json:"alt_dl_limit"` // bytes/s, 0 if unlimited
+	}
+	if err = json.Unmarshal(data, &tmp); err != nil {
+		return
+	}
+	sl.UploadLimit = speedFromLimit(tmp.UpLimit)
+	sl.DownloadLimit = speedFromLimit(tmp.DlLimit)
+	sl.AlternativeUploadLimit = speedFromLimit(tmp.AltUpLimit)
+	sl.AlternativeDownloadLimit = speedFromLimit(tmp.AltDlLimit)
+	return
+}
+
+// MarshalJSON implements json.Marshaler (the reverse of UnmarshalJSON).
+func (sl SpeedLimits) MarshalJSON() ([]byte, error) {
+	return json.Marshal(sl.wireValues())
+}
+
+func (sl SpeedLimits) wireValues() map[string]int64 {
+	return map[string]int64{
+		"up_limit":     speedToLimit(sl.UploadLimit, 0),
+		"dl_limit":     speedToLimit(sl.DownloadLimit, 0),
+		"alt_up_limit": speedToLimit(sl.AlternativeUploadLimit, 0),
+		"alt_dl_limit": speedToLimit(sl.AlternativeDownloadLimit, 0),
+	}
+}
+
+// GetSpeedLimits returns the regular and the alternative global speed limits.
+// Older servers answer with a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24134).
+func (c *Client) GetSpeedLimits(ctx context.Context) (limits SpeedLimits, err error) {
+	req, err := c.requestBuild(ctx, "GET", transferAPIName, "getSpeedLimits", nil, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, &limits, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+// SetSpeedLimits sets the four global speed limits at once (the server requires all of them).
+// UnlimitedSpeedLimit (or 0) removes a limit. Older servers answer with a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24134).
+func (c *Client) SetSpeedLimits(ctx context.Context, limits SpeedLimits) (err error) {
+	parameters := make(map[string]string, 4)
+	for key, value := range limits.wireValues() {
+		parameters[key] = strconv.FormatInt(value, 10)
+	}
+	req, err := c.requestBuild(ctx, "POST", transferAPIName, "setSpeedLimits", parameters, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, nil, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+/*
+	Session state (not documented in the wiki)
+*/
+
+// PauseSession pauses the whole BitTorrent session (every torrent stops transferring, their own state is
+// kept). The state is reported by ServerState.SessionPaused (sync main data). Older servers answer with a
+// 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24269).
+func (c *Client) PauseSession(ctx context.Context) (err error) {
+	return c.sessionStateAction(ctx, "pauseSession")
+}
+
+// ResumeSession resumes the BitTorrent session paused by PauseSession. Older servers answer with a 404
+// HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24269).
+func (c *Client) ResumeSession(ctx context.Context) (err error) {
+	return c.sessionStateAction(ctx, "resumeSession")
+}
+
+func (c *Client) sessionStateAction(ctx context.Context, methodName string) (err error) {
+	req, err := c.requestBuild(ctx, "POST", transferAPIName, methodName, nil, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
 		return

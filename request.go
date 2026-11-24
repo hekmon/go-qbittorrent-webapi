@@ -24,6 +24,7 @@ const (
 	contentTypeHeaderTextPlainUTF8 = "text/plain; charset=UTF-8"
 	contentTypeHeaderJSON          = "application/json"
 	expectedSuccessResponse        = "Ok."
+	httpErrorMessageMaxSize        = 4096 // bytes of an error response body kept as HTTPError message
 )
 
 func (c *Client) requestBuild(ctx context.Context, method, APIName, APIMethodName string, parameters map[string]string, body io.Reader) (request *http.Request, err error) {
@@ -36,22 +37,13 @@ func (c *Client) requestBuild(ctx context.Context, method, APIName, APIMethodNam
 		bodyWasProvided   = body != nil
 	)
 	if parameters != nil {
-		// some endpoint requires non standard encoding
-		switch {
-		case len(parameters) == 1 && parameters["cookies"] != "":
-			// weird qbittorrent implementation: we need to put the json data without encoding it (set cookies)
-			encodedParameters = "cookies=" + parameters["cookies"]
-		case len(parameters) == 1 && parameters["json"] != "":
-			// weird qbittorrent implementation: we need to put the json data without encoding it (set app prefs)
-			encodedParameters = "json=" + parameters["json"]
-		default:
-			// regulard url encoded values
-			payloadValues := make(url.Values, len(parameters))
-			for key, value := range parameters {
-				payloadValues.Set(key, value)
-			}
-			encodedParameters = payloadValues.Encode()
+		// regular url encoded values (including the JSON payloads of "json" and "cookies":
+		// the server decodes form bodies normally, sending them raw would corrupt them)
+		payloadValues := make(url.Values, len(parameters))
+		for key, value := range parameters {
+			payloadValues.Set(key, value)
 		}
+		encodedParameters = payloadValues.Encode()
 		// set params as query or body depending on method
 		switch strings.ToUpper(method) {
 		case "GET":
@@ -96,17 +88,27 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 		err = fmt.Errorf("executing HTTP request failed: %w", err)
 		return
 	}
-	defer response.Body.Close()
+	// a *io.ReadCloser output takes the body over (streamed download): the caller closes it
+	stream, isStream := output.(*io.ReadCloser)
+	bodyHandedOver := false
+	defer func() {
+		if !bodyHandedOver {
+			response.Body.Close()
+		}
+	}()
 	switch response.StatusCode {
-	case http.StatusOK:
-		// proceed
+	case http.StatusOK, http.StatusAccepted:
+		// proceed (202 is used by qBittorrent ≥ 5.2, WebAPI 2.14.0, for asynchronous operations, e.g. adding a torrent by URL)
 	case http.StatusNoContent:
 		// success with no body to extract
+		if isStream {
+			*stream = http.NoBody
+		}
 		return nil
 	case http.StatusForbidden:
 		// is this iteration allow to auto login ?
 		if !autoAuth {
-			err = HTTPError(response.StatusCode)
+			err = newHTTPError(response)
 			return
 		}
 		// try to login
@@ -124,10 +126,15 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 		}
 		return c.requestExecute(request, output, false)
 	default:
-		err = HTTPError(response.StatusCode)
+		err = newHTTPError(response)
 		return
 	}
 	// handle body
+	if isStream {
+		*stream = response.Body
+		bodyHandedOver = true
+		return
+	}
 	return c.requestExtract(response, output)
 }
 
@@ -140,6 +147,13 @@ func (c *Client) requestExtract(response *http.Response, output any) (err error)
 	if reflect.TypeOf(output).Kind() != reflect.Pointer {
 		return InternalError(fmt.Sprintf("output must be a pointer (currently: %v)",
 			reflect.TypeOf(output)))
+	}
+	// Raw body requested: return it as is whatever its content type
+	if rawOutput, isRaw := output.(*[]byte); isRaw {
+		if *rawOutput, err = io.ReadAll(response.Body); err != nil {
+			err = fmt.Errorf("reading response body failed: %w", err)
+		}
+		return
 	}
 	// Given the response body content type
 	switch response.Header.Get(contentTypeHeader) {
@@ -170,11 +184,32 @@ func (c *Client) requestExtract(response *http.Response, output any) (err error)
 	return
 }
 
-// HTTPError contains a HTTP status code which was not acceptable
-type HTTPError int
+// HTTPError is returned when the server answers with an unexpected HTTP status code.
+// Use errors.As() with a HTTPError value to inspect it.
+type HTTPError struct {
+	StatusCode int    // HTTP status code returned by the server
+	Message    string // Body returned by the server (trimmed, possibly empty), e.g. "Missing required parameters: url"
+}
 
+// newHTTPError builds a HTTPError from a response, reading (a bounded part of) its body as the message.
+// A body that cannot be read only results in an empty message: the status code is what matters.
+func newHTTPError(response *http.Response) (he HTTPError) {
+	he.StatusCode = response.StatusCode
+	if body, err := io.ReadAll(io.LimitReader(response.Body, httpErrorMessageMaxSize)); err == nil {
+		he.Message = strings.TrimSpace(string(body))
+	}
+	return
+}
+
+// Error returns the status code, its text and the server message (e.g. "409 Conflict: Incorrect torrent name").
+// The message is omitted when empty or when it only repeats the status text (qBittorrent sends the
+// status text as body when it has nothing more specific to say).
 func (he HTTPError) Error() string {
-	return fmt.Sprintf("%d %s", int(he), http.StatusText(int(he)))
+	statusText := http.StatusText(he.StatusCode)
+	if he.Message == "" || strings.EqualFold(he.Message, statusText) {
+		return fmt.Sprintf("%d %s", he.StatusCode, statusText)
+	}
+	return fmt.Sprintf("%d %s: %s", he.StatusCode, statusText, he.Message)
 }
 
 // InternalError is an error that should not happen: if you encounter one, please open a bug report !
