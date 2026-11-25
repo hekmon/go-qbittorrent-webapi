@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path"
 	"reflect"
 	"slices"
 	"sort"
@@ -168,6 +170,27 @@ func TestApplicationDomain(t *testing.T) {
 	}
 	t.Logf("api version: %s", apiVer)
 
+	// ── supported versions ──────────────────────────────────
+	// the servers of the test matrix are within the supported range declared by the library constants
+	appVersion := serverVersion(t, c, ctx)
+	if versionLess(appVersion, parseVersion(t, MinSupportedQBittorrentVersion)) {
+		t.Errorf("server version %s is older than MinSupportedQBittorrentVersion %s", ver, MinSupportedQBittorrentVersion)
+	}
+	if versionLess(parseVersion(t, apiVer), parseVersion(t, MinSupportedWebAPIVersion)) {
+		t.Errorf("server WebAPI version %s is older than MinSupportedWebAPIVersion %s", apiVer, MinSupportedWebAPIVersion)
+	}
+	if versionLess(parseVersion(t, LatestTestedQBittorrentVersion), appVersion) ||
+		versionLess(parseVersion(t, LatestTestedWebAPIVersion), parseVersion(t, apiVer)) {
+		t.Logf("server %s (WebAPI %s) is newer than the newest tested release %s (WebAPI %s)",
+			ver, apiVer, LatestTestedQBittorrentVersion, LatestTestedWebAPIVersion)
+	}
+	if appVersion == parseVersion(t, LatestTestedQBittorrentVersion) && apiVer != LatestTestedWebAPIVersion {
+		t.Errorf("qBittorrent %s reports WebAPI %s, LatestTestedWebAPIVersion says %s", ver, apiVer, LatestTestedWebAPIVersion)
+	}
+	if appVersion == parseVersion(t, MinSupportedQBittorrentVersion) && apiVer != MinSupportedWebAPIVersion {
+		t.Errorf("qBittorrent %s reports WebAPI %s, MinSupportedWebAPIVersion says %s", ver, apiVer, MinSupportedWebAPIVersion)
+	}
+
 	// ── build info ──────────────────────────────────────────
 	buildInfo, err := c.GetBuildInfo(ctx)
 	if err != nil {
@@ -191,7 +214,7 @@ func TestApplicationDomain(t *testing.T) {
 		// get current prefs
 		prefsBefore, err := c.GetApplicationPreferences(ctx)
 		if err != nil {
-			t.Skipf("GetApplicationPreferences failed — server may report a different API version than the library target (%s): %v", APIReferenceVersion, err)
+			t.Skipf("GetApplicationPreferences failed — server may run a WebAPI version outside the supported range (%s to %s): %v", MinSupportedWebAPIVersion, LatestTestedWebAPIVersion, err)
 		}
 		if prefsBefore.WebUISessionTimeout == nil {
 			t.Fatal("WebUISessionTimeout is nil in fetched preferences")
@@ -599,6 +622,80 @@ func TestApplicationDomain(t *testing.T) {
 		}
 		if _, err = c.GetFreeSpaceAtPath(ctx, ""); err == nil {
 			t.Error("GetFreeSpaceAtPath accepted an empty path")
+		}
+	})
+
+	// ── test e-mail (never sent to a real server: notifications disabled, or the SMTP sink of the test setup) ─
+	t.Run("send_test_email", func(t *testing.T) {
+		mailPrefs := func() ApplicationPreferences {
+			t.Helper()
+			prefs, err := c.GetApplicationPreferences(ctx)
+			if err != nil {
+				t.Fatalf("GetApplicationPreferences: %v", err)
+			}
+			return ApplicationPreferences{
+				MailNotificationEnabled:        prefs.MailNotificationEnabled,
+				MailNotificationSender:         prefs.MailNotificationSender,
+				MailNotificationEmail:          prefs.MailNotificationEmail,
+				MailNotificationSMTP:           prefs.MailNotificationSMTP,
+				MailNotificationSslEnabled:     prefs.MailNotificationSslEnabled,     // qBittorrent ≤ 5.2
+				MailNotificationEncryptionType: prefs.MailNotificationEncryptionType, // qBittorrent ≥ 5.3
+				MailNotificationAuthEnabled:    prefs.MailNotificationAuthEnabled,
+			}
+		}
+		original := mailPrefs()
+		defer func() {
+			if err := c.SetApplicationPreferences(ctx, original); err != nil {
+				t.Fatalf("restoring the e-mail preferences: %v", err)
+			}
+			if restored := mailPrefs(); !reflect.DeepEqual(restored, original) {
+				t.Errorf("e-mail preferences not restored:\n got %v\nwant %v", restored, original)
+			}
+		}()
+		// QBT_TEST_SMTP_SERVER (host:port as seen by the server) is an SMTP sink that drops each message as
+		// <recipient>.eml in QBT_TEST_SMTP_SPOOL (a directory as seen by the server), see testdata/smtp_sink.py
+		server, spool := os.Getenv("QBT_TEST_SMTP_SERVER"), os.Getenv("QBT_TEST_SMTP_SPOOL")
+		if server == "" || spool == "" {
+			// notifications disabled: the server accepts the call and sends nothing
+			if err := c.SetApplicationPreferences(ctx, ApplicationPreferences{MailNotificationEnabled: Bool(false)}); err != nil {
+				t.Fatalf("disabling e-mail notifications: %v", err)
+			}
+			if err := c.SendTestEmail(ctx); err != nil {
+				t.Fatalf("SendTestEmail (notifications disabled): %v", err)
+			}
+			t.Log("QBT_TEST_SMTP_SERVER / QBT_TEST_SMTP_SPOOL not set: e-mail delivery not checked")
+			return
+		}
+		recipient := fmt.Sprintf("qbtapi-%d@example.invalid", time.Now().UnixNano())
+		if err := c.SetApplicationPreferences(ctx, ApplicationPreferences{
+			MailNotificationEnabled:        Bool(true),
+			MailNotificationSender:         String("qbtapi-sender@example.invalid"),
+			MailNotificationEmail:          String(recipient),
+			MailNotificationSMTP:           String(server),
+			MailNotificationSslEnabled:     Bool(false),
+			MailNotificationEncryptionType: SMTPEncryptionNone.Ptr(),
+			MailNotificationAuthEnabled:    Bool(false),
+		}); err != nil {
+			t.Fatalf("pointing e-mail notifications at the sink: %v", err)
+		}
+		if prefs := mailPrefs(); !*prefs.MailNotificationEnabled || *prefs.MailNotificationEmail != recipient || *prefs.MailNotificationSMTP != server {
+			t.Fatalf("e-mail preferences not applied: %v", prefs)
+		}
+		if err := c.SendTestEmail(ctx); err != nil {
+			t.Fatalf("SendTestEmail: %v", err)
+		}
+		message := path.Join(spool, recipient+".eml")
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+			files, err := c.GetDirectoryContent(ctx, spool, DirectoryContentFiles)
+			if err != nil {
+				t.Fatalf("GetDirectoryContent(%s): %v", spool, err)
+			}
+			if slices.Contains(files, message) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("test e-mail to %s not received by the sink after 20s (spool: %v)", recipient, files)
+			}
 		}
 	})
 

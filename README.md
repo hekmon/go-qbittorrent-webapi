@@ -1,14 +1,28 @@
 # qBittorrent Web API
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/hekmon/go-qbittorrent-webapi.svg)](https://pkg.go.dev/github.com/hekmon/go-qbittorrent-webapi)
+[![Go Reference](https://pkg.go.dev/badge/github.com/hekmon/go-qbittorrent-webapi/v2.svg)](https://pkg.go.dev/github.com/hekmon/go-qbittorrent-webapi/v2)
 
 Golang bindings for [qBittorrent v5 Web API](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)).
 
 ## Installation
 
 ```bash
-go get -u github.com/hekmon/go-qbittorrent-webapi
+go get github.com/hekmon/go-qbittorrent-webapi/v2
 ```
+
+```go
+import qbtapi "github.com/hekmon/go-qbittorrent-webapi/v2"
+```
+
+### Migrating from v1
+
+v2 is a breaking release: the module path ends with `/v2`, `New` takes an authentication mode, `HTTPError` is a struct, the sync endpoints return deltas, and most values are typed (speeds, sizes, durations, enums). [`CHANGELOG.md`](CHANGELOG.md) lists every change with a `v1 → v2` migration guide per domain.
+
+## Supported servers
+
+Every qBittorrent v5 release from **5.0.0** (WebAPI 2.11.2) is supported, and the test suite runs against **5.0.0, 5.1.2, 5.2.4 and 5.3.1** (WebAPI 2.16.2). The library exports these bounds as `qbtapi.MinSupportedQBittorrentVersion`, `qbtapi.MinSupportedWebAPIVersion`, `qbtapi.LatestTestedQBittorrentVersion` and `qbtapi.LatestTestedWebAPIVersion`.
+
+Methods and fields added by a later qBittorrent release say so in their documentation (e.g. "qBittorrent ≥ 5.2"). The library never checks the server version: an older server answers such a method with a `404`, returned as a `qbtapi.HTTPError`.
 
 ## Usage
 
@@ -21,7 +35,7 @@ import (
 	"net/url"
 	"time"
 
-	qbtapi "github.com/hekmon/go-qbittorrent-webapi"
+	qbtapi "github.com/hekmon/go-qbittorrent-webapi/v2"
 )
 
 func main() {
@@ -30,7 +44,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	client, err := qbtapi.New(endpoint, "admin", "password")
+	client, err := qbtapi.New(endpoint, qbtapi.PasswordAuth("admin", "password"))
 	if err != nil {
 		panic(err)
 	}
@@ -51,7 +65,8 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	fmt.Printf("qBittorrent API version: %s\n", apiVersion)
+	fmt.Printf("qBittorrent API version: %s (supported: %s and newer, tested up to %s)\n",
+		apiVersion, qbtapi.MinSupportedWebAPIVersion, qbtapi.LatestTestedWebAPIVersion)
 	buildInfos, err := client.GetBuildInfo(context.TODO())
 	if err != nil {
 		panic(err)
@@ -129,15 +144,51 @@ func main() {
 }
 ```
 
+The snippets of this README are compiled as the examples of [`example_test.go`](example_test.go) (also shown on pkg.go.dev). The following ones assume `endpoint`, `ctx` and `client` from the program above (and a torrent `hash`).
+
+## Authentication
+
+`qbtapi.New` takes the authentication mode as its second argument (required):
+
+| Mode | Constructor | qBittorrent | How it works |
+|------|-------------|-------------|--------------|
+| Password | `qbtapi.PasswordAuth(user, password)` | every v5 | Cookie session: the client logs in by itself on the first request and again when the session expires. |
+| API key | `qbtapi.APIKeyAuth(key)` | ≥ 5.2 | Every request carries `Authorization: Bearer <key>`. No login. |
+| Basic | `qbtapi.BasicAuth(user, password)` | ≥ 5.2 | Every request carries `Authorization: Basic ...`. No login. |
+| None | `qbtapi.NoAuth()` | every v5 | No credentials, for servers that bypass authentication for the client (localhost or whitelisted subnet). |
+
+```go
+// pick one
+auth := qbtapi.PasswordAuth("admin", "password") // password (cookie session, automatic login)
+auth = qbtapi.APIKeyAuth("qbt_...")              // WebUI API key (qBittorrent >= 5.2)
+auth = qbtapi.BasicAuth("admin", "password")     // HTTP Basic credentials (qBittorrent >= 5.2)
+auth = qbtapi.NoAuth()                           // server side authentication bypass
+
+client, err := qbtapi.New(endpoint, auth)
+if err != nil {
+	panic(err)
+}
+fmt.Println(client) // never prints the password or the key
+```
+
+- Rejected credentials surface as a `qbtapi.HTTPError`: `403` for a wrong or deleted API key and for an older server that ignores the API key or Basic header, `401` for wrong Basic credentials (and for a wrong password on qBittorrent ≥ 5.2). Every failed password or Basic attempt counts towards the server ban of your IP ("ban client after consecutive failures").
+- `Login` and `Logout` are only needed with `PasswordAuth` (and `Logout` is still useful with `BasicAuth` or `NoAuth` to end the server session). With `APIKeyAuth` (both) and `NoAuth` (`Login`) they return `qbtapi.ErrNoLoginSession` without contacting the server.
+- `RotateAPIKey` creates or replaces the API key and returns it; `DeleteAPIKey` removes it (qBittorrent ≥ 5.2, any mode). A client using `APIKeyAuth` switches to the new key after `RotateAPIKey`; after `DeleteAPIKey` its requests fail with a `403`.
+- Printing an `Auth` or a `*Client` never reveals the password or the key.
+- A `Client` is safe for concurrent use by multiple goroutines (an expired session triggers a single login).
+
 ## Optional fields
 
-Many API structs use pointers for optional fields. Use the provided helpers to create them:
+Many API structs use pointers for optional fields. Use the provided helpers (`String`, `Int`, `Int64`, `Bool`, `Float64`, `Duration`, and the `Ptr()` method of the enum types) to create them:
 
 ```go
 prefs := qbtapi.ApplicationPreferences{
-    SavePath:        qbtapi.String("/downloads"),
-    MaxActiveUploads: qbtapi.Int(3),
-    QueueingEnabled: qbtapi.Bool(true),
+	SavePath:         qbtapi.String("/downloads"),
+	MaxActiveUploads: qbtapi.Int(3),
+	QueueingEnabled:  qbtapi.Bool(true),
+}
+if err := client.SetApplicationPreferences(ctx, prefs); err != nil {
+	panic(err)
 }
 ```
 
@@ -151,7 +202,9 @@ limits.RatioLimit = 2
 limits.SeedingTimeLimit = 48 * time.Hour
 limits.InactiveSeedingTimeLimit = qbtapi.NoSeedingTimeLimit
 limits.Action = qbtapi.ShareLimitActionStop // qBittorrent >= 5.2
-err = client.SetTorrentShareLimits(ctx, []string{hash}, limits)
+if err := client.SetTorrentShareLimits(ctx, []string{hash}, limits); err != nil {
+	panic(err)
+}
 ```
 
 ## Incremental sync
@@ -179,35 +232,55 @@ The peers of a torrent work the same way with `qbtapi.TorrentPeers` (set its `Ha
 
 ## Client options
 
-You can customize the underlying HTTP client or the User-Agent:
+You can customize the underlying HTTP client or the User-Agent (`github.com/hekmon/go-qbittorrent-webapi/v2` by default):
 
 ```go
 customHTTP := &http.Client{Timeout: 30 * time.Second}
-client, err := qbtapi.New(endpoint, "admin", "password",
-    qbtapi.WithHTTPClient(customHTTP),
-    qbtapi.WithUserAgent("my-app/1.0"),
+client, err := qbtapi.New(endpoint, qbtapi.PasswordAuth("admin", "password"),
+	qbtapi.WithHTTPClient(customHTTP),
+	qbtapi.WithUserAgent("my-app/1.0"),
 )
 ```
 
 ## Error handling
 
-The library returns wrapped errors. You can match two specific error types with `errors.As()`:
+The library returns wrapped errors. You can match two specific error types with `errors.As()`, and one sentinel with `errors.Is()`:
 
 - `qbtapi.HTTPError` — unexpected HTTP status code. `StatusCode` holds the code and `Message` the (trimmed) body returned by the server, which often explains the failure (e.g. `409 Conflict: Incorrect torrent name`).
 - `qbtapi.InternalError(string)` — states that should never happen (unsupported content type, invalid output pointer kind, etc.).
+- `qbtapi.ErrNoLoginSession` — `Login` or `Logout` called with an authentication mode that has no login session (see [Authentication](#authentication)).
 
 ```go
-if err = client.RenameTorrent(ctx, hash, ""); err != nil {
+if err := client.RenameTorrent(ctx, hash, ""); err != nil {
 	var httpErr qbtapi.HTTPError
 	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict {
 		fmt.Println("rename refused:", httpErr.Message)
 	}
 }
+if err := client.Login(ctx); errors.Is(err, qbtapi.ErrNoLoginSession) {
+	fmt.Println("this authentication mode has no login session")
+}
 ```
+
+## Development and testing
+
+`go test ./...` without any environment variable only runs the offline tests (and compiles the examples). The integration tests run against a real server; `scripts/test-matrix.sh` (bash, Docker, curl and Go) starts one official `qbittorrentofficial/qbittorrent-nox` container per supported version, provisions it and runs the whole suite against each, then prints a PASS/FAIL summary:
+
+```bash
+scripts/test-matrix.sh                 # every supported version, one after the other
+scripts/test-matrix.sh 5.2.4           # a single version (or several: 5.0.0 5.3.1)
+scripts/test-matrix.sh -j              # every version in parallel
+scripts/test-matrix.sh 5.3.1 -- -v -run TestTorrentsDomain   # extra `go test` arguments after --
+scripts/test-matrix.sh -k 5.3.1        # keep the container afterwards (prints how to remove it)
+```
+
+For each version the script sets the variables the tests read: `QBT_ADDR` (a localhost port from `QBT_MATRIX_BASE_PORT`, default 18480, +1 per version), `QBT_USER` / `QBT_PASS` (the temporary WebUI password of the container), and the optional fixtures `QBT_TEST_CREATOR_SOURCE` (a file for the torrent creator), `QBT_TEST_SEARCH_PLUGIN` (an offline search plugin from `testdata/`) and `QBT_TEST_SMTP_SERVER` / `QBT_TEST_SMTP_SPOOL` (an SMTP sink from `testdata/`). Logs go to a new directory under `$TMPDIR` (printed at start), and the containers are removed on exit unless `-k` is given.
+
+To test against your own server instead, set `QBT_ADDR` and either `QBT_USER` + `QBT_PASS` or `QBT_API_KEY` (qBittorrent ≥ 5.2) and run `go test ./...`. The integration tests change the server state (they add and remove torrents, categories, tags, RSS items, and change then restore preferences): use a disposable server.
 
 ## Endpoints implementation
 
-All documented endpoints of the qBittorrent v5 Web API are implemented, plus the torrent management endpoints the wiki does not document (marked below with the first qBittorrent version that has them).
+Every endpoint of qBittorrent 5.0 to 5.3 is implemented: the ones documented in the wiki (listed under their wiki section titles) and the ones it does not document (marked below with the first qBittorrent version that has them).
 
 ### Authentication
 
@@ -230,9 +303,9 @@ All documented endpoints of the qBittorrent v5 Web API are implemented, plus the
 - [x] Get network interface addresses (not documented in the wiki, qBittorrent ≥ 5.0)
 - [x] Get process info (not documented in the wiki, qBittorrent ≥ 5.2)
 - [x] Get free space at path (not documented in the wiki, qBittorrent ≥ 5.3)
-- [ ] Send test e-mail (not documented in the wiki, qBittorrent ≥ 5.0)
-- [ ] Rotate API key (not documented in the wiki, qBittorrent ≥ 5.2)
-- [ ] Delete API key (not documented in the wiki, qBittorrent ≥ 5.2)
+- [x] Send test e-mail (not documented in the wiki, qBittorrent ≥ 5.0)
+- [x] Rotate API key (not documented in the wiki, qBittorrent ≥ 5.2)
+- [x] Delete API key (not documented in the wiki, qBittorrent ≥ 5.2)
 
 ### Log
 
@@ -269,8 +342,8 @@ All documented endpoints of the qBittorrent v5 Web API are implemented, plus the
 - [x] Get torrent contents
 - [x] Get torrent pieces' states
 - [x] Get torrent pieces' hashes
-- [x] Pause torrents
-- [x] Resume torrents
+- [x] Pause torrents (`StopTorrents`: `torrents/stop` since qBittorrent 5.0)
+- [x] Resume torrents (`StartTorrents`: `torrents/start` since qBittorrent 5.0)
 - [x] Delete torrents
 - [x] Recheck torrents
 - [x] Reannounce torrents
@@ -303,7 +376,7 @@ All documented endpoints of the qBittorrent v5 Web API are implemented, plus the
 - [x] Delete tags
 - [x] Set automatic torrent management
 - [x] Toggle sequential download
-- [x] Set first/last piece priority
+- [x] Set first/last piece priority (`ToggleFirstLastPiecePrio`: the endpoint toggles it)
 - [x] Set force start
 - [x] Set super seeding
 - [x] Rename file
@@ -323,7 +396,7 @@ All documented endpoints of the qBittorrent v5 Web API are implemented, plus the
 - [x] Parse torrent metadata (not documented in the wiki, qBittorrent ≥ 5.2)
 - [x] Save torrent metadata (not documented in the wiki, qBittorrent ≥ 5.2)
 - [x] Get torrent pieces' availability (not documented in the wiki, qBittorrent ≥ 5.2)
-- [x] Download torrent file (not documented in the wiki, qBittorrent ≥ 5.3)
+- [x] Download torrent file, by index or by path (not documented in the wiki, qBittorrent ≥ 5.3)
 
 ### RSS (experimental)
 
@@ -378,3 +451,4 @@ All documented endpoints of the qBittorrent v5 Web API are implemented, plus the
 - **Hand-crafted foundation.** The core architecture and low-level HTTP plumbing (`client.go`, `request.go`) were written manually around a small set of initial endpoints to establish patterns for error handling, custom JSON marshaling, and data modeling.
 - **HITL — Human In The Loop.** Validated patterns were codified into [`AGENTS.md`](AGENTS.md). Agentic engineering was introduced under close supervision: the first agent-driven endpoints were implemented to ensure the rules worked in practice.
 - **HOTL — Human On The Loop.** Agents filled in the remaining endpoints autonomously, with human validation and adjustments to `AGENTS.md` when edge cases surfaced.
+- **v2.** The v2 rework (v5 fixes, full WebAPI coverage, authentication modes) was agent-driven the same way, under human supervision, and verified against real qBittorrent servers with `scripts/test-matrix.sh`.

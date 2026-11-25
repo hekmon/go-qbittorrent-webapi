@@ -105,6 +105,7 @@ const (
 	SearchJobStatusStopped SearchJobStatus = "Stopped" // The search is finished or was stopped
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (sjs SearchJobStatus) Ptr() *SearchJobStatus {
 	return &sjs
 }
@@ -172,6 +173,7 @@ type SearchResult struct {
 	PubDate time.Time `json:"-"` // Publication date (zero if unknown: -1 on the wire)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of SearchResult (units, timestamps, sentinel values).
 func (sr *SearchResult) UnmarshalJSON(data []byte) (err error) {
 	type mask SearchResult
 	tmp := struct {
@@ -190,6 +192,7 @@ func (sr *SearchResult) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes SearchResult back into the server wire format (the reverse of UnmarshalJSON).
 func (sr SearchResult) MarshalJSON() ([]byte, error) {
 	type mask SearchResult
 	tmp := struct {

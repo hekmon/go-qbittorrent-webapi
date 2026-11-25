@@ -2,6 +2,7 @@ package qbtapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -14,15 +15,53 @@ const (
 	authenticationAPIName = "auth"
 )
 
-// Login performs a login against the remote qBittorrent server.
-// If successfull, a cookie will be set within the http client and will be used for any further methods calls.
-// Note that you do not need to call login yourself as it is called automatically if necessary.
+// ErrNoLoginSession is returned (without any request) by Login with APIKeyAuth or NoAuth, and by Logout with
+// APIKeyAuth: these modes have no login session (the server refuses auth/login and auth/logout to API key
+// requests with a 403).
+var ErrNoLoginSession = errors.New("the authentication mode of the client has no login session")
+
+// Login opens a cookie session on the server with the credentials of the client (auth/login).
+//   - PasswordAuth: you do not need to call it, the client logs in automatically on the first request and when
+//     the session expires. Wrong credentials give a 401 HTTPError (qBittorrent ≥ 5.2) or an error reporting the
+//     "Fails." answer (qBittorrent ≤ 5.1).
+//   - BasicAuth: the same login (useful to check the credentials). Not needed either: the server opens the
+//     session itself for the Basic credentials of the first request.
+//   - APIKeyAuth, NoAuth: returns ErrNoLoginSession.
+//
+// Every failed attempt counts towards the server ban of the client IP.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#login
 func (c *Client) Login(ctx context.Context) (err error) {
+	if c.auth.mode != authModePassword && c.auth.mode != authModeBasic {
+		err = ErrNoLoginSession
+		return
+	}
+	c.loginLock.Lock()
+	defer c.loginLock.Unlock()
+	return c.loginLocked(ctx)
+}
+
+// renewLogin logs in again after a 403, unless a login succeeded since the request was sent (logins is
+// the value loginsDone returned then): concurrent requests hitting an expired session trigger a single login.
+func (c *Client) renewLogin(ctx context.Context, logins uint64) (err error) {
+	c.loginLock.Lock()
+	defer c.loginLock.Unlock()
+	if c.loginCount.Load() != logins {
+		return
+	}
+	return c.loginLocked(ctx)
+}
+
+// loginsDone returns the number of successful logins so far.
+func (c *Client) loginsDone() uint64 {
+	return c.loginCount.Load()
+}
+
+// loginLocked performs the login, loginLock must be held.
+func (c *Client) loginLocked(ctx context.Context) (err error) {
 	// Build request
 	req, err := c.requestBuild(ctx, "POST", authenticationAPIName, "login", map[string]string{
-		"username": c.user,
-		"password": c.password,
+		"username": c.auth.user,
+		"password": c.auth.password,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -44,13 +83,21 @@ func (c *Client) Login(ctx context.Context) (err error) {
 		err = fmt.Errorf("unexpected server response: %s", output)
 		return
 	}
+	c.loginCount.Add(1)
 	return
 }
 
-// Logout performs a clean logout against the server, effectively cleaning upstream (and local) cookie.
-// Recommended to call before exiting to leave a clean server state.
+// Logout ends the cookie session of the client on the server (auth/logout).
+//   - PasswordAuth: recommended before exiting to leave a clean server state. A later request logs in again.
+//   - BasicAuth, NoAuth: ends the session the server opened for the client; a later request opens a new one.
+//   - APIKeyAuth: returns ErrNoLoginSession (an API key session has no end: delete or rotate the key instead).
+//
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#logout
 func (c *Client) Logout(ctx context.Context) (err error) {
+	if c.auth.mode == authModeAPIKey {
+		err = ErrNoLoginSession
+		return
+	}
 	// Build request
 	req, err := c.requestBuild(ctx, "POST", authenticationAPIName, "logout", nil, nil)
 	if err != nil {

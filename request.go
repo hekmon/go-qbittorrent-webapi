@@ -16,8 +16,10 @@ import (
 const (
 	apiPrefix                      = "api/v2"
 	originHeader                   = "Origin"
+	authorizationHeader            = "Authorization"
+	bearerAuthPrefix               = "Bearer "
 	userAgentHeader                = "User-Agent"
-	userAgentValue                 = "github.com/hekmon/go-qbittorrent-webapi"
+	userAgentValue                 = "github.com/hekmon/go-qbittorrent-webapi/v2"
 	contentTypeHeader              = "Content-Type"
 	contentTypeHeaderFormURL       = "application/x-www-form-urlencoded"
 	contentTypeHeaderTextPlain     = "text/plain"
@@ -82,8 +84,14 @@ func (c *Client) requestBuild(ctx context.Context, method, APIName, APIMethodNam
 }
 
 func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool) (err error) {
+	// only the cookie session of PasswordAuth can be renewed by a login
+	autoLogin := autoAuth && c.auth.mode == authModePassword
+	var loginsBefore uint64
+	if autoLogin {
+		loginsBefore = c.loginsDone()
+	}
 	// execute request
-	response, err := c.client.Do(request)
+	response, err := c.requestSend(request)
 	if err != nil {
 		err = fmt.Errorf("executing HTTP request failed: %w", err)
 		return
@@ -106,14 +114,14 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 		}
 		return nil
 	case http.StatusForbidden:
-		// is this iteration allow to auto login ?
-		if !autoAuth {
+		// is this attempt allowed to log in automatically?
+		if !autoLogin {
 			err = newHTTPError(response)
 			return
 		}
-		// try to login
+		// try to login (unless another goroutine did it since this request was sent)
 		response.Body.Close() // don't leave it hanging, early close
-		if err = c.Login(request.Context()); err != nil {
+		if err = c.renewLogin(request.Context(), loginsBefore); err != nil {
 			err = fmt.Errorf("auto login failed: %w", err)
 			return
 		}
@@ -136,6 +144,19 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 		return
 	}
 	return c.requestExtract(response, output)
+}
+
+// requestSend sends one attempt of a request: a clone carrying the credentials of the auth mode (the
+// http.Client adds the cookies of the jar to the request it is given, a retry must not carry the old ones).
+func (c *Client) requestSend(request *http.Request) (response *http.Response, err error) {
+	attempt := request.Clone(request.Context())
+	switch c.auth.mode {
+	case authModeAPIKey:
+		attempt.Header.Set(authorizationHeader, bearerAuthPrefix+c.currentAPIKey())
+	case authModeBasic:
+		attempt.SetBasicAuth(c.auth.user, c.auth.password)
+	}
+	return c.client.Do(attempt)
 }
 
 func (c *Client) requestExtract(response *http.Response, output any) (err error) {
@@ -215,6 +236,7 @@ func (he HTTPError) Error() string {
 // InternalError is an error that should not happen: if you encounter one, please open a bug report !
 type InternalError string
 
+// Error returns the message prefixed with "internal error".
 func (ie InternalError) Error() string {
 	return fmt.Sprintf("internal error: %s", string(ie))
 }

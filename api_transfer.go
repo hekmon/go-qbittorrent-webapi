@@ -34,6 +34,7 @@ const (
 	ConnectionStatusDisconnected ConnectionStatus = "disconnected" // Not listening
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (cs ConnectionStatus) Ptr() *ConnectionStatus {
 	return &cs
 }

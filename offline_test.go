@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -563,7 +564,7 @@ func TestOffline(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			}))
 			serverURL, _ := url.Parse(server.URL)
-			c, err := New(serverURL, "admin", "unused")
+			c, err := New(serverURL, PasswordAuth("admin", "unused"))
 			if err != nil {
 				t.Fatalf("%s: creating client: %v", tc.name, err)
 			}
@@ -620,7 +621,7 @@ func TestOffline(t *testing.T) {
 		}))
 		defer server.Close()
 		serverURL, _ := url.Parse(server.URL)
-		c, err := New(serverURL, "admin", "unused")
+		c, err := New(serverURL, PasswordAuth("admin", "unused"))
 		if err != nil {
 			t.Fatalf("creating client: %v", err)
 		}
@@ -1078,6 +1079,11 @@ func TestOffline(t *testing.T) {
 		if raw := encodedKeys(t, unknownRatio); raw["global_ratio"] != "-" || len(raw) != 1 {
 			t.Errorf("encoded unknown global ratio: %v", raw)
 		}
+		// a fresh server sends -1 until its first disk check
+		var unknownFreeSpace ServerStateDelta
+		if err := json.Unmarshal([]byte(`{"free_space_on_disk":-1}`), &unknownFreeSpace); err != nil || unknownFreeSpace.FreeSpaceOnDisk == nil || unknownFreeSpace.FreeSpaceOnDisk.Bytes() != 0 {
+			t.Errorf("unknown free space: %v (%v)", unknownFreeSpace.FreeSpaceOnDisk, err)
+		}
 		// transfer info: the same conversions (captured from qBittorrent v5.1.2, address anonymized)
 		const transferPayload = `{"connection_status":"firewalled","dht_nodes":83,"dl_info_data":0,"dl_info_speed":0,"dl_rate_limit":0,"last_external_address_v4":"203.0.113.7","last_external_address_v6":"","up_info_data":0,"up_info_speed":0,"up_rate_limit":0}`
 		var info GlobalTransferInfo
@@ -1452,7 +1458,7 @@ func TestOffline(t *testing.T) {
 			}
 		}
 		magnet, _ := url.Parse("magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10")
-		c, _ := New(&url.URL{Scheme: "http", Host: "127.0.0.1:1"}, "admin", "unused")
+		c, _ := New(&url.URL{Scheme: "http", Host: "127.0.0.1:1"}, PasswordAuth("admin", "unused"))
 		ctx := context.Background()
 		if _, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnet, magnet}, &AddNewTorrentsOptions{FilePriorities: []FilePriority{1}}); err == nil {
 			t.Error("FilePriorities with 2 URLs: expected an error")
@@ -1509,7 +1515,7 @@ func TestOffline(t *testing.T) {
 		}))
 		defer server.Close()
 		serverURL, _ := url.Parse(server.URL)
-		c, err := New(serverURL, "admin", "unused")
+		c, err := New(serverURL, PasswordAuth("admin", "unused"))
 		if err != nil {
 			t.Fatalf("creating client: %v", err)
 		}
@@ -1631,6 +1637,178 @@ func TestOffline(t *testing.T) {
 		// a queued task has no start / finish time: the keys are omitted
 		if encoded, _ = json.Marshal(TorrentCreatorTask{ID: "x", Status: TorrentCreatorTaskQueued, TimeAdded: want}); bytes.Contains(encoded, []byte("timeStarted")) {
 			t.Errorf("queued task encoded with a start time: %s", encoded)
+		}
+	})
+
+	t.Run("auth_validation_and_printing", func(t *testing.T) {
+		endpoint := &url.URL{Scheme: "http", User: url.UserPassword("urluser", "urlsecret"), Host: "127.0.0.1:1"}
+		for _, invalid := range []Auth{{}, PasswordAuth("", "secret"), PasswordAuth("admin", ""), BasicAuth("ad:min", "secret"),
+			BasicAuth("admin", ""), APIKeyAuth(""), APIKeyAuth("qbt_ key")} {
+			if _, err := New(endpoint, invalid); err == nil {
+				t.Errorf("New with %v: expected an error", invalid)
+			}
+		}
+		for _, auth := range []Auth{PasswordAuth("admin", "pa55word"), BasicAuth("admin", "pa55word"), APIKeyAuth("qbt_s3cretkey"), NoAuth()} {
+			c, err := New(endpoint, auth)
+			if err != nil {
+				t.Fatalf("New with %v: %v", auth, err)
+			}
+			for _, format := range []string{"%v", "%+v", "%#v", "%s"} {
+				for _, value := range []any{auth, c} {
+					if printed := fmt.Sprintf(format, value); strings.Contains(printed, "pa55word") || strings.Contains(printed, "s3cretkey") || strings.Contains(printed, "urlsecret") {
+						t.Errorf("%s of %T reveals a secret: %s", format, value, printed)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("concurrent_client", func(t *testing.T) {
+		// a fake server: cookie sessions opened by auth/login (expired on demand), Basic credentials and a
+		// rotating API key
+		var (
+			lock     sync.Mutex
+			sessions = map[string]bool{}
+			logins   int
+			apiKey   = "qbt_key0"
+			rotation int
+		)
+		authenticated := func(r *http.Request) bool {
+			lock.Lock()
+			defer lock.Unlock()
+			if cookie, err := r.Cookie("SID"); err == nil && sessions[cookie.Value] {
+				return true
+			}
+			if user, password, ok := r.BasicAuth(); ok {
+				return user == "admin" && password == "secret"
+			}
+			return r.Header.Get("Authorization") == "Bearer "+apiKey
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/auth/login"):
+				if r.PostFormValue("username") != "admin" || r.PostFormValue("password") != "secret" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				lock.Lock()
+				logins++
+				sid := fmt.Sprintf("sid%d", logins)
+				sessions[sid] = true
+				lock.Unlock()
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: sid, Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+			case !authenticated(r):
+				w.WriteHeader(http.StatusForbidden)
+			case strings.HasSuffix(r.URL.Path, "/app/rotateAPIKey"):
+				lock.Lock()
+				rotation++
+				apiKey = fmt.Sprintf("qbt_key%d", rotation)
+				key := apiKey
+				lock.Unlock()
+				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+				_, _ = fmt.Fprintf(w, `{"apiKey":%q}`, key)
+			default:
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "v5.3.1")
+			}
+		}))
+		defer server.Close()
+		serverURL, _ := url.Parse(server.URL)
+		ctx := context.Background()
+		hammer := func(c *Client, workers, requests int) (failures []error) {
+			var (
+				wg       sync.WaitGroup
+				failLock sync.Mutex
+				start    = make(chan struct{})
+			)
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for range requests {
+						if _, err := c.GetApplicationVersion(ctx); err != nil {
+							failLock.Lock()
+							failures = append(failures, err)
+							failLock.Unlock()
+						}
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+			return
+		}
+
+		// password: every round expires the sessions, the concurrent 403s trigger exactly one login
+		c, err := New(serverURL, PasswordAuth("admin", "secret"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for round := 1; round <= 5; round++ {
+			lock.Lock()
+			clear(sessions)
+			lock.Unlock()
+			if failures := hammer(c, 32, 5); len(failures) != 0 {
+				t.Fatalf("round %d: %d failed requests, first: %v", round, len(failures), failures[0])
+			}
+			lock.Lock()
+			if logins != round {
+				t.Errorf("round %d: %d logins in total, want %d", round, logins, round)
+			}
+			lock.Unlock()
+		}
+
+		// basic: the header on every concurrent request, no login
+		basic, err := New(serverURL, BasicAuth("admin", "secret"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if failures := hammer(basic, 32, 5); len(failures) != 0 {
+			t.Errorf("basic: %d failed requests, first: %v", len(failures), failures[0])
+		}
+
+		// API key: rotations while other goroutines use the key; only requests sent with the old key while it
+		// was being replaced may fail (403), and the client ends up with the server key
+		keyClient, err := New(serverURL, APIKeyAuth("qbt_key0"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		var (
+			wg       sync.WaitGroup
+			failures []error
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			failures = hammer(keyClient, 16, 20)
+		}()
+		for range 10 {
+			if _, err := keyClient.RotateAPIKey(ctx); err != nil {
+				t.Errorf("RotateAPIKey: %v", err)
+			}
+		}
+		wg.Wait()
+		for _, err := range failures {
+			if !isHTTPStatus(err, http.StatusForbidden) {
+				t.Errorf("API key: unexpected failure %v", err)
+			}
+		}
+		lock.Lock()
+		serverKey := apiKey
+		lock.Unlock()
+		if keyClient.currentAPIKey() != serverKey || serverKey != "qbt_key10" {
+			t.Errorf("client key %q, server key %q", keyClient.currentAPIKey(), serverKey)
+		}
+		if failures = hammer(keyClient, 16, 5); len(failures) != 0 {
+			t.Errorf("API key after the rotations: %d failed requests, first: %v", len(failures), failures[0])
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if logins != 5 {
+			t.Errorf("logins with basic auth or an API key: %d in total, want 5", logins)
 		}
 	})
 }

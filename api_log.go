@@ -31,6 +31,7 @@ const (
 	LogMessageTypeCritical LogMessageType = 8 // Log::CRITICAL
 )
 
+// String returns a human readable description of the value.
 func (lmt LogMessageType) String() string {
 	switch lmt {
 	case LogMessageTypeNormal:
@@ -46,6 +47,7 @@ func (lmt LogMessageType) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (lmt LogMessageType) Ptr() *LogMessageType {
 	return &lmt
 }

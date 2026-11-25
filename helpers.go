@@ -46,19 +46,23 @@ func Duration(value time.Duration) *time.Duration {
 }
 
 var (
-	// UnlimitedSpeedLimit is a special value for qBittorrent when applying limits
+	// UnlimitedSpeedLimit is the Speed meaning "no limit": the decoded limits use it for the server "no limit"
+	// values (0 or -1) and the methods setting a limit send it as the server "no limit" value.
 	UnlimitedSpeedLimit = Speed{cunits.Speed{Bits: math.MaxUint64}}
 )
 
-// Speed wraps cunits.Speed to provide a custom String() method to handle "unlimited" value representation.
+// Speed is a transfer rate or a speed limit. It wraps cunits.Speed (use its methods for the unit conversions)
+// and represents "no limit" with UnlimitedSpeedLimit, printed as "unlimited".
 type Speed struct {
-	cunits.Speed
+	cunits.Speed // Speed value (bits per second, see cunits for the conversions)
 }
 
+// Unlimited reports whether the speed is UnlimitedSpeedLimit ("no limit").
 func (s Speed) Unlimited() bool {
 	return s == UnlimitedSpeedLimit
 }
 
+// ToBytes returns the speed in bytes per second, or -1 for UnlimitedSpeedLimit.
 func (s Speed) ToBytes() int {
 	if s.Unlimited() {
 		return -1
@@ -66,6 +70,7 @@ func (s Speed) ToBytes() int {
 	return int(s.Bytes())
 }
 
+// String returns the speed in a human readable form, or "unlimited" for UnlimitedSpeedLimit.
 func (s Speed) String() string {
 	if s.Unlimited() {
 		return "unlimited"
@@ -73,8 +78,8 @@ func (s Speed) String() string {
 	return s.Speed.String()
 }
 
-// GetSpeedFromBytes is an helper to get the Speed type from integer bytes.
-// It handles the special value -1 as unlimited.
+// GetSpeedFromBytes returns the Speed of a number of bytes per second, -1 giving UnlimitedSpeedLimit
+// (the reverse of Speed.ToBytes). 0 gives a zero Speed, not UnlimitedSpeedLimit.
 func GetSpeedFromBytes(bytes int) Speed {
 	switch bytes {
 	case -1:

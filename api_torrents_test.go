@@ -1044,7 +1044,7 @@ func TestTorrentsDomain(t *testing.T) {
 			t.Fatalf("GetTorrentTrackers (before): %v", err)
 		}
 		dummy := "http://127.0.0.1:9999/announce"
-		if err := c.AddTrackers(ctx, []string{testHash}, []string{dummy}); err != nil {
+		if err := c.AddTrackers(ctx, []string{testHash}, [][]string{{dummy}}); err != nil {
 			t.Fatalf("AddTrackers: %v", err)
 		}
 		trackersAfterAdd, err := c.GetTorrentTrackers(ctx, testHash)
@@ -1119,7 +1119,7 @@ func TestTorrentsDomain(t *testing.T) {
 		// The second hash is unknown and AllTorrents only removes a URL no other torrent has: nothing else changes.
 		const unknownHash = "0000000000000000000000000000000000000000"
 		multiDummy := "http://127.0.0.1:9997/announce"
-		err = c.AddTrackers(ctx, []string{testHash, unknownHash}, []string{multiDummy})
+		err = c.AddTrackers(ctx, []string{testHash, unknownHash}, [][]string{{multiDummy}})
 		switch {
 		case atLeast52 && err != nil:
 			t.Fatalf("AddTrackers (several hashes): %v", err)
@@ -1136,8 +1136,43 @@ func TestTorrentsDomain(t *testing.T) {
 		case !isHTTPStatus(err, http.StatusNotFound):
 			t.Fatalf("AddTrackers (several hashes): expected a 404 HTTPError before qBittorrent 5.2, got %v", err)
 		}
-		if err := c.AddTrackers(ctx, nil, []string{multiDummy}); err == nil {
+		if err := c.AddTrackers(ctx, nil, [][]string{{multiDummy}}); err == nil {
 			t.Error("AddTrackers without hash: expected an error")
+		}
+		for label, invalid := range map[string][][]string{"no URL": {{}, {}}, "empty URL": {{" "}}, "multi-line URL": {{"http://a\nhttp://b"}}} {
+			if err := c.AddTrackers(ctx, []string{testHash}, invalid); err == nil {
+				t.Errorf("AddTrackers with %s: expected an error", label)
+			}
+		}
+		// tiers: tiers[i] get tier i, an empty tier is skipped (tier numbers above the torrent ones: the
+		// sintel trackers use tiers 0 to 7)
+		tierURLs := [][]string{{"http://127.0.0.1:9991/announce", "http://127.0.0.1:9992/announce"}, {"http://127.0.0.1:9993/announce"}, {}, {"http://127.0.0.1:9994/announce"}}
+		base := 0
+		for _, tr := range origTrackers {
+			base = max(base, tr.Tier+1)
+		}
+		padded := append(make([][]string, base), tierURLs...)
+		if err := c.AddTrackers(ctx, []string{testHash}, padded); err != nil {
+			t.Fatalf("AddTrackers (tiers): %v", err)
+		}
+		trackersTiers, err := c.GetTorrentTrackers(ctx, testHash)
+		if err != nil {
+			t.Fatalf("GetTorrentTrackers (tiers): %v", err)
+		}
+		var added []string
+		for tier, urls := range tierURLs {
+			for _, trackerURL := range urls {
+				added = append(added, trackerURL)
+				if tr := findTracker(trackersTiers, trackerURL); tr == nil || tr.Tier != base+tier {
+					t.Errorf("tracker %s: want tier %d, got %+v", trackerURL, base+tier, tr)
+				}
+			}
+		}
+		if err = c.RemoveTrackers(ctx, []string{testHash}, added); err != nil {
+			t.Fatalf("RemoveTrackers (tiers): %v", err)
+		}
+		if trackersTiers, err = c.GetTorrentTrackers(ctx, testHash); err != nil || len(trackersTiers) != len(origTrackers) {
+			t.Fatalf("tier trackers not removed: %d trackers, want %d (%v)", len(trackersTiers), len(origTrackers), err)
 		}
 
 		// queue priority

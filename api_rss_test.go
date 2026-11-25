@@ -58,7 +58,7 @@ func TestRSSDomain(t *testing.T) {
 
 	// ── feed in a sub folder (typed tree) ───────────────────
 	feedPath := `test-folder-moved\test-feed`
-	if err := c.AddRSSFeed(ctx, testRSSFeedURL, &feedPath); err != nil {
+	if err := c.AddRSSFeed(ctx, testRSSFeedURL, &AddRSSFeedOptions{Path: &feedPath}); err != nil {
 		t.Fatalf("AddRSSFeed: %v", err)
 	}
 	items, err = c.GetAllRSSItems(ctx, Bool(false))
@@ -72,6 +72,37 @@ func TestRSSDomain(t *testing.T) {
 	if encoded := encodedKeys(t, items); !reflect.DeepEqual(encoded, getRawJSON(t, c, ctx, rssAPIName, "items", nil)) {
 		t.Errorf("RSS tree not encoded back as sent: %v", encoded)
 	}
+
+	// ── feed added at the root (no path) with its own refresh interval ─
+	t.Run("feed_add_options", func(t *testing.T) {
+		rootURL := testRSSFeedURL + "?qbtapi=root"
+		if err := c.AddRSSFeed(ctx, rootURL, &AddRSSFeedOptions{RefreshInterval: Duration(45 * time.Minute)}); err != nil {
+			t.Fatalf("AddRSSFeed (root, refresh interval): %v", err)
+		}
+		defer func() {
+			if err := c.RemoveRSSItem(ctx, rootURL); err != nil {
+				t.Errorf("RemoveRSSItem (root feed): %v", err)
+			}
+		}()
+		items, err := c.GetAllRSSItems(ctx, Bool(false))
+		if err != nil {
+			t.Fatalf("GetAllRSSItems: %v", err)
+		}
+		feed := items[rootURL].Feed
+		wantInterval := time.Duration(0) // ignored before qBittorrent 5.2
+		if serverVersionAtLeast(t, c, ctx, 5, 2) {
+			wantInterval = 45 * time.Minute
+		}
+		if feed == nil || feed.URL != rootURL || feed.RefreshInterval != wantInterval {
+			t.Fatalf("root feed not added as requested (want refresh interval %v): %+v", wantInterval, items[rootURL])
+		}
+		if err := c.AddRSSFeed(ctx, rootURL, nil); !isHTTPStatus(err, http.StatusConflict) {
+			t.Errorf("AddRSSFeed (existing feed): expected a 409 HTTPError, got %v", err)
+		}
+		if err := c.AddRSSFeed(ctx, rootURL+"x", &AddRSSFeedOptions{RefreshInterval: Duration(-time.Second)}); err == nil {
+			t.Error("AddRSSFeed with a negative refresh interval: expected an error")
+		}
+	})
 
 	// ── feed URL and refresh interval (not documented in the wiki) ─
 	t.Run("feed_settings", func(t *testing.T) {

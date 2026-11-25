@@ -192,7 +192,7 @@ type ServerState struct {
 	// undocumented
 	SessionPaused bool `json:"session_state"` // True if the BitTorrent session is paused (`session_state` on the wire, qBittorrent ≥ 5.3)
 	// undocumented
-	FreeSpaceOnDisk cunits.Bits `json:"-"` // Free space on the disk of the default save path
+	FreeSpaceOnDisk cunits.Bits `json:"-"` // Free space on the disk of the default save path, 0 while not computed yet (the server sends -1 until its first disk check)
 	// undocumented
 	AllTimeDownloaded cunits.Bits `json:"-"` // Data downloaded since the statistics were reset
 	// undocumented
@@ -223,6 +223,7 @@ type ServerState struct {
 	QueuedTrackerAnnounces int `json:"queued_tracker_announces"` // Number of queued tracker announces (qBittorrent ≥ 5.3)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of ServerState (units, timestamps, sentinel values).
 func (ss *ServerState) UnmarshalJSON(data []byte) (err error) {
 	var delta ServerStateDelta
 	if err = json.Unmarshal(data, &delta); err != nil {
@@ -233,6 +234,7 @@ func (ss *ServerState) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes ServerState back into the server wire format (the reverse of UnmarshalJSON).
 func (ss ServerState) MarshalJSON() ([]byte, error) {
 	return json.Marshal(ss.delta())
 }
@@ -297,7 +299,7 @@ type ServerStateDelta struct {
 	// undocumented
 	SessionPaused *bool `json:"session_state,omitempty"` // True if the BitTorrent session is paused (qBittorrent ≥ 5.3)
 	// undocumented
-	FreeSpaceOnDisk *cunits.Bits `json:"-"` // Free space on the disk of the default save path
+	FreeSpaceOnDisk *cunits.Bits `json:"-"` // Free space on the disk of the default save path, 0 while not computed yet (the server sends -1 until its first disk check)
 	// undocumented
 	AllTimeDownloaded *cunits.Bits `json:"-"` // Data downloaded since the statistics were reset
 	// undocumented
@@ -331,6 +333,7 @@ type ServerStateDelta struct {
 // globalRatioUnknownWireValue is what the server sends as global_ratio while no data was transferred.
 const globalRatioUnknownWireValue = "-"
 
+// UnmarshalJSON decodes the server wire format into the Go types of ServerStateDelta (units, timestamps, sentinel values).
 func (ssd *ServerStateDelta) UnmarshalJSON(data []byte) (err error) {
 	type mask ServerStateDelta
 	tmp := struct {
@@ -407,6 +410,7 @@ func (ssd *ServerStateDelta) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes ServerStateDelta back into the server wire format (the reverse of UnmarshalJSON).
 func (ssd ServerStateDelta) MarshalJSON() ([]byte, error) {
 	type mask ServerStateDelta
 	tmp := struct {
@@ -634,7 +638,7 @@ type TorrentInfosDelta struct {
 	SuperSeeding             *bool             `json:"super_seeding,omitempty"`            // True if super seeding is enabled
 	Tags                     *[]string         `json:"-"`                                  // Tag list of the torrent (an empty, non nil, slice when all the tags were removed)
 	TimeActive               *time.Duration    `json:"-"`                                  // Total active time
-	TotalSize                *cunits.Bits      `json:"-"`                                  // Total size of all file in this torrent
+	TotalSize                *cunits.Bits      `json:"-"`                                  // Total size of all files in this torrent
 	TotalWasted              *cunits.Bits      `json:"-"`                                  // Total data wasted for torrent (qBittorrent ≥ 5.2)
 	Tracker                  *string           `json:"tracker,omitempty"`                  // The first tracker with working status
 	Trackers                 *[]TorrentTracker `json:"trackers,omitempty"`                 // Trackers of the torrent (torrent list with includeTrackers only, never sent by sync/maindata)
@@ -645,6 +649,7 @@ type TorrentInfosDelta struct {
 	UploadSpeed              *Speed            `json:"-"`                                  // Torrent upload speed
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentInfosDelta (units, timestamps, sentinel values).
 func (tid *TorrentInfosDelta) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentInfosDelta
 	tmp := struct {
@@ -673,7 +678,7 @@ func (tid *TorrentInfosDelta) UnmarshalJSON(data []byte) (err error) {
 		Size                     *int64  `json:"size"`                        // Total size (bytes) of files selected for download
 		Tags                     *string `json:"tags"`                        // Comma-concatenated tag list of the torrent
 		TimeActive               *int64  `json:"time_active"`                 // Total active time (seconds)
-		TotalSize                *int64  `json:"total_size"`                  // Total size (bytes) of all file in this torrent (including unselected ones), -1 while the metadata is missing
+		TotalSize                *int64  `json:"total_size"`                  // Total size (bytes) of all files in this torrent (including unselected ones), -1 while the metadata is missing
 		TotalWasted              *int64  `json:"total_wasted"`                // Total data wasted for torrent (bytes)
 		UploadSpeedLimit         *int64  `json:"up_limit"`                    // Torrent upload speed limit (bytes/s). 0 if unlimited.
 		Uploaded                 *int64  `json:"uploaded"`                    // Amount of data uploaded (bytes)
@@ -743,6 +748,7 @@ func (tid *TorrentInfosDelta) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes TorrentInfosDelta back into the server wire format (the reverse of UnmarshalJSON).
 func (tid TorrentInfosDelta) MarshalJSON() ([]byte, error) {
 	type mask TorrentInfosDelta
 	tmp := struct {
@@ -771,7 +777,7 @@ func (tid TorrentInfosDelta) MarshalJSON() ([]byte, error) {
 		Size                     *int64  `json:"size,omitempty"`                        // Total size (bytes) of files selected for download
 		Tags                     *string `json:"tags,omitempty"`                        // Comma-concatenated tag list of the torrent
 		TimeActive               *int64  `json:"time_active,omitempty"`                 // Total active time (seconds)
-		TotalSize                *int64  `json:"total_size,omitempty"`                  // Total size (bytes) of all file in this torrent (including unselected ones)
+		TotalSize                *int64  `json:"total_size,omitempty"`                  // Total size (bytes) of all files in this torrent (including unselected ones)
 		TotalWasted              *int64  `json:"total_wasted,omitempty"`                // Total data wasted for torrent (bytes)
 		UploadSpeedLimit         *int64  `json:"up_limit,omitempty"`                    // Torrent upload speed limit (bytes/s). 0 if unlimited.
 		Uploaded                 *int64  `json:"uploaded,omitempty"`                    // Amount of data uploaded (bytes)
@@ -1154,6 +1160,7 @@ type CategoryDelta struct {
 	ShareLimitsMode *ShareLimitsMode `json:"share_limits_mode,omitempty"` // How the share limits combine (qBittorrent ≥ 5.3)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of CategoryDelta (units, timestamps, sentinel values).
 func (cd *CategoryDelta) UnmarshalJSON(data []byte) (err error) {
 	type mask CategoryDelta
 	tmp := struct {
@@ -1188,6 +1195,7 @@ func (cd *CategoryDelta) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes CategoryDelta back into the server wire format (the reverse of UnmarshalJSON).
 func (cd CategoryDelta) MarshalJSON() ([]byte, error) {
 	type mask CategoryDelta
 	tmp := struct {
@@ -1383,6 +1391,7 @@ type TorrentPeer struct {
 	Contribution float64 `json:"contribution"` // Data uploaded to the peer relative to its progress (qBittorrent ≥ 5.3)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentPeer (units, timestamps, sentinel values).
 func (tp *TorrentPeer) UnmarshalJSON(data []byte) (err error) {
 	var delta TorrentPeerDelta
 	if err = json.Unmarshal(data, &delta); err != nil {
@@ -1393,6 +1402,7 @@ func (tp *TorrentPeer) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes TorrentPeer back into the server wire format (the reverse of UnmarshalJSON).
 func (tp TorrentPeer) MarshalJSON() ([]byte, error) {
 	return json.Marshal(tp.delta())
 }
@@ -1452,6 +1462,7 @@ type TorrentPeerDelta struct {
 	Contribution *float64 `json:"contribution,omitempty"` // Data uploaded to the peer relative to its progress (qBittorrent ≥ 5.3)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentPeerDelta (units, timestamps, sentinel values).
 func (tpd *TorrentPeerDelta) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentPeerDelta
 	tmp := struct {
@@ -1484,6 +1495,7 @@ func (tpd *TorrentPeerDelta) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes TorrentPeerDelta back into the server wire format (the reverse of UnmarshalJSON).
 func (tpd TorrentPeerDelta) MarshalJSON() ([]byte, error) {
 	type mask TorrentPeerDelta
 	tmp := struct {

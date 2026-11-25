@@ -1,0 +1,64 @@
+/*
+Package qbtapi is a client for the WebUI API of qBittorrent v5 (the API of the qBittorrent WebUI and of
+qbittorrent-nox).
+
+A Client is created with New for one server endpoint and an authentication mode, then exposes one method per
+API endpoint, grouped like the official documentation: authentication, application (version, preferences,
+cookies, API key), log, sync (incremental updates), transfer (speed limits), torrent management, RSS, search,
+torrent creator and client data. Every method that sends a request takes a context.Context first. A Client is
+safe for concurrent use by multiple goroutines.
+
+	endpoint, err := url.Parse("http://127.0.0.1:8080")
+	if err != nil {
+		return err
+	}
+	client, err := qbtapi.New(endpoint, qbtapi.PasswordAuth("admin", "password"))
+	if err != nil {
+		return err
+	}
+	torrents, err := client.GetTorrentList(ctx, &qbtapi.ListFilters{State: qbtapi.FilterStateActive.Ptr()})
+	if err != nil {
+		return err
+	}
+	for _, torrent := range torrents {
+		fmt.Println(torrent.Name, torrent.State, torrent.DownloadSpeed)
+	}
+
+# Authentication
+
+The second argument of New selects how the client authenticates:
+
+  - PasswordAuth: cookie session opened by auth/login (every qBittorrent v5). The client logs in by itself on
+    the first request and again when the session expires.
+  - APIKeyAuth: the WebUI API key, sent with every request (qBittorrent ≥ 5.2). No login.
+  - BasicAuth: HTTP Basic credentials, sent with every request (qBittorrent ≥ 5.2). No login.
+  - NoAuth: no credentials, for servers that bypass authentication for the client (localhost or whitelisted
+    subnets).
+
+Printing an Auth or a Client never reveals the password or the key.
+
+# Supported servers
+
+Every qBittorrent v5 release from MinSupportedQBittorrentVersion on is supported, and the test suite runs
+against every v5 minor release up to LatestTestedQBittorrentVersion. Methods and fields added by later releases
+say so in their documentation ("qBittorrent ≥ 5.2"): older servers answer those methods with a 404, returned as
+an HTTPError.
+
+# Types and errors
+
+The API values are decoded into Go types: sizes are cunits.Bits, rates and limits are Speed (UnlimitedSpeedLimit
+for "no limit"), timestamps are time.Time (the zero time for "never") and durations are time.Duration.
+Optional fields are pointers: build them with String, Int, Int64, Bool, Float64, Duration or the Ptr method of
+the enum types. ApplicationPreferences is the exception: it keeps the raw wire types, with the unit of every
+field in its documentation.
+
+An unexpected HTTP status code is returned as an HTTPError (match it with errors.As), which carries the server
+message. ErrNoLoginSession reports a Login or Logout that the authentication mode does not allow.
+
+The endpoints follow the qBittorrent WebUI API documentation:
+https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0). The endpoints and keys it does
+not document come from the qBittorrent sources and their WebAPI changelog. The changes between versions of this
+library, with a migration guide from v1, are listed in CHANGELOG.md:
+https://github.com/hekmon/go-qbittorrent-webapi/blob/master/CHANGELOG.md
+*/
+package qbtapi

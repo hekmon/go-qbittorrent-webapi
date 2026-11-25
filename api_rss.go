@@ -45,14 +45,37 @@ func (c *Client) AddRSSFolder(ctx context.Context, path string) (err error) {
 	Add feed
 */
 
-// AddRSSFeed adds a new RSS feed. The optional path parameter specifies the folder path.
+// AddRSSFeedOptions are the optional parameters of AddRSSFeed.
+type AddRSSFeedOptions struct {
+	Path *string // Path of the new feed in the RSS tree (e.g. `folder\name`, the folder must exist); nil or empty: the feed URL, at the root
+	// undocumented
+	RefreshInterval *time.Duration // Refresh interval of the feed (whole seconds, truncated), nil or 0: the global interval (ApplicationPreferences.RSSRefreshInterval). qBittorrent ≥ 5.2, ignored before
+}
+
+// AddRSSFeed adds a new RSS feed. options can be nil (the feed is added at the root, named by its URL).
+// An existing path or URL gives a 409 HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-feed
-func (c *Client) AddRSSFeed(ctx context.Context, url string, path *string) (err error) {
-	params := map[string]string{
-		"url": url,
+func (c *Client) AddRSSFeed(ctx context.Context, url string, options *AddRSSFeedOptions) (err error) {
+	if url == "" {
+		err = errors.New("url can't be empty")
+		return
 	}
-	if path != nil {
-		params["path"] = *path
+	// the server requires the path parameter (empty: the URL)
+	params := map[string]string{
+		"url":  url,
+		"path": "",
+	}
+	if options != nil {
+		if options.Path != nil {
+			params["path"] = *options.Path
+		}
+		if options.RefreshInterval != nil {
+			if *options.RefreshInterval < 0 {
+				err = fmt.Errorf("refresh interval can't be negative (got %v)", *options.RefreshInterval)
+				return
+			}
+			params["refreshInterval"] = strconv.FormatInt(int64(*options.RefreshInterval/time.Second), 10)
+		}
 	}
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "addFeed", params, nil)
 	if err != nil {
@@ -147,6 +170,7 @@ func (ri RSSItem) IsFeed() bool {
 	return ri.Feed != nil
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of RSSItem (units, timestamps, sentinel values).
 func (ri *RSSItem) UnmarshalJSON(data []byte) (err error) {
 	// a feed always has a string uid (a folder may contain an item named "uid", but it is an object)
 	var probe struct {
@@ -170,6 +194,7 @@ func (ri *RSSItem) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes RSSItem back into the server wire format (the reverse of UnmarshalJSON).
 func (ri RSSItem) MarshalJSON() ([]byte, error) {
 	if ri.Feed != nil {
 		return json.Marshal(ri.Feed)
@@ -200,6 +225,7 @@ type RSSFeed struct {
 	Articles []RSSArticle `json:"-"` // Articles of the feed (data)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of RSSFeed (units, timestamps, sentinel values).
 func (rf *RSSFeed) UnmarshalJSON(data []byte) (err error) {
 	type mask RSSFeed
 	tmp := struct {
@@ -239,6 +265,7 @@ func (rf *RSSFeed) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes RSSFeed back into the server wire format (the reverse of UnmarshalJSON).
 func (rf RSSFeed) MarshalJSON() ([]byte, error) {
 	type mask RSSFeed
 	refreshInterval := int64(rf.RefreshInterval / time.Second)
@@ -327,6 +354,7 @@ func formatRSSDate(date time.Time) string {
 	return date.Format(rssDateLayouts[0])
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of RSSArticle (units, timestamps, sentinel values).
 func (ra *RSSArticle) UnmarshalJSON(data []byte) (err error) {
 	type mask RSSArticle
 	tmp := struct {
@@ -365,6 +393,7 @@ func (ra *RSSArticle) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes RSSArticle back into the server wire format (the reverse of UnmarshalJSON).
 func (ra RSSArticle) MarshalJSON() ([]byte, error) {
 	type mask RSSArticle
 	tmp := struct {
@@ -473,6 +502,7 @@ type RSSAutoDownloadingRule struct {
 	TorrentParams *RSSTorrentParams `json:"torrentParams,omitempty"` // Options of the added torrents (replaces the legacy fields when non nil)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of RSSAutoDownloadingRule (units, timestamps, sentinel values).
 func (rule *RSSAutoDownloadingRule) UnmarshalJSON(data []byte) (err error) {
 	type mask RSSAutoDownloadingRule
 	tmp := struct {
@@ -491,6 +521,7 @@ func (rule *RSSAutoDownloadingRule) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes RSSAutoDownloadingRule back into the server wire format (the reverse of UnmarshalJSON).
 func (rule RSSAutoDownloadingRule) MarshalJSON() ([]byte, error) {
 	type mask RSSAutoDownloadingRule
 	tmp := struct {
@@ -512,6 +543,7 @@ const (
 	TorrentOperatingModeForced      TorrentOperatingMode = "Forced"      // The torrent is forced to start, ignoring the queueing system
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (tom TorrentOperatingMode) Ptr() *TorrentOperatingMode {
 	return &tom
 }
@@ -545,6 +577,7 @@ type RSSTorrentParams struct {
 	SSLDHParams              *string               `json:"ssl_dh_params,omitempty"`       // SSL Diffie-Hellman parameters (PEM) of SSL torrents
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of RSSTorrentParams (units, timestamps, sentinel values).
 func (rtp *RSSTorrentParams) UnmarshalJSON(data []byte) (err error) {
 	type mask RSSTorrentParams
 	tmp := struct {
@@ -567,6 +600,7 @@ func (rtp *RSSTorrentParams) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes RSSTorrentParams back into the server wire format (the reverse of UnmarshalJSON).
 func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
 	type mask RSSTorrentParams
 	tmp := struct {

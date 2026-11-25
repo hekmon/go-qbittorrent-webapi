@@ -33,7 +33,7 @@ const (
 	hashListSeparator = "|"
 	// tracker URLs of removeTrackers and reannounce (`urls`)
 	trackerURLListSeparator = "|"
-	// tracker URLs of addTrackers (`urls`): one tracker per line
+	// tracker URLs of addTrackers (`urls`): one tracker per line, each blank line moves to the next tier
 	trackerURLAddSeparator = "\n"
 	// web seed URLs of addWebSeeds and removeWebSeeds (`urls`)
 	webSeedURLListSeparator = "|"
@@ -64,6 +64,7 @@ const (
 	ContentLayoutNoSubfolder ContentLayout = "NoSubfolder" // Never create a root folder: the root folder of the torrent (if any) is removed
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (cl ContentLayout) Ptr() *ContentLayout {
 	return &cl
 }
@@ -77,6 +78,7 @@ const (
 	StopConditionFilesChecked     StopCondition = "FilesChecked"     // Stop the torrent once its files have been checked
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (sc StopCondition) Ptr() *StopCondition {
 	return &sc
 }
@@ -92,6 +94,7 @@ const (
 	ShareLimitActionEnableSuperSeeding ShareLimitAction = "EnableSuperSeeding" // Enable super seeding for the torrent
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (sla ShareLimitAction) Ptr() *ShareLimitAction {
 	return &sla
 }
@@ -105,6 +108,7 @@ const (
 	ShareLimitsModeMatchAll ShareLimitsMode = "MatchAll" // The action is taken once all the limits are reached
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (slm ShareLimitsMode) Ptr() *ShareLimitsMode {
 	return &slm
 }
@@ -118,8 +122,8 @@ func (slm ShareLimitsMode) Ptr() *ShareLimitsMode {
 type ListFilters struct {
 	State       *FilterState // Filter torrent list by state
 	Category    *string      // Get torrents with the given category (empty string means "without category"; nil parameter means "any category").
-	Tag         *string      // Get torrents with the given tag (empty string means "without tag"; nil parameter means "any tag"
-	Sort        *string      // Sort torrents by given key. They can be sorted using any field of the response's JSON array (which are documented below) as the sort key
+	Tag         *string      // Get torrents with the given tag (empty string means "without tag"; nil parameter means "any tag")
+	Sort        *string      // Sort torrents by the given key: any key of the torrent objects sent by the server (e.g. "name", "added_on")
 	ReverseSort *bool        // Enable reverse sorting. Defaults to false.
 	Limit       *int         // Limit the number of torrents returned.
 	Offset      *int         // Set offset (if less than 0, offset from end)
@@ -170,26 +174,27 @@ func (lf ListFilters) getLowLevelRepr() (filters map[string]string) {
 	return
 }
 
-// FilterState represent a filtering on a specific state.
+// FilterState filters the torrent list by state (ListFilters.State).
 type FilterState string
 
 const (
-	FilterStateAll                FilterState = "all"
-	FilterStateDownloading        FilterState = "downloading"
-	FilterStateSeeding            FilterState = "seeding"
-	FilterStateCompleted          FilterState = "completed"
-	FilterStateStopped            FilterState = "stopped"
-	FilterStateActive             FilterState = "active"
-	FilterStateInactive           FilterState = "inactive"
-	FilterStateRunning            FilterState = "running"
-	FilterStateStalled            FilterState = "stalled"
-	FilterStateStalledUploading   FilterState = "stalled_uploading"
-	FilterStateStalledDownloading FilterState = "stalled_downloading"
-	FilterStateErrored            FilterState = "errored"
-	FilterStateChecking           FilterState = "checking" // Torrents being checked (undocumented in the wiki, accepted by the server)
-	FilterStateMoving             FilterState = "moving"   // Torrents being moved (undocumented in the wiki, accepted by the server)
+	FilterStateAll                FilterState = "all"                 // Every torrent (no filtering)
+	FilterStateDownloading        FilterState = "downloading"         // Torrents downloading
+	FilterStateSeeding            FilterState = "seeding"             // Torrents seeding (uploading)
+	FilterStateCompleted          FilterState = "completed"           // Completed torrents
+	FilterStateStopped            FilterState = "stopped"             // Stopped torrents ("paused" before qBittorrent 5.0)
+	FilterStateActive             FilterState = "active"              // Torrents transferring data
+	FilterStateInactive           FilterState = "inactive"            // Torrents not transferring data
+	FilterStateRunning            FilterState = "running"             // Running (not stopped) torrents ("resumed" before qBittorrent 5.0)
+	FilterStateStalled            FilterState = "stalled"             // Stalled torrents, downloading or uploading
+	FilterStateStalledUploading   FilterState = "stalled_uploading"   // Stalled seeding torrents
+	FilterStateStalledDownloading FilterState = "stalled_downloading" // Stalled downloading torrents
+	FilterStateErrored            FilterState = "errored"             // Torrents in error
+	FilterStateChecking           FilterState = "checking"            // Torrents being checked (undocumented in the wiki, accepted by the server)
+	FilterStateMoving             FilterState = "moving"              // Torrents being moved (undocumented in the wiki, accepted by the server)
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (fs FilterState) Ptr() *FilterState {
 	return &fs
 }
@@ -218,7 +223,7 @@ func (c *Client) GetTorrentList(ctx context.Context, filters *ListFilters) (list
 // no download speed, no share limit to reach while seeding, ...): 8640000 seconds (100 days).
 const InfiniteETA = 8640000 * time.Second
 
-// TorrentsInfos contains a torrent properties.
+// TorrentInfos contains the properties of a torrent, as listed by GetTorrentList.
 // Timestamps the server reports as "never" or "unknown" (-1) are the zero time.Time (use IsZero()).
 // Sizes the server reports as -1 while the metadata is missing are 0.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-list
@@ -307,7 +312,7 @@ type TorrentInfos struct {
 	SuperSeeding    bool            `json:"super_seeding"`     // True if super seeding is enabled
 	Tags            []string        `json:"-"`                 // Tag list of the torrent (comma-concatenated on the wire)
 	TimeActive      time.Duration   `json:"-"`                 // Total active time
-	TotalSize       cunits.Bits     `json:"-"`                 // Total size of all file in this torrent (including unselected ones, 0 while the metadata is missing)
+	TotalSize       cunits.Bits     `json:"-"`                 // Total size of all files in this torrent (including unselected ones, 0 while the metadata is missing)
 	// undocumented
 	TotalWasted cunits.Bits `json:"-"`       // Total data wasted for torrent (qBittorrent ≥ 5.2)
 	Tracker     string      `json:"tracker"` // The first tracker with working status. Returns empty string if no tracker is working.
@@ -367,6 +372,7 @@ const (
 	TorrentStateUnknown                   TorrentState = "unknown"            // Unknown torrent state
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (ts TorrentState) Ptr() *TorrentState {
 	return &ts
 }
@@ -452,6 +458,7 @@ type TorrentGenericProperties struct {
 	Progress float64 `json:"progress"` // Torrent progress (percentage/100, qBittorrent ≥ 5.1)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentGenericProperties (units, timestamps, sentinel values).
 func (tgp *TorrentGenericProperties) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentGenericProperties
 	tmp := struct {
@@ -519,6 +526,7 @@ func (tgp *TorrentGenericProperties) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes TorrentGenericProperties back into the server wire format (the reverse of UnmarshalJSON).
 func (tgp TorrentGenericProperties) MarshalJSON() ([]byte, error) {
 	type mask TorrentGenericProperties
 	tmp := struct {
@@ -627,6 +635,7 @@ type TorrentTracker struct {
 	Endpoints []TorrentTrackerEndpoint `json:"endpoints,omitempty"` // Per endpoint (local listening address and BitTorrent protocol version) announce status (qBittorrent ≥ 5.2, absent for pseudo-entries)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentTracker (units, timestamps, sentinel values).
 func (tt *TorrentTracker) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentTracker
 	tmp := struct {
@@ -647,6 +656,7 @@ func (tt *TorrentTracker) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes TorrentTracker back into the server wire format (the reverse of UnmarshalJSON).
 func (tt TorrentTracker) MarshalJSON() ([]byte, error) {
 	type mask TorrentTracker
 	tmp := struct {
@@ -678,6 +688,7 @@ type TorrentTrackerEndpoint struct {
 	MinAnnounce       time.Time            `json:"-"`              // Earliest time a manual announce is allowed (zero if unknown)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentTrackerEndpoint (units, timestamps, sentinel values).
 func (tte *TorrentTrackerEndpoint) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentTrackerEndpoint
 	tmp := struct {
@@ -698,6 +709,7 @@ func (tte *TorrentTrackerEndpoint) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes TorrentTrackerEndpoint back into the server wire format (the reverse of UnmarshalJSON).
 func (tte TorrentTrackerEndpoint) MarshalJSON() ([]byte, error) {
 	type mask TorrentTrackerEndpoint
 	tmp := struct {
@@ -726,6 +738,7 @@ const (
 	TorrentTrackerUnreachable  TorrentTrackerStatus = 6 // Unreachable (qBittorrent ≥ 5.2, reported as TorrentTrackerNotWorking before)
 )
 
+// String returns a human readable description of the value.
 func (tts TorrentTrackerStatus) String() string {
 	switch tts {
 	case TorrentTrackerDisabled:
@@ -747,6 +760,7 @@ func (tts TorrentTrackerStatus) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (tts TorrentTrackerStatus) Ptr() *TorrentTrackerStatus {
 	return &tts
 }
@@ -755,7 +769,7 @@ func (tts TorrentTrackerStatus) Ptr() *TorrentTrackerStatus {
 	delete torrents
 */
 
-// DeleteTorrents delete one or more torrents.
+// DeleteTorrents deletes one or more torrents.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#delete-torrents
 func (c *Client) DeleteTorrents(ctx context.Context, hashes []string, deleteFiles bool) (err error) {
 	// build request
@@ -919,6 +933,7 @@ type TorrentWebSeed struct {
 	URL *url.URL `json:"url"` // Web seed URL
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentWebSeed (units, timestamps, sentinel values).
 func (tw *TorrentWebSeed) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentWebSeed
 	tmp := struct {
@@ -937,6 +952,7 @@ func (tw *TorrentWebSeed) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes TorrentWebSeed back into the server wire format (the reverse of UnmarshalJSON).
 func (tw TorrentWebSeed) MarshalJSON() ([]byte, error) {
 	type mask TorrentWebSeed
 	tmp := struct {
@@ -991,6 +1007,7 @@ type TorrentContent struct {
 	Availability float64      `json:"availability"` // Percentage of file pieces currently available
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentContent (units, timestamps, sentinel values).
 func (tc *TorrentContent) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentContent
 	tmp := struct {
@@ -1009,6 +1026,7 @@ func (tc *TorrentContent) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes TorrentContent back into the server wire format (the reverse of UnmarshalJSON).
 func (tc TorrentContent) MarshalJSON() ([]byte, error) {
 	type mask TorrentContent
 	tmp := struct {
@@ -1033,6 +1051,7 @@ const (
 	FilePriorityMaximum FilePriority = 7 // Maximal priority
 )
 
+// String returns a human readable description of the value.
 func (fp FilePriority) String() string {
 	switch fp {
 	case FilePriorityIgnored:
@@ -1048,6 +1067,7 @@ func (fp FilePriority) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (fp FilePriority) Ptr() *FilePriority {
 	return &fp
 }
@@ -1107,7 +1127,7 @@ func (c *Client) GetTorrentPiecesHashes(ctx context.Context, hash string) (hashe
 	pause torrents
 */
 
-// StopTorrents pauses one or more torrents.
+// StopTorrents stops (pauses) one or more torrents.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#pause-torrents
 func (c *Client) StopTorrents(ctx context.Context, hashes []string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "stop", map[string]string{
@@ -1127,7 +1147,7 @@ func (c *Client) StopTorrents(ctx context.Context, hashes []string) (err error) 
 	resume torrents
 */
 
-// StartTorrents resumes one or more torrents.
+// StartTorrents starts (resumes) one or more torrents.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#resume-torrents
 func (c *Client) StartTorrents(ctx context.Context, hashes []string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "start", map[string]string{
@@ -1377,17 +1397,39 @@ func (c *Client) SetAutoManagement(ctx context.Context, hashes []string, value b
 	add trackers
 */
 
-// AddTrackers adds trackers to torrents. Several hashes (or AllTorrents) require qBittorrent ≥ 5.2: older
+// AddTrackers adds trackers to torrents, by tier: the URLs of tiers[i] get tier i (an empty tiers[i] only
+// skips tier i), e.g. [][]string{{primary1, primary2}, {backup}}. A URL the torrent already has is ignored (its
+// tier is unchanged, see EditTracker). Several hashes (or AllTorrents) require qBittorrent ≥ 5.2: older
 // servers only accept a single hash (and answer a 404 HTTPError otherwise).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-trackers-to-torrent
-func (c *Client) AddTrackers(ctx context.Context, hashes []string, urls []string) (err error) {
+func (c *Client) AddTrackers(ctx context.Context, hashes []string, tiers [][]string) (err error) {
 	if len(hashes) == 0 {
 		err = fmt.Errorf("no torrent hash provided")
 		return
 	}
+	// one URL per line, each blank line moves to the next tier
+	var lines []string
+	urls := 0
+	for tier, tierURLs := range tiers {
+		if tier > 0 {
+			lines = append(lines, "")
+		}
+		for _, trackerURL := range tierURLs {
+			if strings.TrimSpace(trackerURL) == "" || strings.ContainsAny(trackerURL, "\r\n") {
+				err = fmt.Errorf("invalid tracker URL %q in tier %d (empty or multi-line)", trackerURL, tier)
+				return
+			}
+			lines = append(lines, trackerURL)
+			urls++
+		}
+	}
+	if urls == 0 {
+		err = fmt.Errorf("no tracker URL provided")
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "addTrackers", map[string]string{
 		"hash": strings.Join(hashes, hashListSeparator),
-		"urls": strings.Join(urls, trackerURLAddSeparator),
+		"urls": strings.Join(lines, trackerURLAddSeparator),
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -2524,6 +2566,7 @@ func (tm TorrentMetadata) MagnetURI() (magnet *url.URL) {
 	return
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentMetadata (units, timestamps, sentinel values).
 func (tm *TorrentMetadata) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentMetadata
 	tmp := struct {
@@ -2594,6 +2637,7 @@ type TorrentMetadataInfo struct {
 	Private   bool                  `json:"private"`    // True if the torrent is private
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentMetadataInfo (units, timestamps, sentinel values).
 func (tmi *TorrentMetadataInfo) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentMetadataInfo
 	tmp := struct {
@@ -2612,6 +2656,7 @@ func (tmi *TorrentMetadataInfo) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes TorrentMetadataInfo back into the server wire format (the reverse of UnmarshalJSON).
 func (tmi TorrentMetadataInfo) MarshalJSON() ([]byte, error) {
 	type mask TorrentMetadataInfo
 	tmp := struct {
@@ -2635,6 +2680,7 @@ type TorrentMetadataFile struct {
 	Priority *FilePriority `json:"priority,omitempty"` // Priority the excluded file names preference gives to the file (qBittorrent ≥ 5.3, only while that preference is enabled; nil otherwise)
 }
 
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentMetadataFile (units, timestamps, sentinel values).
 func (tmf *TorrentMetadataFile) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentMetadataFile
 	tmp := struct {
@@ -2651,6 +2697,7 @@ func (tmf *TorrentMetadataFile) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
+// MarshalJSON encodes TorrentMetadataFile back into the server wire format (the reverse of UnmarshalJSON).
 func (tmf TorrentMetadataFile) MarshalJSON() ([]byte, error) {
 	type mask TorrentMetadataFile
 	tmp := struct {

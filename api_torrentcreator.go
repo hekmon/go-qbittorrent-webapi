@@ -34,6 +34,7 @@ const (
 	TorrentFormatHybrid TorrentFormat = "hybrid" // Hybrid v1 + v2 (the server default)
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (tf TorrentFormat) Ptr() *TorrentFormat {
 	return &tf
 }
@@ -48,6 +49,7 @@ const (
 	TorrentCreatorTaskFailed   TorrentCreatorTaskStatus = "Failed"   // The creation failed (see ErrorMessage)
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (tcts TorrentCreatorTaskStatus) Ptr() *TorrentCreatorTaskStatus {
 	return &tcts
 }
@@ -62,7 +64,7 @@ func (tcts TorrentCreatorTaskStatus) Ptr() *TorrentCreatorTaskStatus {
 // (libtorrent 1.2); the others are ignored by the server.
 type TorrentCreatorTaskOptions struct {
 	SourcePath          string         // File or folder to create the torrent from (absolute path on the server)
-	TorrentFilePath     *string        // Where the server also saves the .torrent file (none by default)
+	TorrentFilePath     *string        // Where the server saves the .torrent file; nil: a temporary file of the server (<temp dir>/.qBittorrent/file_.XXXXXX), only removed when the server exits
 	PieceSize           *cunits.Bits   // Piece size, nil or 0 for automatic
 	Private             *bool          // True creates a private torrent (default false)
 	StartSeeding        *bool          // True adds the created torrent to the session (default true when TorrentFilePath is nil)
@@ -162,6 +164,15 @@ func (c *Client) AddTorrentCreatorTask(ctx context.Context, options TorrentCreat
 */
 
 // TorrentCreatorTask is the status of a torrent creation task (not documented in the wiki).
+//
+// Task times: qBittorrent ≥ 5.3 sends Unix timestamps (exact). qBittorrent ≤ 5.2 sends the wall-clock time of
+// the server in its own local time zone, without zone nor offset (Qt::TextDate, second precision), and no
+// endpoint exposes that zone: the times are read as UTC, so they are off by the UTC offset of the server
+// (e.g. 9 hours ahead for a server in Japan) unless it runs in UTC, as the official Docker image does unless
+// /etc/localtime is mounted. The durations between the times are right (except across a daylight saving time
+// change). A caller who knows the server zone can rebuild a time with time.Date(t.Year(), t.Month(), t.Day(),
+// t.Hour(), t.Minute(), t.Second(), 0, loc); comparing TimeAdded with the time of the AddTorrentCreatorTask
+// call gives an estimate of the offset.
 type TorrentCreatorTask struct {
 	ID                  string                   `json:"taskID"`                        // Task ID
 	Status              TorrentCreatorTaskStatus `json:"status"`                        // Task status
@@ -179,13 +190,14 @@ type TorrentCreatorTask struct {
 	IgnoreDotfiles      *bool                    `json:"ignoreDotfiles,omitempty"`      // True if dotfiles are skipped (qBittorrent ≥ 5.3)
 	Progress            float64                  `json:"progress,omitempty"`            // Progress in percent while running
 	ErrorMessage        string                   `json:"errorMessage,omitempty"`        // Failure reason
-	TimeAdded           time.Time                `json:"-"`                             // Time the task was added
-	TimeStarted         time.Time                `json:"-"`                             // Time the task started, zero if not yet
-	TimeFinished        time.Time                `json:"-"`                             // Time the task finished, zero if not yet
+	TimeAdded           time.Time                `json:"-"`                             // Time the task was added (qBittorrent ≤ 5.2: server local time read as UTC, see above)
+	TimeStarted         time.Time                `json:"-"`                             // Time the task started, zero if not yet (qBittorrent ≤ 5.2: server local time read as UTC)
+	TimeFinished        time.Time                `json:"-"`                             // Time the task finished, zero if not yet (qBittorrent ≤ 5.2: server local time read as UTC)
 }
 
 // parseTorrentCreatorTime decodes a task time: a Unix timestamp (qBittorrent ≥ 5.3) or a Qt::TextDate
-// string in the server local time (qBittorrent ≤ 5.2, read as UTC since it carries no zone). nil is zero.
+// string in the server local time (qBittorrent ≤ 5.2, read as UTC since it carries no zone and the API exposes
+// none, see TorrentCreatorTask). nil is zero.
 func parseTorrentCreatorTime(value any) (t time.Time, err error) {
 	switch v := value.(type) {
 	case nil:
@@ -321,6 +333,8 @@ func (c *Client) GetTorrentCreatorTaskFile(ctx context.Context, taskID string) (
 */
 
 // DeleteTorrentCreatorTask removes a torrent creation task. An unknown task gives a 404 HTTPError.
+// The .torrent file the task wrote stays on the server: TorrentCreatorTaskOptions.TorrentFilePath, or the
+// temporary file used without it (removed by the server only when it exits, every v5 version).
 // Not documented in the wiki (qBittorrent ≥ 5.0).
 func (c *Client) DeleteTorrentCreatorTask(ctx context.Context, taskID string) (err error) {
 	if taskID == "" {

@@ -50,7 +50,7 @@ func (c *Client) GetAPIVersion(ctx context.Context) (version string, err error) 
 	return
 }
 
-// BuildInfo contains all the compilation informations of a given remote server
+// BuildInfo contains the build information (versions of the libraries) of the server.
 type BuildInfo struct {
 	QT         string `json:"qt"`         // QT version
 	LibTorrent string `json:"libtorrent"` // libtorrent version
@@ -58,11 +58,11 @@ type BuildInfo struct {
 	OpenSSL    string `json:"openssl"`    // OpenSSL version
 	Bitness    int    `json:"bitness"`    // Application bitness (e.g. 64-bit)
 	// undocumented
-	Platform string `json:"platform"` // Platform (eg Linux)
+	Platform string `json:"platform"` // Platform (e.g. Linux)
 	Zlib     string `json:"zlib"`     // zlib version
 }
 
-// GetBuildInfo returns compilation informations of target server.
+// GetBuildInfo returns the build information of the server.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-build-info
 func (c *Client) GetBuildInfo(ctx context.Context) (infos BuildInfo, err error) {
 	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "buildInfo", nil, nil)
@@ -150,7 +150,7 @@ func (c *Client) SetApplicationPreferences(ctx context.Context, appPrefs Applica
 }
 
 // ApplicationPreferences references all the user preferences within the remote server.
-// When getting preferences, every key sent by the server is instanciated. When setting preferences only
+// When getting preferences, every key sent by the server is set (non nil). When setting preferences only
 // non nil pointers will be passed to the final payload (targeted update).
 //
 // Unlike the other structs of this library, the fields keep the raw wire scalar types (no Speed, time.Duration
@@ -543,10 +543,12 @@ func (ap ApplicationPreferences) getMap() (data map[string]any) {
 	return
 }
 
+// String prints the preferences that are set (non nil fields) as a map of their JSON keys.
 func (ap ApplicationPreferences) String() string {
 	return fmt.Sprintf("%v", ap.getMap())
 }
 
+// GoString prints the preferences that are set (non nil fields) as a map of their JSON keys (%#v).
 func (ap ApplicationPreferences) GoString() string {
 	return fmt.Sprintf("%+v", ap.getMap())
 }
@@ -566,6 +568,7 @@ const (
 	TorrentFileAutoDeleteAlways  TorrentFileAutoDeleteMode = 2 // Delete the .torrent file even if adding the torrent failed or was cancelled
 )
 
+// String returns a human readable description of the value.
 func (m TorrentFileAutoDeleteMode) String() string {
 	switch m {
 	case TorrentFileAutoDeleteNever:
@@ -579,6 +582,7 @@ func (m TorrentFileAutoDeleteMode) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (m TorrentFileAutoDeleteMode) Ptr() *TorrentFileAutoDeleteMode {
 	return &m
 }
@@ -599,6 +603,7 @@ const (
 	SchedulerDaysEverySunday    SchedulerDays = 9 // Every Sunday
 )
 
+// String returns a human readable description of the value.
 func (sd SchedulerDays) String() string {
 	switch sd {
 	case SchedulerDaysEveryDay:
@@ -626,6 +631,7 @@ func (sd SchedulerDays) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (sd SchedulerDays) Ptr() *SchedulerDays {
 	return &sd
 }
@@ -634,11 +640,12 @@ func (sd SchedulerDays) Ptr() *SchedulerDays {
 type EncryptionMode uint8
 
 const (
-	EncryptionPrefered EncryptionMode = 0 // Allow to use both encrypted and unencrypted connections
+	EncryptionPrefered EncryptionMode = 0 // Allow both encrypted and unencrypted connections
 	EncryptionForceOn  EncryptionMode = 1 // By forcing encryption on you won't be able to use unencrypted connections
 	EncryptionForceOff EncryptionMode = 2 // By forcing encryption off you won't be able to use encrypted connections
 )
 
+// String returns a human readable description of the value.
 func (em EncryptionMode) String() string {
 	switch em {
 	case EncryptionPrefered:
@@ -652,6 +659,7 @@ func (em EncryptionMode) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (em EncryptionMode) Ptr() *EncryptionMode {
 	return &em
 }
@@ -667,6 +675,7 @@ const (
 	ProxyTypeSOCKS4 ProxyType = "SOCKS4" // SOCKS4 proxy (no authentication)
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (pt ProxyType) Ptr() *ProxyType {
 	return &pt
 }
@@ -680,6 +689,7 @@ const (
 	SMTPEncryptionSMTPS    SMTPEncryptionType = "SMTPS"    // Implicit TLS (SMTPS)
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (set SMTPEncryptionType) Ptr() *SMTPEncryptionType {
 	return &set
 }
@@ -692,6 +702,7 @@ const (
 	ResumeDataStorageSQLite ResumeDataStorageType = "SQLite" // SQLite database
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (rdst ResumeDataStorageType) Ptr() *ResumeDataStorageType {
 	return &rdst
 }
@@ -704,6 +715,7 @@ const (
 	TorrentContentRemoveMoveToTrash TorrentContentRemoveOption = "MoveToTrash" // Move the files to the trash (if possible)
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (tcro TorrentContentRemoveOption) Ptr() *TorrentContentRemoveOption {
 	return &tcro
 }
@@ -717,6 +729,7 @@ const (
 	NoIP       DynDNSService = 1  // Use NOIP
 )
 
+// String returns a human readable description of the value.
 func (d DynDNSService) String() string {
 	switch d {
 	case DynDNSNone:
@@ -730,6 +743,7 @@ func (d DynDNSService) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (d DynDNSService) Ptr() *DynDNSService {
 	return &d
 }
@@ -745,6 +759,7 @@ const (
 	MaxRatioActRemoveWithContent  MaxRatioAct = 3 // Remove torrent and its content
 )
 
+// String returns a human readable description of the value.
 func (m MaxRatioAct) String() string {
 	switch m {
 	case MaxRatioActStop:
@@ -760,6 +775,7 @@ func (m MaxRatioAct) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (m MaxRatioAct) Ptr() *MaxRatioAct {
 	return &m
 }
@@ -773,6 +789,7 @@ const (
 	BittorrentProtocolUTP       BittorrentProtocol = 2 // μTP
 )
 
+// String returns a human readable description of the value.
 func (b BittorrentProtocol) String() string {
 	switch b {
 	case BittorrentProtocolTCPAndUTP:
@@ -786,6 +803,7 @@ func (b BittorrentProtocol) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (b BittorrentProtocol) Ptr() *BittorrentProtocol {
 	return &b
 }
@@ -799,6 +817,7 @@ const (
 	UploadChokingAlgorithmAntiLeech     UploadChokingAlgorithm = 2 // Anti-leech
 )
 
+// String returns a human readable description of the value.
 func (u UploadChokingAlgorithm) String() string {
 	switch u {
 	case UploadChokingAlgorithmRoundRobin:
@@ -812,6 +831,7 @@ func (u UploadChokingAlgorithm) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (u UploadChokingAlgorithm) Ptr() *UploadChokingAlgorithm {
 	return &u
 }
@@ -824,6 +844,7 @@ const (
 	UploadSlotsBehaviorUploadRateBased UploadSlotsBehavior = 1 // Upload rate based
 )
 
+// String returns a human readable description of the value.
 func (u UploadSlotsBehavior) String() string {
 	switch u {
 	case UploadSlotsBehaviorFixedSlots:
@@ -835,6 +856,7 @@ func (u UploadSlotsBehavior) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (u UploadSlotsBehavior) Ptr() *UploadSlotsBehavior {
 	return &u
 }
@@ -847,6 +869,7 @@ const (
 	UTPTCPMixedModePeerProportional UTPTCPMixedMode = 1 // Peer proportional
 )
 
+// String returns a human readable description of the value.
 func (u UTPTCPMixedMode) String() string {
 	switch u {
 	case UTPTCPMixedModePreferTCP:
@@ -858,6 +881,7 @@ func (u UTPTCPMixedMode) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (u UTPTCPMixedMode) Ptr() *UTPTCPMixedMode {
 	return &u
 }
@@ -873,6 +897,7 @@ const (
 	DiskIOTypePreadPwrite       DiskIOType = 4 // pread/pwrite (qBittorrent ≥ 5.3 built with libtorrent ≥ 2.1)
 )
 
+// String returns a human readable description of the value.
 func (d DiskIOType) String() string {
 	switch d {
 	case DiskIOTypeDefault:
@@ -890,6 +915,7 @@ func (d DiskIOType) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (d DiskIOType) Ptr() *DiskIOType {
 	return &d
 }
@@ -902,6 +928,7 @@ const (
 	DiskIOReadModeEnableOSCache  DiskIOReadMode = 1 // Enable OS cache
 )
 
+// String returns a human readable description of the value.
 func (d DiskIOReadMode) String() string {
 	switch d {
 	case DiskIOReadModeDisableOSCache:
@@ -913,6 +940,7 @@ func (d DiskIOReadMode) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (d DiskIOReadMode) Ptr() *DiskIOReadMode {
 	return &d
 }
@@ -926,6 +954,7 @@ const (
 	DiskIOWriteModeWriteThrough   DiskIOWriteMode = 2 // Write-through (libtorrent ≥ 2.0)
 )
 
+// String returns a human readable description of the value.
 func (d DiskIOWriteMode) String() string {
 	switch d {
 	case DiskIOWriteModeDisableOSCache:
@@ -939,6 +968,7 @@ func (d DiskIOWriteMode) String() string {
 	}
 }
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (d DiskIOWriteMode) Ptr() *DiskIOWriteMode {
 	return &d
 }
@@ -1141,6 +1171,7 @@ const (
 	DirectoryContentFiles DirectoryContentMode = "files" // Files only
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (dcm DirectoryContentMode) Ptr() *DirectoryContentMode {
 	return &dcm
 }
@@ -1189,6 +1220,7 @@ const (
 	DirectoryEntryOther DirectoryEntryType = ""     // Anything else (no type sent by the server)
 )
 
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
 func (det DirectoryEntryType) Ptr() *DirectoryEntryType {
 	return &det
 }
@@ -1314,6 +1346,76 @@ func (c *Client) GetNetworkInterfaceAddresses(ctx context.Context, interfaceID s
 		return
 	}
 	if err = c.requestExecute(req, &addresses, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+/*
+	API key (not documented in the wiki)
+*/
+
+// RotateAPIKey generates a new WebUI API key and returns it: it replaces the previous key, which stops working
+// at once. Any authentication mode may call it. When the client itself uses APIKeyAuth, it switches to the
+// new key after the call succeeds (requests already in flight with the old key may fail with a 403 HTTPError).
+// Older servers answer with a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/23212).
+func (c *Client) RotateAPIKey(ctx context.Context) (key string, err error) {
+	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "rotateAPIKey", nil, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	var result struct {
+		APIKey string `json:"apiKey"` // The new API key
+	}
+	if err = c.requestExecute(req, &result, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+		return
+	}
+	if result.APIKey == "" {
+		err = errors.New("the server returned an empty API key")
+		return
+	}
+	key = result.APIKey
+	if c.auth.mode == authModeAPIKey {
+		c.setAPIKey(key)
+	}
+	return
+}
+
+// DeleteAPIKey deletes the WebUI API key: requests authenticated with it fail with a 403 HTTPError from then on.
+// Any authentication mode may call it. When the client itself uses APIKeyAuth it keeps its (now invalid) key,
+// so its next requests fail with a 403 HTTPError. Older servers answer with a 404 HTTPError.
+// Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/23388).
+func (c *Client) DeleteAPIKey(ctx context.Context) (err error) {
+	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "deleteAPIKey", nil, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, nil, true); err != nil {
+		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+/*
+	Test e-mail (not documented in the wiki)
+*/
+
+// SendTestEmail makes the server send a test e-mail with its e-mail notification preferences
+// (ApplicationPreferences.MailNotification*). The server sends nothing, and still succeeds, when e-mail
+// notifications are disabled; it sends the e-mail in the background, so a delivery failure is not reported
+// here (only in the server log).
+// Not documented in the wiki (qBittorrent ≥ 5.0, https://github.com/qbittorrent/qBittorrent/pull/20488).
+func (c *Client) SendTestEmail(ctx context.Context) (err error) {
+	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "sendTestEmail", nil, nil)
+	if err != nil {
+		err = fmt.Errorf("building request failed: %w", err)
+		return
+	}
+	if err = c.requestExecute(req, nil, true); err != nil {
 		err = fmt.Errorf("executing request failed: %w", err)
 	}
 	return

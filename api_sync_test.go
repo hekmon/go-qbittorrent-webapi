@@ -349,6 +349,9 @@ func TestSyncDomain(t *testing.T) {
 			if err = json.Unmarshal(raw, &sent); err != nil {
 				t.Fatalf("%s: decoding raw maindata: %v", label, err)
 			}
+			if serverState, isMap := sent["server_state"].(map[string]any); isMap && serverState["free_space_on_disk"] == float64(-1) {
+				serverState["free_space_on_disk"] = float64(0) // not computed yet (fresh server): decoded to 0
+			}
 			compareWireMaps(t, label, encodedKeys(t, delta), sent)
 			reference.apply(t, raw)
 			if !checkMainData(t, label, state, reference) {

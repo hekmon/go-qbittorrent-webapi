@@ -2,40 +2,349 @@ package qbtapi
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/netip"
+	"os"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 )
+
+// exerciseClient proves a client is authenticated: a full read (version, preferences, main data, torrent
+// list, log) and a mutating call verified by a read-back (a tag created then deleted).
+func exerciseClient(t *testing.T, ctx context.Context, client *Client, tag string) {
+	t.Helper()
+	if version, err := client.GetApplicationVersion(ctx); err != nil || version == "" {
+		t.Fatalf("GetApplicationVersion: %q (%v)", version, err)
+	}
+	if prefs, err := client.GetApplicationPreferences(ctx); err != nil || prefs.WebUIPort == nil {
+		t.Fatalf("GetApplicationPreferences: %v", err)
+	}
+	if data, err := client.GetMainData(ctx, 0); err != nil || !data.FullUpdate {
+		t.Fatalf("GetMainData: full_update=%v (%v)", data.FullUpdate, err)
+	}
+	if _, err := client.GetTorrentList(ctx, nil); err != nil {
+		t.Fatalf("GetTorrentList: %v", err)
+	}
+	if _, err := client.GetLog(ctx, nil); err != nil {
+		t.Fatalf("GetLog: %v", err)
+	}
+	if err := client.CreateTags(ctx, []string{tag}); err != nil {
+		t.Fatalf("CreateTags: %v", err)
+	}
+	if tags, err := client.GetAllTags(ctx); err != nil || !slices.Contains(tags, tag) {
+		t.Fatalf("created tag %q not listed: %v (%v)", tag, tags, err)
+	}
+	if err := client.DeleteTags(ctx, []string{tag}); err != nil {
+		t.Fatalf("DeleteTags: %v", err)
+	}
+	if tags, err := client.GetAllTags(ctx); err != nil || slices.Contains(tags, tag) {
+		t.Fatalf("deleted tag %q still listed: %v (%v)", tag, tags, err)
+	}
+}
+
+// logMessagesSince returns the main log messages newer than the message lastID (-1: all of them) and the
+// ID of the last message.
+func logMessagesSince(t *testing.T, ctx context.Context, client *Client, lastID int) (messages []string, newLastID int) {
+	t.Helper()
+	entries, err := client.GetLog(ctx, &LogFilters{LastKnownID: Int(lastID)})
+	if err != nil {
+		t.Fatalf("GetLog: %v", err)
+	}
+	newLastID = lastID
+	for _, entry := range entries {
+		messages = append(messages, entry.Message)
+		newLastID = max(newLastID, entry.ID)
+	}
+	return
+}
+
+func countContaining(messages []string, substring string) (count int) {
+	for _, message := range messages {
+		if strings.Contains(message, substring) {
+			count++
+		}
+	}
+	return
+}
+
+// resetFailedLogins clears the failed login counter of the test client IP: a successful credentials check
+// (a fresh client without session) resets it on every v5 server.
+func resetFailedLogins(t *testing.T, ctx context.Context, user, pass string) {
+	t.Helper()
+	if err := newTestClientWithAuth(t, PasswordAuth(user, pass)).Login(ctx); err != nil {
+		t.Fatalf("Login (failed attempts reset): %v", err)
+	}
+}
 
 func TestAuthenticationDomain(t *testing.T) {
 	c := newTestClient(t)
 	ctx := context.Background()
+	user, pass := os.Getenv("QBT_USER"), os.Getenv("QBT_PASS")
+	usingAPIKey := c.auth.mode == authModeAPIKey
+	atLeast52 := serverVersionAtLeast(t, c, ctx, 5, 2)
+	_, lastLogID := logMessagesSince(t, ctx, c, -1)
+	const wrongKey = "qbt_0123456789abcdefghijklmnopqr" // the server format, never generated
 
-	// ── explicit login ──────────────────────────────────────
-	if err := c.Login(ctx); err != nil {
-		t.Fatalf("Login: %v", err)
-	}
+	// ── password auth ───────────────────────────────────────
+	t.Run("password", func(t *testing.T) {
+		if user == "" || pass == "" {
+			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
+		}
+		client := newTestClientWithAuth(t, PasswordAuth(user, pass))
+		// explicit login, then the session is usable
+		if err := client.Login(ctx); err != nil {
+			t.Fatalf("Login: %v", err)
+		}
+		exerciseClient(t, ctx, client, "qbtapi-auth-password")
+		// logout: the next request logs in again transparently
+		if err := client.Logout(ctx); err != nil {
+			t.Fatalf("Logout: %v", err)
+		}
+		exerciseClient(t, ctx, client, "qbtapi-auth-password")
+		// concurrent requests on an expired session trigger a single login
+		if err := client.Logout(ctx); err != nil {
+			t.Fatalf("Logout: %v", err)
+		}
+		_, lastLogID = logMessagesSince(t, ctx, c, lastLogID)
+		var wg sync.WaitGroup
+		errs := make(chan error, 16)
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, err := client.GetApplicationVersion(ctx); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Errorf("concurrent request after logout: %v", err)
+		}
+		var messages []string
+		messages, lastLogID = logMessagesSince(t, ctx, c, lastLogID)
+		if logins := countContaining(messages, "WebAPI login success"); logins != 1 {
+			t.Errorf("concurrent requests after logout: %d logins, want 1 (%q)", logins, messages)
+		}
+		// wrong password: refused (401 on qBittorrent ≥ 5.2, "Fails." before), counted as a failed attempt
+		wrong := newTestClientWithAuth(t, PasswordAuth(user, pass+"-wrong"))
+		err := wrong.Login(ctx)
+		if err == nil || (atLeast52 && !isHTTPStatus(err, http.StatusUnauthorized)) || (!atLeast52 && !strings.Contains(err.Error(), "Fails.")) {
+			t.Errorf("Login with a wrong password: %v", err)
+		}
+		if _, err = wrong.GetApplicationVersion(ctx); err == nil || !strings.Contains(err.Error(), "auto login failed") {
+			t.Errorf("request with a wrong password: %v", err)
+		}
+		resetFailedLogins(t, ctx, user, pass)
+		messages, lastLogID = logMessagesSince(t, ctx, c, lastLogID)
+		if countContaining(messages, "attempt count: 1,") != 1 || countContaining(messages, "attempt count: 2,") != 1 || countContaining(messages, "WebAPI login success") != 1 {
+			t.Errorf("failed attempts and reset not logged as expected: %q", messages)
+		}
+	})
 
-	// sanity check: session is usable
-	ver, err := c.GetApplicationVersion(ctx)
-	if err != nil {
-		t.Fatalf("GetApplicationVersion after Login: %v", err)
-	}
-	if ver == "" {
-		t.Fatal("GetApplicationVersion returned empty string after Login")
-	}
-	t.Logf("version after explicit login: %s", ver)
+	// ── API key ─────────────────────────────────────────────
+	t.Run("api_key", func(t *testing.T) {
+		if !atLeast52 {
+			// the endpoints do not exist and the header is ignored
+			if _, err := c.RotateAPIKey(ctx); !isHTTPStatus(err, http.StatusNotFound) {
+				t.Errorf("RotateAPIKey before qBittorrent 5.2: expected a 404 HTTPError, got %v", err)
+			}
+			if err := c.DeleteAPIKey(ctx); !isHTTPStatus(err, http.StatusNotFound) {
+				t.Errorf("DeleteAPIKey before qBittorrent 5.2: expected a 404 HTTPError, got %v", err)
+			}
+			if _, err := newTestClientWithAuth(t, APIKeyAuth(wrongKey)).GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusForbidden) {
+				t.Errorf("API key before qBittorrent 5.2: expected a 403 HTTPError, got %v", err)
+			}
+			return
+		}
+		if usingAPIKey {
+			t.Skip("the suite runs with QBT_API_KEY: rotating or deleting it would lock the suite out")
+		}
+		prefs, err := c.GetApplicationPreferences(ctx)
+		if err != nil {
+			t.Fatalf("GetApplicationPreferences: %v", err)
+		}
+		if prefs.WebUIAPIKey == nil {
+			t.Fatal("web_ui_api_key not sent")
+		}
+		if *prefs.WebUIAPIKey != "" {
+			t.Skip("the server already has an API key: not replacing it")
+		}
+		readKey := func() string {
+			t.Helper()
+			prefs, err := c.GetApplicationPreferences(ctx)
+			if err != nil || prefs.WebUIAPIKey == nil {
+				t.Fatalf("GetApplicationPreferences: %v", err)
+			}
+			return *prefs.WebUIAPIKey
+		}
+		// create a key (restore: no key)
+		key, err := c.RotateAPIKey(ctx)
+		if err != nil {
+			t.Fatalf("RotateAPIKey: %v", err)
+		}
+		defer func() {
+			if err := c.DeleteAPIKey(ctx); err != nil {
+				t.Errorf("DeleteAPIKey (cleanup): %v", err)
+			}
+			if left := readKey(); left != "" {
+				t.Errorf("API key left on the server")
+			}
+		}()
+		if !strings.HasPrefix(key, "qbt_") || len(key) != 32 || readKey() != key {
+			t.Fatalf("RotateAPIKey: unexpected key (length %d) or not stored", len(key))
+		}
+		// the key authenticates every request
+		keyClient := newTestClientWithAuth(t, APIKeyAuth(key))
+		exerciseClient(t, ctx, keyClient, "qbtapi-auth-key")
+		if strings.Contains(keyClient.String(), key) {
+			t.Error("Client.String reveals the API key")
+		}
+		// no login session: refused by the client, and by the server (auth/* answers 403 to API key requests)
+		if err = keyClient.Login(ctx); !errors.Is(err, ErrNoLoginSession) {
+			t.Errorf("Login with an API key: %v", err)
+		}
+		if err = keyClient.Logout(ctx); !errors.Is(err, ErrNoLoginSession) {
+			t.Errorf("Logout with an API key: %v", err)
+		}
+		req, err := keyClient.requestBuild(ctx, "POST", authenticationAPIName, "logout", nil, nil)
+		if err != nil {
+			t.Fatalf("building auth/logout request: %v", err)
+		}
+		if err = keyClient.requestExecute(req, nil, false); !isHTTPStatus(err, http.StatusForbidden) {
+			t.Errorf("auth/logout with an API key: expected a 403 HTTPError, got %v", err)
+		}
+		// a wrong key is refused
+		if _, err = newTestClientWithAuth(t, APIKeyAuth(wrongKey)).GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusForbidden) {
+			t.Errorf("wrong API key: expected a 403 HTTPError, got %v", err)
+		}
+		// rotating with the key itself: the client switches to the new key, the old one is refused
+		newKey, err := keyClient.RotateAPIKey(ctx)
+		if err != nil {
+			t.Fatalf("RotateAPIKey (with the key): %v", err)
+		}
+		if newKey == key || readKey() != newKey {
+			t.Fatal("RotateAPIKey (with the key): key not replaced")
+		}
+		if _, err = keyClient.GetApplicationVersion(ctx); err != nil {
+			t.Errorf("request after rotating the client key: %v", err)
+		}
+		if _, err = newTestClientWithAuth(t, APIKeyAuth(key)).GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusForbidden) {
+			t.Errorf("old API key after rotation: expected a 403 HTTPError, got %v", err)
+		}
+		// deleting with the key itself: the client keeps it and fails from then on
+		if err = keyClient.DeleteAPIKey(ctx); err != nil {
+			t.Fatalf("DeleteAPIKey (with the key): %v", err)
+		}
+		if readKey() != "" {
+			t.Error("DeleteAPIKey: key still stored")
+		}
+		if _, err = keyClient.GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusForbidden) {
+			t.Errorf("request after deleting the client key: expected a 403 HTTPError, got %v", err)
+		}
+	})
 
-	// ── logout ──────────────────────────────────────────────
-	if err := c.Logout(ctx); err != nil {
-		t.Fatalf("Logout: %v", err)
-	}
+	// ── basic auth ──────────────────────────────────────────
+	t.Run("basic", func(t *testing.T) {
+		if user == "" || pass == "" {
+			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
+		}
+		basic := newTestClientWithAuth(t, BasicAuth(user, pass))
+		if !atLeast52 {
+			// the header is ignored: no session
+			if _, err := basic.GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusForbidden) {
+				t.Errorf("basic auth before qBittorrent 5.2: expected a 403 HTTPError, got %v", err)
+			}
+			return
+		}
+		exerciseClient(t, ctx, basic, "qbtapi-auth-basic")
+		// Login checks the credentials, Logout ends the session the server opened for them
+		if err := basic.Login(ctx); err != nil {
+			t.Errorf("Login with basic auth: %v", err)
+		}
+		if err := basic.Logout(ctx); err != nil {
+			t.Errorf("Logout with basic auth: %v", err)
+		}
+		exerciseClient(t, ctx, basic, "qbtapi-auth-basic")
+		// wrong credentials: 401, counted as a failed attempt (the ban counter), reset by a good login
+		_, lastLogID = logMessagesSince(t, ctx, c, lastLogID)
+		if _, err := newTestClientWithAuth(t, BasicAuth(user, pass+"-wrong")).GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusUnauthorized) {
+			t.Errorf("wrong basic credentials: expected a 401 HTTPError, got %v", err)
+		}
+		resetFailedLogins(t, ctx, user, pass)
+		messages, newLastID := logMessagesSince(t, ctx, c, lastLogID)
+		lastLogID = newLastID
+		if countContaining(messages, "WebAPI login failure. Reason: invalid credentials, attempt count: 1,") != 1 || countContaining(messages, "WebAPI login success") != 1 {
+			t.Errorf("wrong basic credentials not counted as a failed attempt: %q", messages)
+		}
+	})
 
-	// auto-auth should transparently re-establish the session
-	ver, err = c.GetApplicationVersion(ctx)
-	if err != nil {
-		t.Fatalf("GetApplicationVersion after Logout (auto-auth): %v", err)
-	}
-	if ver == "" {
-		t.Fatal("GetApplicationVersion returned empty string after auto-auth")
-	}
-	t.Logf("version after logout + auto-auth: %s", ver)
+	// ── no auth (server side bypass) ────────────────────────
+	t.Run("no_auth", func(t *testing.T) {
+		noAuth := newTestClientWithAuth(t, NoAuth())
+		if err := noAuth.Login(ctx); !errors.Is(err, ErrNoLoginSession) {
+			t.Errorf("Login without auth: %v", err)
+		}
+		if _, err := noAuth.GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusForbidden) {
+			t.Fatalf("no auth without server bypass: expected a 403 HTTPError, got %v", err)
+		}
+		// whitelist the test client address only (as seen by the server: learnt from its login log)
+		var address netip.Addr
+		messages, _ := logMessagesSince(t, ctx, c, -1)
+		for _, message := range slices.Backward(messages) {
+			if _, ip, found := strings.Cut(message, "WebAPI login success. IP: "); found {
+				if parsed, err := netip.ParseAddr(strings.TrimSpace(ip)); err == nil {
+					address = parsed.Unmap()
+					break
+				}
+			}
+		}
+		if !address.IsValid() {
+			t.Skip("no login in the server log to learn the test client address from")
+		}
+		original, err := c.GetApplicationPreferences(ctx)
+		if err != nil {
+			t.Fatalf("GetApplicationPreferences: %v", err)
+		}
+		restore := ApplicationPreferences{
+			BypassAuthSubnetWhitelistEnabled: original.BypassAuthSubnetWhitelistEnabled,
+			BypassAuthSubnetWhitelist:        original.BypassAuthSubnetWhitelist,
+		}
+		subnet := netip.PrefixFrom(address, address.BitLen()).String()
+		if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{
+			BypassAuthSubnetWhitelistEnabled: Bool(true),
+			BypassAuthSubnetWhitelist:        String(subnet),
+		}); err != nil {
+			t.Fatalf("SetApplicationPreferences (whitelist %s): %v", subnet, err)
+		}
+		defer func() {
+			if err := c.SetApplicationPreferences(ctx, restore); err != nil {
+				t.Fatalf("restoring the auth whitelist: %v", err)
+			}
+			after, err := c.GetApplicationPreferences(ctx)
+			if err != nil || *after.BypassAuthSubnetWhitelistEnabled != *restore.BypassAuthSubnetWhitelistEnabled ||
+				*after.BypassAuthSubnetWhitelist != *restore.BypassAuthSubnetWhitelist {
+				t.Errorf("auth whitelist not restored (%v)", err)
+			}
+			// the bypass is gone: a fresh client is refused again
+			if _, err := newTestClientWithAuth(t, NoAuth()).GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusForbidden) {
+				t.Errorf("no auth after restoring the whitelist: expected a 403 HTTPError, got %v", err)
+			}
+		}()
+		exerciseClient(t, ctx, noAuth, "qbtapi-auth-none")
+		// Logout ends the session the bypass opened, a later request opens another one
+		if err = noAuth.Logout(ctx); err != nil {
+			t.Errorf("Logout without auth: %v", err)
+		}
+		if _, err = noAuth.GetApplicationVersion(ctx); err != nil {
+			t.Errorf("request after Logout without auth: %v", err)
+		}
+		if err = noAuth.Logout(ctx); err != nil {
+			t.Errorf("Logout without auth: %v", err)
+		}
+	})
 }

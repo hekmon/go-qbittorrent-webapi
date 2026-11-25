@@ -19,6 +19,8 @@
 - [Partial Objects: Deltas and States](#partial-objects-deltas-and-states)
 - [Implementing a New Endpoint](#implementing-a-new-endpoint)
 - [HTTP Internals (request.go)](#http-internals-requestgo)
+- [Authentication and Concurrency](#authentication-and-concurrency)
+- [Running the Integration Tests](#running-the-integration-tests)
 - [Dependencies](#dependencies)
 
 ## Interaction Rules (Critical)
@@ -30,9 +32,11 @@
 
 ## Project Overview
 
-This is a **Go client library** for the [qBittorrent v5 Web API](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)).
+This is a **Go client library** for the [qBittorrent v5 Web API](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)), module `github.com/hekmon/go-qbittorrent-webapi/v2` (package `qbtapi`).
 
-It exposes a stateful `Client` object that handles HTTP cookie-based session management and automatic re-authentication. It is **not** an application or a service: there is no `main`, no CLI flags, and no internal logging.
+It targets **every qBittorrent v5 release**, from the minimum supported one to the newest tested one (the `MinSupported*` / `LatestTested*` constants of `client.go`, kept in sync with `scripts/test-matrix.sh`). The wiki documents the 5.0 API only and lags behind the server: the qBittorrent sources (`src/webui/api/*.cpp`, `webapplication.h`) and their `WebAPI_Changelog.md` are authoritative for the wire format, for the endpoints and keys the wiki does not document, and for the version that introduced them. Never gate a method on the server version: document the minimum version instead (an older server answers with its own `404`).
+
+It exposes a stateful `Client` object, safe for concurrent use, that authenticates with one of four modes (`PasswordAuth` cookie session with automatic re-login, `APIKeyAuth`, `BasicAuth`, `NoAuth`). It is **not** an application or a service: there is no `main`, no CLI flags, and no internal logging.
 
 ## File Layout & Naming
 
@@ -40,14 +44,21 @@ It exposes a stateful `Client` object that handles HTTP cookie-based session man
 
 | File | Role |
 |------|------|
-| `client.go` | Constructor (`New`), `Client` struct definition, HTTP client setup (cookie jar, cleanhttp). Also contains `APIReferenceVersion`, an exported constant tracking the qBittorrent wiki version this library targets. |
+| `doc.go` | Package documentation (overview, minimal example, authentication modes, supported servers, links to the wiki and `CHANGELOG.md`). No code. |
+| `client.go` | Constructor (`New(endpoint, auth, opts...)`), `Client` struct definition (its mutable state and the locks guarding it), HTTP client setup (cookie jar, cleanhttp), the `Auth` type (private fields, built only by `PasswordAuth` / `APIKeyAuth` / `BasicAuth` / `NoAuth`, validated by `New`) and the `String` / `GoString` methods that keep secrets out of printed values. Also contains the supported-server constants `MinSupportedQBittorrentVersion` / `MinSupportedWebAPIVersion` (oldest supported release) and `LatestTestedQBittorrentVersion` / `LatestTestedWebAPIVersion` (newest release of the test matrix): update them, with the values of the server `webapplication.h`, when the matrix changes. |
 | `request.go` | **Internal** HTTP plumbing: `requestBuild`, `requestExecute`, `requestExtract`. These must never be exposed publicly. |
-| `api_auth.go` | Authentication domain (`Login`, `Logout`). |
+| `api_auth.go` | Authentication domain (`Login`, `Logout`, `ErrNoLoginSession`) and the serialized login used by the automatic re-login (`renewLogin`, `loginLocked`). |
 | `api_app.go` | Application domain (`GetApplicationVersion`, `SetApplicationPreferences`, etc.). |
 | `api_torrents.go` | Torrents domain (`GetTorrentList`, `AddNewTorrents`, etc.). |
-| `api_<domain>.go` | Other API domains (`transfer`, `sync`, `log`, `rss`, `search`, `clientdata`, `torrentcreator`). One file per domain. |
+| `api_<domain>.go` | Other API domains: `api_transfer.go`, `api_sync.go`, `api_log.go`, `api_rss.go`, `api_search.go`, and the two domains the wiki does not document, `api_clientdata.go` (client data) and `api_torrentcreator.go` (torrent creator). One file per domain. |
 | `helpers.go` | Public helpers (`String`, `Int`, `Int64`, `Bool`, `Float64`, `Duration`), domain-specific value types (e.g. `Speed`), the private wire format helpers (`timeFromUnix`, `bitsFromBytes`, `speedFromRate`, `speedFromLimit`, `durationToMinutes`, ...), their `optional*` variants for pointer fields (`optionalSpeedFromLimit`, `optionalBitsFromBytes`, ...) and `optionalJSONValue` (tells a JSON `null` from an absent key). |
-| `go.mod` / `go.sum` | Go module definitions. Keep external dependencies to a minimum. |
+| `go.mod` / `go.sum` | Go module definitions (module path ending with `/v2`: every import of the package, in examples and docs, uses it). Keep external dependencies to a minimum. |
+| `api_<domain>_test.go` | Integration scenario of the domain, run against a real server (see [Running the Integration Tests](#running-the-integration-tests)). `integration_test.go` holds the shared `newTestClient` / `newTestClientWithAuth`. |
+| `offline_test.go` | The only server-less tests (see the bounded exception in [Running the Integration Tests](#running-the-integration-tests)). |
+| `example_test.go` | Documentation examples, not tests: package `qbtapi_test`, one `Example…` function per `README.md` snippet, **without** `// Output:` comments, so `go test` / `go vet` compile them but never run them (no server needed). Keep each one identical in substance to its README snippet. |
+| `README.md` / `CHANGELOG.md` | User documentation (see the scope note at the top) and the release notes ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/), with a `v1 → v2` migration guide). |
+| `scripts/test-matrix.sh` | Runs the whole test suite against one Docker container per supported qBittorrent version (pinned image tags). |
+| `testdata/` | Fixtures copied into the test servers by the script: `qbtapi_dummy.py` (offline search plugin), `smtp_sink.py` (SMTP sink). |
 
 **Rule**: when adding a new endpoint, identify its qBittorrent API domain and place it in the corresponding `api_<domain>.go` file. Create a new file only for a domain that does not exist yet.
 
@@ -78,13 +89,11 @@ if err != nil {
 In private helpers with many sub-actions, wrap each sub-action individually so the caller knows exactly which step failed:
 
 ```go
-if err = mp.WriteField("savepath", *options.SavePath); err != nil {
-    err = fmt.Errorf("writing savepath to form field failed: %w", err)
-    return
-}
-if err = mp.WriteField("upLimit", strconv.Itoa(options.UploadLimit.ToBytes())); err != nil {
-    err = fmt.Errorf("writing upLimit to form field failed: %w", err)
-    return
+for _, field := range options.getFormFields() {
+    if err = mp.WriteField(field[0], field[1]); err != nil {
+        err = fmt.Errorf("writing %s to form field failed: %w", field[0], err)
+        return
+    }
 }
 ```
 
@@ -99,6 +108,7 @@ if err = mp.WriteField("upLimit", strconv.Itoa(options.UploadLimit.ToBytes())); 
 
 - `HTTPError{StatusCode, Message}` — for unexpected HTTP status codes. Built by `requestExecute` (never construct it in domain files); `Message` is the trimmed, size-bounded response body. Callers match it with `errors.As(err, &httpErr)` on a `HTTPError` value.
 - `InternalError(string)` — for states that should never happen (e.g. unsupported `Content-Type`, invalid output pointer kind).
+- `ErrNoLoginSession` — the only sentinel error: `Login` / `Logout` called with an authentication mode that has no login session (returned without any request). Callers match it with `errors.Is`. Do not add other sentinels without a reason of the same kind (a client-side refusal the caller must be able to tell apart).
 - Always wrap the underlying error with context. Never discard it.
 
 ## Data Types and Structs
@@ -138,8 +148,8 @@ The qBittorrent API uses both string-encoded and integer-encoded enums. The unde
 type FilterState string
 
 const (
-    FilterStateAll    FilterState = "all"    // No filtering
-    FilterStateActive FilterState = "active" // Only active torrents
+    FilterStateAll    FilterState = "all"    // Every torrent (no filtering)
+    FilterStateActive FilterState = "active" // Torrents transferring data
     // ...
 )
 ```
@@ -150,8 +160,8 @@ const (
 type TorrentTrackerStatus uint8
 
 const (
-    TorrentTrackerDisabled TorrentTrackerStatus = 0 // Tracker is disabled
-    TorrentTrackerWorking  TorrentTrackerStatus = 2 // Tracker is working
+    TorrentTrackerDisabled TorrentTrackerStatus = 0 // Tracker is disabled (used for DHT, PeX, and LSD)
+    TorrentTrackerWorking  TorrentTrackerStatus = 2 // Tracker has been contacted and is working
     // ...
 )
 
@@ -283,7 +293,9 @@ func (t MyStruct) MarshalJSON() ([]byte, error) {
         URL string `json:"url"`
     }{
         mask: mask(t),
-        URL:  t.URL.String(),
+    }
+    if t.URL != nil { // a zero value must marshal without panicking
+        tmp.URL = t.URL.String()
     }
     return json.Marshal(tmp)
 }
@@ -296,7 +308,7 @@ func (t *MyStruct) UnmarshalJSON(data []byte) (err error) {
     type mask MyStruct
     tmp := struct {
         *mask
-        ETA int `json:"eta"` // seconds
+        ETA int64 `json:"eta"` // seconds
     }{
         mask: (*mask)(t),
     }
@@ -311,10 +323,10 @@ func (t MyStruct) MarshalJSON() ([]byte, error) {
     type mask MyStruct
     tmp := struct {
         mask
-        ETA int `json:"eta"` // seconds
+        ETA int64 `json:"eta"` // seconds
     }{
         mask: mask(t),
-        ETA:  int(t.ETA.Seconds()),
+        ETA:  int64(t.ETA / time.Second),
     }
     return json.Marshal(tmp)
 }
@@ -452,8 +464,8 @@ Follow this exact flow when adding a public API method:
    | Application | `app` | `applicationAPIName = "app"` |
    | Authentication | `auth` | `authenticationAPIName = "auth"` |
    | Torrent management | `torrents` | `torrentsAPIName = "torrents"` |
-   | Client data (not in the wiki: the header says `(not documented in the wiki)` and links the changelog PR) | `clientdata` | `clientDataAPIName = "clientdata"` |
-   | Torrent creator (not in the wiki, same header rule) | `torrentcreator` | `torrentCreatorAPIName = "torrentcreator"` |
+   | Client data (not in the wiki: the header says `(not documented in the wiki)` and links the changelog PR when `WebAPI_Changelog.md` gives one) | `clientdata` | `clientDataAPIName = "clientdata"` |
+   | Torrent creator (not in the wiki, same header rule; the changelog gives no PR for it) | `torrentcreator` | `torrentCreatorAPIName = "torrentcreator"` |
 
 2. **Define request/response structs** if needed. Use pointers for optional fields. Every exported struct field should have a trailing `//` comment explaining its purpose and units where applicable.
    Within a domain file, group related methods and types with a block comment sub-section header matching the qBittorrent wiki sub-section name:
@@ -499,7 +511,7 @@ Follow this exact flow when adding a public API method:
    - If a field's purpose is unclear from the wiki (or differs from it), use a `// TODO` comment explaining the open question.
    - If an endpoint is implemented but known not to work (e.g. due to unclear upstream requirements), add a `// NOT WORKING FOR NOW.` comment at the method level with a brief explanation.
 
-6. **Update `README.md`**: tick the endpoint in the implementation checklist.
+6. **Update `README.md` and `CHANGELOG.md`**: tick the endpoint in the implementation checklist, and add the change to the `Unreleased` section of the changelog (`Added`, `Fixed`, ...; a change of the exported API also gets a migration row). When a README snippet is added or changed, mirror it in `example_test.go`.
 
 7. **Add integration tests** in the domain's `_test.go` file:
    - Tests must be part of the existing domain-scoped scenario function (e.g. `TestTorrentsDomain`), not a new top-level `TestXxx` function.
@@ -515,7 +527,7 @@ Follow this exact flow when adding a public API method:
   - Every parameter is URL-encoded through `url.Values`, including JSON payloads such as `parameters["json"]` (set preferences) and `parameters["cookies"]` (set cookies): the server decodes form bodies normally (`+` → space, `%XX` decoded), so sending JSON unencoded would corrupt it. There is no special raw encoding.
   - When `parameters` are encoded as a POST body (i.e. method is `POST` and no explicit `body` was provided), `requestBuild` automatically sets `Content-Type: application/x-www-form-urlencoded` and `Content-Length` on the returned request.
   - For multipart uploads (e.g. file upload), build the payload locally into a `bytes.Buffer`, obtain the `Content-Type` from the multipart writer, pass the buffer as `body` to `requestBuild` with `nil` parameters, then manually set `req.Header.Set(contentTypeHeader, contentType)` before calling `requestExecute`.
-- `requestExecute(req, output, autoAuth)` — executes the request. `200 OK` and `202 Accepted` (asynchronous operations on qBittorrent ≥ 5.2, WebAPI 2.14.0) are both treated as success and their body is extracted; `204 No Content` is success with no body. `output` can be `nil` when the caller does not need to read the response body. If `autoAuth` is `true` and a `403` is received, it closes the response body, calls `Login`, resets the request body via `request.GetBody()`, and retries once with `autoAuth = false`. Use `autoAuth = true` for all endpoints except auth-lifecycle methods (e.g. `Logout`) that must not trigger a recursive login.
+- `requestExecute(req, output, autoAuth)` — executes the request through `requestSend`, which sends a **clone** of the request per attempt carrying the credentials of the auth mode (`Authorization: Bearer` with the current API key, or Basic credentials): the `http.Client` adds the jar cookies to the request it is given, so a retry must never reuse a mutated request. `200 OK` and `202 Accepted` (asynchronous operations on qBittorrent ≥ 5.2, WebAPI 2.14.0) are both treated as success and their body is extracted; `204 No Content` is success with no body. `output` can be `nil` when the caller does not need to read the response body. If `autoAuth` is `true`, the client uses `PasswordAuth` and a `403` is received, it closes the response body, logs in again through `renewLogin` (skipped when another goroutine logged in since the request was sent), resets the request body via `request.GetBody()`, and retries once with `autoAuth = false`. The other auth modes never log in: their `403` / `401` surface as `HTTPError`. Use `autoAuth = true` for all endpoints except auth-lifecycle methods (e.g. `Logout`) that must not trigger a recursive login.
 - `requestExtract(response, output)` — unmarshals the body based on `Content-Type`:
   - `text/plain` → `*string`
   - `application/json` → struct pointer, slice pointer, or `*string` (some endpoints return a JSON-encoded string such as `"Ok."`)
@@ -523,13 +535,27 @@ Follow this exact flow when adding a public API method:
   - `*io.ReadCloser` (handled by `requestExecute`, `requestExtract` is not called) → the body is not read: `requestExecute` hands it over (unclosed) to the caller, whatever its `Content-Type` (`http.NoBody` on a `204`). Use it for downloads that must be streamed (e.g. `DownloadTorrentFile`, a torrent content file); the exported method returns the `io.ReadCloser` and its godoc tells the caller to close it. Only the success path hands the body over: error statuses still close it and produce a `HTTPError`.
   - Unsupported content types produce an `InternalError`.
 
-  **Text/plain numeric or boolean responses**: some endpoints return `text/plain` with structured data (e.g. `"102400"` for a byte limit, `"1"`/`"0"` for a boolean state). Decode into `*string` via `requestExecute`, then parse with `strconv.Atoi` or string comparison. See `GetGlobalDownloadLimit` and `GetAlternativeSpeedLimitsState` in `api_transfer.go` for reference.
+  **Text/plain numeric or boolean responses**: some endpoints return `text/plain` with structured data (e.g. `"102400"` for a byte limit, `"1"`/`"0"` for a boolean state). Decode into `*string` via `requestExecute`, then parse with `strconv.ParseInt(strings.TrimSpace(raw), 10, 64)` (never `int`, which is 32 bits on some platforms) or string comparison, and convert through the wire helpers (`speedFromLimit`, ...). See `getGlobalSpeedLimit` (behind `GetGlobalDownloadLimit`) and `GetAlternativeSpeedLimitsState` in `api_transfer.go` for reference.
 
 **Do not** modify the core retry or auto-auth logic without a strong reason. If you add an endpoint that behaves differently (e.g. file upload), handle the special body/header logic locally in the domain file (see `AddNewTorrents` as an example).
 
 Some endpoints historically returned `text/plain` (e.g. `"Ok."`) but newer qBittorrent versions may return `application/json` instead. For write operations where the response body carries no meaningful data, pass `nil` for `output` and rely on the HTTP status code. When the body must still be checked although its format varies (e.g. `AddNewTorrents` detecting `"Fails."`), pass a `*[]byte` to get it raw.
 
-The `Login` endpoint is another example: it manually constructs and sets an `Origin` header to satisfy qBittorrent's CSRF protection. This is done in `api_auth.go` after calling `requestBuild`.
+The `Login` endpoint is another example: it manually constructs and sets an `Origin` header to satisfy qBittorrent's CSRF protection. This is done in `api_auth.go` (`loginLocked`) after calling `requestBuild`.
+
+## Authentication and Concurrency
+
+- **Modes** (`Auth`, built by its constructors only): `PasswordAuth` (cookie session opened by `auth/login`, every v5), `APIKeyAuth` (`Authorization: Bearer <key>`, qBittorrent ≥ 5.2), `BasicAuth` (`Authorization: Basic`, qBittorrent ≥ 5.2, the server opens a cookie session for it), `NoAuth` (server side bypass). Never gate a mode on the server version: an older server's `403` surfaces as `HTTPError`.
+- **Login / Logout**: `Login` works with `PasswordAuth` and `BasicAuth` (form credentials plus the Basic header), `Logout` with every mode but `APIKeyAuth`; the other combinations return `ErrNoLoginSession` without a request (the server answers `403` to `auth/*` requests carrying an API key). Document the behaviour per mode on any method whose semantics depend on it (e.g. `RotateAPIKey` switches the client key when it uses `APIKeyAuth`).
+- **Secrets**: `Auth` and `*Client` implement `String` / `GoString` without secrets (`url.Redacted` for the endpoint). Never add a field that holds a secret without keeping these methods secret-free, never put a secret in an error message.
+- **Concurrency**: a `Client` is safe for concurrent use. Its configuration (`url`, `client`, `userAgent`, `auth`) is written only by `New`; every field changed afterwards is guarded (`apiKeyLock` for the API key in use; `loginLock` serializes the logins, `loginCount`, atomic, counts them). Logins are serialized and counted: a goroutine that hits a `403` only logs in if no login succeeded since its request was sent, so concurrent requests on an expired session trigger a single login. Any new mutable state must follow the same rule and be covered by the `-race` offline test (`concurrent_client`).
+
+## Running the Integration Tests
+
+- `scripts/test-matrix.sh [-k] [-j] [version...] [-- go test args]` (bash + docker) starts one `qbittorrentofficial/qbittorrent-nox` container per supported version (pinned image tags), provisions it (default save path `/downloads`, a torrent creator source file, the offline search plugin and an SMTP sink from `testdata/`), runs `go test -count=1 ./...` against each version and prints a PASS/FAIL summary. Containers are always removed on exit unless `-k` keeps them (their passwords are written next to the logs). Run it before considering a change done; when adding a supported version, add its pinned tag to the script.
+- The tests read: `QBT_ADDR`, `QBT_USER` / `QBT_PASS` (`PasswordAuth`) or `QBT_API_KEY` (`APIKeyAuth`, the auth scenario then skips what would lock the suite out), and the optional fixtures `QBT_TEST_CREATOR_SOURCE` (a file as seen by the server), `QBT_TEST_SEARCH_PLUGIN` (a plugin source as seen by the server), `QBT_TEST_SMTP_SERVER` / `QBT_TEST_SMTP_SPOOL` (an SMTP sink as seen by the server and the directory where it drops each message as `<recipient>.eml`). Without the variables, `go test ./...` only runs the offline tests (and compiles the examples of `example_test.go`).
+- Integration tests that change server-wide settings (preferences, API key, auth whitelist) restore them and verify the restoration with a read-back. Tests that make the server count failed logins (wrong password or Basic credentials) reset the counter with a successful login right after, so the test client IP is never banned.
+- **Bounded exception — `offline_test.go`**: the domain scenarios are the rule; `offline_test.go` is the only place for server-less tests, and only for (1) wire shapes a live server cannot produce on demand (captured payloads of other versions, sentinels such as a fresh server's `-1` values, partial sync sequences) and (2) client behaviour that needs a controlled fake server (`httptest`): concurrency under `-race`, retries, secrets never printed, input validation done before any request. Anything a live server can prove belongs in the domain scenario.
 
 ## Dependencies
 
