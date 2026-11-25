@@ -30,7 +30,7 @@ func (c *Client) LoadClientData(ctx context.Context, keys []string) (data map[st
 		}
 		parameters = map[string]string{"keys": string(encodedKeys)}
 	}
-	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	// POST: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces
 	req, err := c.requestBuild(ctx, "POST", clientDataAPIName, "load", parameters, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)

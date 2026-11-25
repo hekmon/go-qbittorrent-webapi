@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"path"
@@ -178,10 +179,15 @@ func (c *Client) requestExtract(response *http.Response, output any) (err error)
 		}
 		return
 	}
-	// Given the response body content type
-	switch response.Header.Get(contentTypeHeader) {
+	// Given the response body media type (parameters such as the charset ignored: the server sends UTF-8)
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get(contentTypeHeader))
+	if err != nil {
+		return InternalError(fmt.Sprintf("%s value '%s' can not be parsed: %v",
+			contentTypeHeader, response.Header.Get(contentTypeHeader), err))
+	}
+	switch mediaType {
 	// text-plain
-	case contentTypeHeaderTextPlain, contentTypeHeaderTextPlainUTF8:
+	case contentTypeHeaderTextPlain:
 		// output must be a string pointer
 		if reflect.Indirect(reflect.ValueOf(output)).Kind() != reflect.String {
 			return InternalError(fmt.Sprintf("output should be a string pointer when %s is '%s' (currently: %v)",

@@ -162,8 +162,7 @@ The numeric preferences keep their raw types; their comments now give the unit r
 
 #### Log
 
-No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero `time.Time`; `LogEntry` and
-`PeerLogEntry` gained the `MarshalJSON` paired with their `UnmarshalJSON`.
+No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero `time.Time`.
 
 #### RSS
 
@@ -281,6 +280,20 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
   receiver and handles zero values.
 - Sync partial updates (`rid` > 0) were decoded into full structs, so absent keys looked like zero values.
 - Concurrent requests on an expired session each triggered their own login.
+- `PasswordAuth` with wrong credentials retried the login on every request (and every goroutine waiting for a
+  login sent its own), quickly getting the client IP banned by the server (5 failures by default): concurrent
+  requests now share the outcome of a single login and, once the server rejected the credentials (`401`, or
+  `"Fails."` on qBittorrent ≤ 5.1), the automatic logins fail with that rejection without any request until an
+  explicit `Login` succeeds. Network and context errors are not kept.
+- The server state numbers sent as strings (`global_ratio`, `read_cache_hits`, `write_cache_overload`,
+  `read_cache_overload`) are formatted with the server system locale (`1,00`, `1.234,56`, `1,234.56`,
+  `1 234,56`): they failed the decoding of the whole sync update (`SyncMainData` / `GetMainDataDelta` failed on
+  every poll). They are now parsed leniently, and a value that still cannot be parsed leaves the field unset.
+- Responses whose `Content-Type` carries parameters other than the exact `text/plain; charset=UTF-8` (e.g.
+  `application/json; charset=utf-8`, behind a reverse proxy) failed with an `InternalError`: the media type is
+  now compared alone.
+- `GetDirectoryContent` / `GetDirectoryContentWithMetadata` refused the Windows UNC paths (`\\server\share`) of a
+  Windows server.
 - Preference comments gave wrong units (e.g. speed limits in KiB/s instead of bytes/s); obsolete v4 keys were
   mapped and many v5 keys missing.
 - URLs decoded twice by the server: `RemoveTorrentTrackers` (qBittorrent ≥ 5.0.4), `ReannounceTorrents` with tracker
@@ -296,8 +309,8 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
   URL on every version; see their godoc for the escapes those versions still decode.
 - The read endpoints taking free text (`GetTorrentList` category and tag filters, `GetFreeSpaceAtPath`,
   `GetDirectoryContent*`, `GetNetworkInterfaceAddresses`, `LoadClientData`, `GetRSSArticlesMatchingRule`,
-  `SaveTorrentMetadata`) are sent as POST: qBittorrent ≤ 5.2 turns the `+` of a query string into a space (a
-  category `c++` matched nothing).
+  `SaveTorrentMetadata`, `DownloadTorrentFileByPath`) are sent as POST: qBittorrent ≤ 5.3.0 turns the `+` of a
+  query string into a space (a category `c++` matched nothing, a file name with a `+` was not found).
 - `Login` (`PasswordAuth`) always failed with a `401` on an IPv6 literal endpoint (`http://[::1]:8080`): the
   `Origin` header dropped the brackets.
 - Any `403`, including the `Cannot write to directory` of `SetTorrentSavePath` / `SetTorrentDownloadPath`,

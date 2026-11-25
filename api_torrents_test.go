@@ -1004,7 +1004,7 @@ func TestTorrentsDomain(t *testing.T) {
 			t.Fatalf("SetTorrentSuperSeeding: %v", err)
 		}
 		// the server refreshes the torrent status asynchronously: poll
-		if ti, ok = waitTorrent(t, c, ctx, testHash, func(ti TorrentInfo) bool { return ti.SuperSeeding }, torrentStateTimeout); !ok {
+		if _, ok = waitTorrent(t, c, ctx, testHash, func(ti TorrentInfo) bool { return ti.SuperSeeding }, torrentStateTimeout); !ok {
 			t.Fatalf("super seeding not reflected")
 		}
 		if err := c.SetTorrentSuperSeeding(ctx, []string{testHash}, false); err != nil {
@@ -1415,7 +1415,7 @@ func TestTorrentsDomain(t *testing.T) {
 		}
 	})
 
-	// ── names with "+" (read endpoints are POST: qBittorrent ≤ 5.2 turns the "+" of a query into spaces) ──
+	// ── names with "+" (read endpoints are POST: qBittorrent ≤ 5.3.0 turns the "+" of a query into spaces) ──
 	t.Run("plus_in_filters", func(t *testing.T) {
 		data, hash := generatedTorrentFile("qbtapi-plus-" + strconv.FormatInt(time.Now().UnixNano(), 10))
 		const category, tag = "qbtapi c++", "qbtapi t+u"
@@ -2365,7 +2365,7 @@ func testEscapedTrackerURLsAnnounced(t *testing.T, c *Client, ctx context.Contex
 		if err := c.ReannounceTorrents(ctx, []string{hash}, []string{base + target}); err != nil {
 			t.Fatalf("ReannounceTorrents(%s): %v", target, err)
 		}
-		counts = waitAnnounces("reannounce "+target, func(counts map[string]int) bool { return counts[target] > before[target] })
+		waitAnnounces("reannounce "+target, func(counts map[string]int) bool { return counts[target] > before[target] })
 		time.Sleep(time.Second) // the other trackers would have been announced to by now
 		counts = announces()
 		for _, other := range targets {

@@ -171,7 +171,7 @@ if err != nil {
 fmt.Println(client) // never prints the password or the key
 ```
 
-- Rejected credentials surface as a `qbtapi.HTTPError`: `403` for a wrong or deleted API key and for an older server that ignores the API key or Basic header, `401` for wrong Basic credentials (and for a wrong password on qBittorrent ≥ 5.2). Every failed password or Basic attempt counts towards the server ban of your IP ("ban client after consecutive failures").
+- Rejected credentials surface as a `qbtapi.HTTPError`: `403` for a wrong or deleted API key and for an older server that ignores the API key or Basic header, `401` for wrong Basic credentials (and for a wrong password on qBittorrent ≥ 5.2). Every failed password or Basic attempt counts towards the server ban of your IP ("ban client after consecutive failures"). With `PasswordAuth`, once the server rejected the password the client stops logging in automatically: the requests fail with that rejection, without a new attempt, until an explicit `client.Login(ctx)` succeeds.
 - `Login` and `Logout` are only needed with `PasswordAuth` (and `Logout` is still useful with `BasicAuth` or `NoAuth` to end the server session). With `APIKeyAuth` (both) and `NoAuth` (`Login`) they return `qbtapi.ErrNoLoginSession` without contacting the server.
 - `RotateAPIKey` creates or replaces the API key and returns it; `DeleteAPIKey` removes it (qBittorrent ≥ 5.2, any mode). A client using `APIKeyAuth` switches to the new key after `RotateAPIKey`; after `DeleteAPIKey` its requests fail with a `403`.
 - Printing an `Auth` or a `*Client` never reveals the password or the key.
@@ -241,6 +241,10 @@ client, err := qbtapi.New(endpoint, qbtapi.PasswordAuth("admin", "password"),
 	qbtapi.WithHTTPClient(customHTTP),
 	qbtapi.WithUserAgent("my-app/1.0"),
 )
+if err != nil {
+	panic(err)
+}
+fmt.Println(client)
 ```
 
 ## Error handling

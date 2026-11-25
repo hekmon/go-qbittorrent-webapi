@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hekmon/cunits/v3"
@@ -307,21 +308,73 @@ func optionalDurationToMinutes(d *time.Duration) *int64 {
 	return Int64(durationToMinutes(*d))
 }
 
+// wireFloatDecimals is the fixed number of decimals of the numbers the server formats as strings.
+const wireFloatDecimals = 2
+
+// wireFloatGroupDigits is the number of digits after the last group separator of a number without decimals.
+const wireFloatGroupDigits = 3
+
+// wireFloatGroupSeparators lists the digit group separators of the locales, besides "." and ",": space,
+// no-break space (U+00A0), narrow no-break space (U+202F), thin space (U+2009), apostrophe and right
+// single quotation mark (U+2019).
+const wireFloatGroupSeparators = " \u00a0\u202f\u2009'\u2019"
+
 // parseWireFloat parses a number the server sends as a string (e.g. "12.34" percentages of the server state).
+// The server formats it with its system locale (Utils::String::fromDouble, always wireFloatDecimals
+// decimals): the decimal mark is "." or "," and the digits may be grouped ("1,00", "1.234,56", "1,234.56",
+// "1 234,56", "12'345.67"). The last "." or "," followed by exactly wireFloatDecimals digits is the decimal
+// mark, every other one is a group separator; "0" (sent for a zero value) has no decimals. Numbers written
+// with non ASCII digits are not supported and return an error.
 func parseWireFloat(value string) (number *float64, err error) {
-	parsed, err := strconv.ParseFloat(value, 64)
+	var digits strings.Builder
+	markAt := -1 // number of digits before the last "." or ","
+	for _, char := range strings.TrimSpace(value) {
+		switch {
+		case char >= '0' && char <= '9':
+			digits.WriteRune(char)
+		case char == '.' || char == ',':
+			markAt = digits.Len()
+		case strings.ContainsRune(wireFloatGroupSeparators, char):
+			// group separator: skipped
+		default:
+			err = fmt.Errorf("unexpected character %q in %q", char, value)
+			return
+		}
+	}
+	raw := digits.String()
+	if raw == "" {
+		err = fmt.Errorf("no digits in %q", value)
+		return
+	}
+	if markAt != -1 {
+		switch len(raw) - markAt {
+		case wireFloatDecimals: // decimal mark
+			raw = raw[:markAt] + "." + raw[markAt:]
+		case wireFloatGroupDigits: // group separator of a number without decimals
+		default:
+			err = fmt.Errorf("unexpected separator position in %q", value)
+			return
+		}
+	}
+	parsed, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
+		err = fmt.Errorf("parsing %q failed: %w", value, err)
 		return
 	}
 	number = &parsed
 	return
 }
 
-func parseOptionalWireFloat(value *string) (number *float64, err error) {
+// parseOptionalWireFloat converts an optional number sent as a string: nil when absent or when it can not
+// be parsed (see parseWireFloat), so that an unexpected format never fails the decoding of the whole object.
+func parseOptionalWireFloat(value *string) (number *float64) {
 	if value == nil {
 		return
 	}
-	number, err = parseWireFloat(*value)
+	number, err := parseWireFloat(*value)
+	if err != nil {
+		number = nil
+	}
 	return
 }
 

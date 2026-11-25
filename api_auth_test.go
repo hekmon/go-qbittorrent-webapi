@@ -136,18 +136,40 @@ func TestAuthenticationDomain(t *testing.T) {
 		if logins := countContaining(messages, "WebAPI login success"); logins != 1 {
 			t.Errorf("concurrent requests after logout: %d logins, want 1 (%q)", logins, messages)
 		}
-		// wrong password: refused (401 on qBittorrent ≥ 5.2, "Fails." before), counted as a failed attempt
-		wrong := newTestClientWithAuth(t, PasswordAuth(user, pass+"-wrong"))
-		err := wrong.Login(ctx)
-		if err == nil || (atLeast52 && !isHTTPStatus(err, http.StatusUnauthorized)) || (!atLeast52 && !strings.Contains(err.Error(), "Fails.")) {
-			t.Errorf("Login with a wrong password: %v", err)
+		// wrong password: refused (401 on qBittorrent ≥ 5.2, "Fails." before), counted as a failed attempt;
+		// concurrent requests share a single automatic login, later requests do not log in again, an explicit
+		// Login always does: two failed attempts in all
+		isRejection := func(err error) bool {
+			return err != nil && ((atLeast52 && isHTTPStatus(err, http.StatusUnauthorized)) || (!atLeast52 && strings.Contains(err.Error(), "Fails.")))
 		}
-		if _, err = wrong.GetApplicationVersion(ctx); err == nil || !strings.Contains(err.Error(), "auto login failed") {
-			t.Errorf("request with a wrong password: %v", err)
+		wrong := newTestClientWithAuth(t, PasswordAuth(user, pass+"-wrong"))
+		wrongErrs := make(chan error, 8)
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := wrong.GetApplicationVersion(ctx)
+				wrongErrs <- err
+			}()
+		}
+		wg.Wait()
+		close(wrongErrs)
+		for err := range wrongErrs {
+			if !isRejection(err) || !strings.Contains(err.Error(), "auto login failed") {
+				t.Errorf("concurrent request with a wrong password: %v", err)
+			}
+		}
+		if _, err := wrong.GetApplicationVersion(ctx); !isRejection(err) || !strings.Contains(err.Error(), "auto login failed") {
+			t.Errorf("request after the rejected login: %v", err)
+		}
+		err := wrong.Login(ctx)
+		if !isRejection(err) {
+			t.Errorf("Login with a wrong password: %v", err)
 		}
 		resetFailedLogins(t, ctx, user, pass)
 		messages, lastLogID = logMessagesSince(t, ctx, c, lastLogID)
-		if countContaining(messages, "attempt count: 1,") != 1 || countContaining(messages, "attempt count: 2,") != 1 || countContaining(messages, "WebAPI login success") != 1 {
+		if countContaining(messages, "attempt count: 1,") != 1 || countContaining(messages, "attempt count: 2,") != 1 ||
+			countContaining(messages, "attempt count: 3,") != 0 || countContaining(messages, "WebAPI login success") != 1 {
 			t.Errorf("failed attempts and reset not logged as expected: %q", messages)
 		}
 		// the 403 of a missing session is the bare status text (what triggers the automatic login)

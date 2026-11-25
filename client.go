@@ -119,6 +119,9 @@ type Client struct {
 	// single login
 	loginLock  sync.Mutex
 	loginCount atomic.Uint64
+	// loginRejection (guarded by loginLock) is the error of the last login whose credentials the server
+	// rejected, nil once a login succeeds: while it is set, the automatic logins return it without a request
+	loginRejection error
 }
 
 // String describes the client without revealing any secret.
@@ -170,6 +173,13 @@ type Auth struct {
 // The client logs in automatically on the first request and again whenever the server answers the 403 of a
 // missing or expired session (body "Forbidden"), then retries the request once. The other 403 of the server
 // (e.g. "Cannot write to directory") are returned as HTTPError without any login.
+//
+// Concurrent requests hitting the 403 trigger a single login and share its outcome. Once the server rejected
+// the credentials (a 401 HTTPError, or the "Fails." answer of qBittorrent ≤ 5.1), the automatic logins stop:
+// every request needing one fails with that rejection without sending a login, since each failed login counts
+// towards the server ban of the client IP (WebUI "ban client after consecutive failures", 5 failures by
+// default). An explicit Login call always sends a login and, if it succeeds, resumes the automatic logins.
+// Network and context errors of a login are not kept: the next request logs in again.
 func PasswordAuth(user, password string) Auth {
 	return Auth{mode: authModePassword, user: user, password: password}
 }

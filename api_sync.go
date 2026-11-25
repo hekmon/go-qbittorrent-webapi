@@ -200,17 +200,17 @@ type ServerState struct {
 	// undocumented
 	TotalWastedSession cunits.Bits `json:"-"` // Data wasted this session
 	// undocumented
-	GlobalRatio float64 `json:"-"` // All-time share ratio (2 decimals), -1 while it can not be computed (`-` on the wire)
+	GlobalRatio float64 `json:"-"` // All-time share ratio (2 decimals), -1 while it can not be computed (`-` on the wire). Formatted with the server locale on the wire, 0 if it can not be parsed (see ServerStateDelta).
 	// undocumented
 	TotalPeerConnections int `json:"total_peer_connections"` // Number of peer connections
 	// undocumented
-	ReadCacheHits float64 `json:"-"` // Read cache hits in percent (2 decimals, string on the wire)
+	ReadCacheHits float64 `json:"-"` // Read cache hits in percent (2 decimals, string formatted with the server locale on the wire, 0 if it can not be parsed)
 	// undocumented
 	TotalBuffersSize cunits.Bits `json:"-"` // Size of the disk buffers in use
 	// undocumented
-	WriteCacheOverload float64 `json:"-"` // Write cache overload in percent (2 decimals, string on the wire)
+	WriteCacheOverload float64 `json:"-"` // Write cache overload in percent (2 decimals, string formatted with the server locale on the wire, 0 if it can not be parsed)
 	// undocumented
-	ReadCacheOverload float64 `json:"-"` // Read cache overload in percent (2 decimals, string on the wire)
+	ReadCacheOverload float64 `json:"-"` // Read cache overload in percent (2 decimals, string formatted with the server locale on the wire, 0 if it can not be parsed)
 	// undocumented
 	QueuedIOJobs int `json:"queued_io_jobs"` // Number of queued disk I/O jobs
 	// undocumented
@@ -278,6 +278,11 @@ func (ss ServerState) delta() ServerStateDelta {
 // ServerStateDelta is a partial ServerState: nil fields were not sent (unchanged).
 // Its JSON decoding is the only place where the server state wire values are converted
 // (GlobalTransferInfo and ServerState decode through it).
+//
+// GlobalRatio, ReadCacheHits, WriteCacheOverload and ReadCacheOverload are sent as strings formatted with
+// the locale of the server system ("1,00", "1.234,56", "1 234,56"...): they are parsed leniently, and a
+// value that still can not be parsed (e.g. non ASCII digits) is left nil instead of failing the decoding.
+// They are always encoded back with the C locale ("1234.56").
 type ServerStateDelta struct {
 	DownloadSpeed      *Speed            `json:"-"`                           // Global download rate
 	DownloadedSession  *cunits.Bits      `json:"-"`                           // Data downloaded this session
@@ -379,27 +384,16 @@ func (ssd *ServerStateDelta) UnmarshalJSON(data []byte) (err error) {
 	ssd.AllTimeDownloaded = optionalBitsFromBytes(tmp.AllTimeDownloaded)
 	ssd.AllTimeUploaded = optionalBitsFromBytes(tmp.AllTimeUploaded)
 	ssd.TotalWastedSession = optionalBitsFromBytes(tmp.TotalWastedSession)
-	if tmp.GlobalRatio != nil {
-		if *tmp.GlobalRatio == globalRatioUnknownWireValue {
-			ssd.GlobalRatio = Float64(-1)
-		} else if ssd.GlobalRatio, err = parseWireFloat(*tmp.GlobalRatio); err != nil {
-			err = fmt.Errorf("parsing global_ratio failed: %w", err)
-			return
-		}
+	// numbers formatted with the server locale: an unparsable value leaves the field unset instead of failing the decoding
+	if tmp.GlobalRatio != nil && *tmp.GlobalRatio == globalRatioUnknownWireValue {
+		ssd.GlobalRatio = Float64(-1)
+	} else {
+		ssd.GlobalRatio = parseOptionalWireFloat(tmp.GlobalRatio)
 	}
-	if ssd.ReadCacheHits, err = parseOptionalWireFloat(tmp.ReadCacheHits); err != nil {
-		err = fmt.Errorf("parsing read_cache_hits failed: %w", err)
-		return
-	}
+	ssd.ReadCacheHits = parseOptionalWireFloat(tmp.ReadCacheHits)
 	ssd.TotalBuffersSize = optionalBitsFromBytes(tmp.TotalBuffersSize)
-	if ssd.WriteCacheOverload, err = parseOptionalWireFloat(tmp.WriteCacheOverload); err != nil {
-		err = fmt.Errorf("parsing write_cache_overload failed: %w", err)
-		return
-	}
-	if ssd.ReadCacheOverload, err = parseOptionalWireFloat(tmp.ReadCacheOverload); err != nil {
-		err = fmt.Errorf("parsing read_cache_overload failed: %w", err)
-		return
-	}
+	ssd.WriteCacheOverload = parseOptionalWireFloat(tmp.WriteCacheOverload)
+	ssd.ReadCacheOverload = parseOptionalWireFloat(tmp.ReadCacheOverload)
 	if tmp.AverageTimeQueue != nil {
 		ssd.AverageTimeQueue = Duration(time.Duration(*tmp.AverageTimeQueue) * time.Microsecond)
 	}

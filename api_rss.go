@@ -718,7 +718,7 @@ func (c *Client) GetRSSAutoDownloadingRules(ctx context.Context) (rules map[stri
 // (rss/matchingArticles).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-all-articles-matching-a-rule
 func (c *Client) GetRSSArticlesMatchingRule(ctx context.Context, ruleName string) (articles map[string][]string, err error) {
-	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	// POST: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "matchingArticles", map[string]string{
 		"ruleName": ruleName,
 	}, nil)

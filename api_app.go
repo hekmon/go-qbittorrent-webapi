@@ -1156,7 +1156,7 @@ func (c *Client) GetFreeSpaceAtPath(ctx context.Context, path string) (freeSpace
 		err = errors.New("path can't be empty")
 		return
 	}
-	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	// POST: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces
 	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "getFreeSpaceAtPath", map[string]string{
 		"path": path,
 	}, nil)
@@ -1201,7 +1201,8 @@ func (dcm DirectoryContentMode) Ptr() *DirectoryContentMode {
 }
 
 func directoryContentParameters(dirPath string, mode DirectoryContentMode) (parameters map[string]string, err error) {
-	if !strings.HasPrefix(dirPath, "/") && !(len(dirPath) > 2 && dirPath[1] == ':') {
+	// absolute on the server: Unix ("/..."), Windows drive ("C:\...") or Windows UNC ("\\server\share") path
+	if !strings.HasPrefix(dirPath, "/") && !strings.HasPrefix(dirPath, `\\`) && (len(dirPath) <= 2 || dirPath[1] != ':') {
 		err = fmt.Errorf("dirPath must be an absolute path (got %q)", dirPath)
 		return
 	}
@@ -1217,6 +1218,7 @@ func directoryContentParameters(dirPath string, mode DirectoryContentMode) (para
 }
 
 // GetDirectoryContent lists the entries of a directory of the server (absolute paths of its direct children).
+// dirPath must be absolute on the server: a Unix path, a Windows drive path or a Windows UNC path (\\server\share).
 // mode can be empty (DirectoryContentAll). A directory that does not exist gives a 404 HTTPError.
 // Not documented in the wiki (qBittorrent ≥ 5.0).
 func (c *Client) GetDirectoryContent(ctx context.Context, dirPath string, mode DirectoryContentMode) (paths []string, err error) {
@@ -1224,7 +1226,7 @@ func (c *Client) GetDirectoryContent(ctx context.Context, dirPath string, mode D
 	if err != nil {
 		return
 	}
-	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	// POST: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces
 	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "getDirectoryContent", parameters, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1313,7 +1315,7 @@ func (c *Client) GetDirectoryContentWithMetadata(ctx context.Context, dirPath st
 		return
 	}
 	parameters["withMetadata"] = "true"
-	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	// POST: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces
 	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "getDirectoryContent", parameters, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1364,7 +1366,7 @@ func (c *Client) GetNetworkInterfaces(ctx context.Context) (interfaces []Network
 // empty list.
 // Not documented in the wiki (qBittorrent ≥ 5.0).
 func (c *Client) GetNetworkInterfaceAddresses(ctx context.Context, interfaceID string) (addresses []netip.Addr, err error) {
-	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	// POST: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces
 	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "networkInterfaceAddressList", map[string]string{
 		"iface": interfaceID,
 	}, nil)

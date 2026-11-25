@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 )
@@ -15,6 +16,8 @@ import (
 
 const (
 	authenticationAPIName = "auth"
+	// loginFailureResponse is the answer of qBittorrent ≤ 5.1 to wrong credentials (newer versions answer 401)
+	loginFailureResponse = "Fails."
 )
 
 // ErrNoLoginSession is returned (without any request) by Login with APIKeyAuth or NoAuth, and by Logout with
@@ -25,7 +28,9 @@ var ErrNoLoginSession = errors.New("the authentication mode of the client has no
 // Login opens a cookie session on the server with the credentials of the client (auth/login).
 //   - PasswordAuth: you do not need to call it, the client logs in automatically on the first request and when
 //     the session expires. Wrong credentials give a 401 HTTPError (qBittorrent ≥ 5.2) or an error reporting the
-//     "Fails." answer (qBittorrent ≤ 5.1).
+//     "Fails." answer (qBittorrent ≤ 5.1). Login always sends a request, even after a rejected login: once the
+//     server rejected the credentials (here or in an automatic login), the automatic logins fail without any
+//     request until a Login call succeeds (see PasswordAuth).
 //   - BasicAuth: the same login (useful to check the credentials). Not needed either: the server opens the
 //     session itself for the Basic credentials of the first request.
 //   - APIKeyAuth, NoAuth: returns ErrNoLoginSession.
@@ -44,10 +49,17 @@ func (c *Client) Login(ctx context.Context) (err error) {
 
 // renewLogin logs in again after a 403, unless a login succeeded since the request was sent (logins is
 // the value loginsDone returned then): concurrent requests hitting an expired session trigger a single login.
+// Once the server rejected the credentials, it returns that rejection without any request (the credentials
+// never change, retrying them would only bring the server ban of the client IP closer): the goroutines that
+// waited for the rejected attempt get its outcome, and so do the later requests until Login succeeds.
 func (c *Client) renewLogin(ctx context.Context, logins uint64) (err error) {
 	c.loginLock.Lock()
 	defer c.loginLock.Unlock()
 	if c.loginCount.Load() != logins {
+		return
+	}
+	if c.loginRejection != nil {
+		err = fmt.Errorf("credentials rejected by an earlier login, not retried (call Login to retry): %w", c.loginRejection)
 		return
 	}
 	return c.loginLocked(ctx)
@@ -58,7 +70,9 @@ func (c *Client) loginsDone() uint64 {
 	return c.loginCount.Load()
 }
 
-// loginLocked performs the login, loginLock must be held.
+// loginLocked performs the login, loginLock must be held. It records a rejection of the credentials (a 401,
+// or the "Fails." answer of qBittorrent ≤ 5.1) in loginRejection and clears it on success; the other errors
+// (network, context, unexpected answers) are not recorded.
 func (c *Client) loginLocked(ctx context.Context) (err error) {
 	// Build request
 	req, err := c.requestBuild(ctx, "POST", authenticationAPIName, "login", map[string]string{
@@ -75,12 +89,20 @@ func (c *Client) loginLocked(ctx context.Context) (err error) {
 	var output string
 	if err = c.requestExecute(req, &output, false); err != nil {
 		err = fmt.Errorf("executing request failed: %w", err)
+		var httpErr HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusUnauthorized {
+			c.loginRejection = err
+		}
 		return
 	}
 	if output != "" && output != expectedSuccessResponse {
 		err = fmt.Errorf("unexpected server response: %s", output)
+		if output == loginFailureResponse {
+			c.loginRejection = err
+		}
 		return
 	}
+	c.loginRejection = nil
 	c.loginCount.Add(1)
 	return
 }

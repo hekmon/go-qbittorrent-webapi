@@ -1165,6 +1165,40 @@ func TestOffline(t *testing.T) {
 		if raw := encodedKeys(t, unknownRatio); raw["global_ratio"] != "-" || len(raw) != 1 {
 			t.Errorf("encoded unknown global ratio: %v", raw)
 		}
+		// numbers formatted with the server system locale (Utils::String::fromDouble)
+		for wire, want := range map[string]float64{
+			"1.00": 1, "1,00": 1, "1.234,56": 1234.56, "1,234.56": 1234.56, "1\u202f234,56": 1234.56, "1\u00a0234,56": 1234.56,
+			"12'345.67": 12345.67, "1.234.567,89": 1234567.89, "0": 0, "12,50": 12.5,
+		} {
+			var localized ServerStateDelta
+			payload := fmt.Sprintf(`{"global_ratio":%q,"read_cache_hits":%q,"write_cache_overload":%q,"read_cache_overload":%q}`, wire, wire, wire, wire)
+			if err := json.Unmarshal([]byte(payload), &localized); err != nil {
+				t.Errorf("decoding localized %q: %v", wire, err)
+				continue
+			}
+			for name, got := range map[string]*float64{"global_ratio": localized.GlobalRatio, "read_cache_hits": localized.ReadCacheHits,
+				"write_cache_overload": localized.WriteCacheOverload, "read_cache_overload": localized.ReadCacheOverload} {
+				if got == nil || *got != want {
+					t.Errorf("localized %s %q: got %v, want %v", name, wire, got, want)
+				}
+			}
+			if raw := encodedKeys(t, localized); raw["global_ratio"] != strconv.FormatFloat(want, 'f', 2, 64) && (want != 0 || raw["global_ratio"] != "0") {
+				t.Errorf("encoded localized global ratio %q: %v", wire, raw["global_ratio"])
+			}
+		}
+		// an unparsable value leaves the field unset without failing the decoding of the other keys
+		for _, garbage := range []string{"garbage", "", "1,5", "١٫٠٠", "1.2.3,4567"} {
+			var unparsable ServerStateDelta
+			payload := fmt.Sprintf(`{"global_ratio":%q,"read_cache_hits":%q,"write_cache_overload":%q,"read_cache_overload":%q,"dht_nodes":7}`, garbage, garbage, garbage, garbage)
+			if err := json.Unmarshal([]byte(payload), &unparsable); err != nil || unparsable.DHTNodes == nil || *unparsable.DHTNodes != 7 ||
+				unparsable.GlobalRatio != nil || unparsable.ReadCacheHits != nil || unparsable.WriteCacheOverload != nil || unparsable.ReadCacheOverload != nil {
+				t.Errorf("unparsable %q: %+v (%v)", garbage, unparsable, err)
+			}
+			var mainData MainDataDelta
+			if err := json.Unmarshal([]byte(`{"rid":3,"server_state":`+payload+`}`), &mainData); err != nil || mainData.ServerState == nil || mainData.ServerState.GlobalRatio != nil {
+				t.Errorf("main data with unparsable %q: %+v (%v)", garbage, mainData.ServerState, err)
+			}
+		}
 		// a fresh server sends -1 until its first disk check
 		var unknownFreeSpace ServerStateDelta
 		if err := json.Unmarshal([]byte(`{"free_space_on_disk":-1}`), &unknownFreeSpace); err != nil || unknownFreeSpace.FreeSpaceOnDisk == nil || unknownFreeSpace.FreeSpaceOnDisk.Bytes() != 0 {
@@ -1513,7 +1547,7 @@ func TestOffline(t *testing.T) {
 			t.Errorf("metadata source: %v %v", methods, requests)
 		}
 
-		// the reads taking free text are POST requests: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+		// the reads taking free text are POST requests: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces
 		reset(`[]`)
 		_, _ = c.GetTorrentList(ctx, &TorrentListFilters{Category: String("c+d"), Tag: String("t+u")})
 		_, _ = c.GetFreeSpaceAtPath(ctx, "/a+b")
@@ -1522,13 +1556,16 @@ func TestOffline(t *testing.T) {
 		_, _ = c.GetNetworkInterfaceAddresses(ctx, "a+b")
 		_, _ = c.LoadClientData(ctx, []string{"a+b"})
 		_, _ = c.GetRSSArticlesMatchingRule(ctx, "a+b")
+		if content, err := c.DownloadTorrentFileByPath(ctx, hash, "dir/a+b.txt"); err == nil {
+			_ = content.Close()
+		}
 		for index, method := range methods {
 			if method != http.MethodPost || !strings.Contains(fmt.Sprint(requests[index]), "+") {
 				t.Errorf("%s: sent with %s, form %v", paths[index], method, requests[index])
 			}
 		}
-		if len(methods) != 7 {
-			t.Errorf("free text reads: %d requests, want 7 (%v)", len(methods), paths)
+		if len(methods) != 8 {
+			t.Errorf("free text reads: %d requests, want 8 (%v)", len(methods), paths)
 		}
 		// an empty, non nil, hash filter matches no torrent: no request (the server would list every torrent)
 		reset(`[]`)
@@ -1917,15 +1954,30 @@ func TestOffline(t *testing.T) {
 		if _, err := c.ParseTorrentMetadata(ctx, nil); err == nil {
 			t.Error("no metadata file: expected an error")
 		}
+		// directory content paths must be absolute on the server (Unix, Windows drive or UNC paths)
+		for dirPath, absolute := range map[string]bool{
+			"/": true, "/downloads": true, `C:\Users`: true, "D:/data": true, `\\server\share`: true, `\\server\share\dir`: true,
+			"//server/share": true, "": false, "downloads": false, "./downloads": false, `\dir`: false, "C:": false,
+		} {
+			if _, err := directoryContentParameters(dirPath, ""); (err == nil) != absolute {
+				t.Errorf("directory content path %q: error %v, absolute %v", dirPath, err, absolute)
+			}
+		}
+		if _, err := c.GetDirectoryContent(ctx, "downloads", ""); err == nil || !strings.Contains(err.Error(), "absolute") {
+			t.Errorf("relative directory content path: %v", err)
+		}
 	})
 
 	t.Run("streamed_and_binary_bodies", func(t *testing.T) {
 		const fileContent = "1\n00:00:01,000 --> 00:00:02,000\nHello\n"
 		var requests []string
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			requests = append(requests, r.URL.Path+"?"+r.URL.RawQuery)
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parsing form: %v", err)
+			}
+			requests = append(requests, r.Method+" "+r.URL.Path+"?"+r.Form.Encode())
 			switch {
-			case strings.HasSuffix(r.URL.Path, "/torrents/downloadFile") && r.URL.Query().Get("file") != "missing":
+			case strings.HasSuffix(r.URL.Path, "/torrents/downloadFile") && r.FormValue("file") != "missing":
 				w.Header().Set(contentTypeHeader, "application/x-subrip")
 				_, _ = io.WriteString(w, fileContent)
 			case strings.HasSuffix(r.URL.Path, "/torrents/export"):
@@ -1934,6 +1986,13 @@ func TestOffline(t *testing.T) {
 			case strings.HasSuffix(r.URL.Path, "/torrents/count"):
 				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
 				_, _ = io.WriteString(w, "42")
+			case strings.HasSuffix(r.URL.Path, "/app/version"):
+				// media type parameters (and case) do not matter
+				w.Header().Set(contentTypeHeader, r.Header.Get("X-Test-Content-Type"))
+				_, _ = io.WriteString(w, "v5.3.1")
+			case strings.HasSuffix(r.URL.Path, "/app/buildInfo"):
+				w.Header().Set(contentTypeHeader, r.Header.Get("X-Test-Content-Type"))
+				_, _ = io.WriteString(w, `{"qt":"6.9.2","bitness":64}`)
 			default:
 				w.WriteHeader(http.StatusConflict)
 				_, _ = io.WriteString(w, "File not fully downloaded")
@@ -1968,9 +2027,30 @@ func TestOffline(t *testing.T) {
 		if count, err := c.GetTorrentCount(ctx); err != nil || count != 42 {
 			t.Errorf("GetTorrentCount: %d (err: %v)", count, err)
 		}
-		for i, want := range []string{"/api/v2/torrents/downloadFile?file=3&hash=abc", "/api/v2/torrents/downloadFile?file=Sintel%2FSintel.en.srt&hash=abc"} {
+		for i, want := range []string{"POST /api/v2/torrents/downloadFile?file=3&hash=abc", "POST /api/v2/torrents/downloadFile?file=Sintel%2FSintel.en.srt&hash=abc"} {
 			if requests[i] != want {
 				t.Errorf("request %d: %s, want %s", i, requests[i], want)
+			}
+		}
+		// the Content-Type is compared by media type: parameters and case are ignored
+		typed, err := New(serverURL, NoAuth(), WithHTTPClient(&http.Client{Transport: headerTransport{header: "X-Test-Content-Type"}}))
+		if err != nil {
+			t.Fatalf("creating client: %v", err)
+		}
+		for _, contentType := range []string{"text/plain", "text/plain; charset=UTF-8", "text/plain; charset=utf-8", "Text/Plain;charset=\"utf-8\""} {
+			if version, err := typed.GetApplicationVersion(context.WithValue(ctx, headerTransport{}, contentType)); err != nil || version != "v5.3.1" {
+				t.Errorf("text Content-Type %q: %q (%v)", contentType, version, err)
+			}
+		}
+		for _, contentType := range []string{"application/json", "application/json; charset=utf-8", "APPLICATION/JSON; charset=UTF-8"} {
+			if info, err := typed.GetBuildInfo(context.WithValue(ctx, headerTransport{}, contentType)); err != nil || info.Qt != "6.9.2" {
+				t.Errorf("JSON Content-Type %q: %+v (%v)", contentType, info, err)
+			}
+		}
+		for _, contentType := range []string{"text/html; charset=utf-8", "", "; charset=utf-8"} {
+			var internal InternalError
+			if _, err := typed.GetBuildInfo(context.WithValue(ctx, headerTransport{}, contentType)); !errors.As(err, &internal) {
+				t.Errorf("unsupported Content-Type %q: expected an InternalError, got %v", contentType, err)
 			}
 		}
 	})
@@ -2281,6 +2361,190 @@ func TestOffline(t *testing.T) {
 			t.Errorf("logins with basic auth or an API key: %d in total, want 5", logins)
 		}
 	})
+
+	t.Run("rejected_login", func(t *testing.T) {
+		// a fake server answering the logins as told by answer: "401" (qBittorrent ≥ 5.2 wrong credentials),
+		// "fails" (qBittorrent ≤ 5.1), "ok", "slow" (answers after 300ms) or "drop" (closes the connection)
+		var (
+			lock     sync.Mutex
+			logins   int
+			answer   string
+			sessions = map[string]bool{}
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			if !strings.HasSuffix(r.URL.Path, "/auth/login") {
+				cookie, err := r.Cookie("SID")
+				valid := err == nil && sessions[cookie.Value]
+				lock.Unlock()
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				if !valid {
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, "Forbidden")
+					return
+				}
+				_, _ = io.WriteString(w, "v5.3.1")
+				return
+			}
+			logins++
+			sid, mode := fmt.Sprintf("sid%d", logins), answer
+			if mode == "ok" {
+				sessions[sid] = true
+			}
+			lock.Unlock()
+			switch mode {
+			case "401":
+				w.WriteHeader(http.StatusUnauthorized)
+			case "fails":
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Fails.")
+			case "slow":
+				time.Sleep(300 * time.Millisecond)
+				w.WriteHeader(http.StatusUnauthorized)
+			case "drop":
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			default:
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: sid, Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+			}
+		}))
+		defer server.Close()
+		serverURL, _ := url.Parse(server.URL)
+		ctx := context.Background()
+		setAnswer := func(mode string) {
+			lock.Lock()
+			defer lock.Unlock()
+			answer = mode
+		}
+		loginRequests := func() int {
+			lock.Lock()
+			defer lock.Unlock()
+			return logins
+		}
+		expireSessions := func() {
+			lock.Lock()
+			defer lock.Unlock()
+			clear(sessions)
+		}
+		isRejection := func(err error, mode string) bool {
+			if mode == "401" {
+				return isHTTPStatus(err, http.StatusUnauthorized)
+			}
+			return err != nil && strings.Contains(err.Error(), "Fails.")
+		}
+
+		for _, mode := range []string{"401", "fails"} {
+			setAnswer(mode)
+			before := loginRequests()
+			c, err := New(serverURL, PasswordAuth("admin", "wrong"))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			// concurrent requests needing a login: a single login request, its rejection shared
+			var (
+				wg    sync.WaitGroup
+				start = make(chan struct{})
+				errs  = make(chan error, 32)
+			)
+			for range 32 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					_, err := c.GetApplicationVersion(ctx)
+					errs <- err
+				}()
+			}
+			close(start)
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				if err == nil || !strings.Contains(err.Error(), "auto login failed") || !isRejection(err, mode) {
+					t.Errorf("%s: concurrent request with rejected credentials: %v", mode, err)
+				}
+			}
+			if sent := loginRequests() - before; sent != 1 {
+				t.Errorf("%s: %d login requests for the concurrent requests, want 1", mode, sent)
+			}
+			// the later requests fail with the rejection, without any login request
+			for range 3 {
+				if _, err = c.GetApplicationVersion(ctx); !isRejection(err, mode) {
+					t.Errorf("%s: request after the rejection: %v", mode, err)
+				}
+			}
+			if sent := loginRequests() - before; sent != 1 {
+				t.Errorf("%s: %d login requests after the rejection, want 1", mode, sent)
+			}
+			// an explicit Login always sends a request
+			if err = c.Login(ctx); !isRejection(err, mode) {
+				t.Errorf("%s: explicit Login with rejected credentials: %v", mode, err)
+			}
+			if sent := loginRequests() - before; sent != 2 {
+				t.Errorf("%s: %d login requests after the explicit Login, want 2", mode, sent)
+			}
+			// the server now accepts the credentials: still no automatic login until a Login succeeds
+			setAnswer("ok")
+			if _, err = c.GetApplicationVersion(ctx); !isRejection(err, mode) {
+				t.Errorf("%s: request before the successful Login: %v", mode, err)
+			}
+			if err = c.Login(ctx); err != nil {
+				t.Fatalf("%s: Login: %v", mode, err)
+			}
+			if _, err = c.GetApplicationVersion(ctx); err != nil {
+				t.Errorf("%s: request after the successful Login: %v", mode, err)
+			}
+			// the automatic logins are back
+			expireSessions()
+			if _, err = c.GetApplicationVersion(ctx); err != nil {
+				t.Errorf("%s: request on an expired session after the successful Login: %v", mode, err)
+			}
+			if sent := loginRequests() - before; sent != 4 {
+				t.Errorf("%s: %d login requests in total, want 4", mode, sent)
+			}
+		}
+
+		// network and context errors are not kept: the next request logs in again
+		before := loginRequests()
+		c, err := New(serverURL, PasswordAuth("admin", "secret"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		setAnswer("drop")
+		if _, err = c.GetApplicationVersion(ctx); err == nil || !strings.Contains(err.Error(), "auto login failed") || isHTTPStatus(err, http.StatusUnauthorized) {
+			t.Errorf("login connection closed: %v", err)
+		}
+		setAnswer("slow")
+		timeoutCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		_, err = c.GetApplicationVersion(timeoutCtx)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("login past the context deadline: %v", err)
+		}
+		setAnswer("ok")
+		if _, err = c.GetApplicationVersion(ctx); err != nil {
+			t.Errorf("request after the network and context errors: %v", err)
+		}
+		if sent := loginRequests() - before; sent != 3 {
+			t.Errorf("%d login requests after the network and context errors, want 3", sent)
+		}
+	})
+}
+
+// headerTransport sets the request header named header to the string value of the request context under the
+// key headerTransport{} (lets a fake server answer as each test case needs).
+type headerTransport struct {
+	header string
+}
+
+func (ht headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if value, ok := req.Context().Value(headerTransport{}).(string); ok {
+		req = req.Clone(req.Context())
+		req.Header.Set(ht.header, value)
+	}
+	return http.DefaultTransport.RoundTrip(req)
 }
 
 // wireTypes are the exported types the server sends (decoded from its JSON) with the library JSON encoding.

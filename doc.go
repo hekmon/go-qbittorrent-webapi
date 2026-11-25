@@ -59,6 +59,6 @@ The endpoints follow the qBittorrent WebUI API documentation:
 https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0). The endpoints and keys it does
 not document come from the qBittorrent sources and their WebAPI changelog. The changes between versions of this
 library, with a migration guide from v1, are listed in CHANGELOG.md:
-https://github.com/hekmon/go-qbittorrent-webapi/blob/master/CHANGELOG.md
+https://github.com/hekmon/go-qbittorrent-webapi/blob/v2.0.0/CHANGELOG.md
 */
 package qbtapi

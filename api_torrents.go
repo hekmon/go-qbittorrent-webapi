@@ -261,7 +261,7 @@ func (c *Client) GetTorrentList(ctx context.Context, filters *TorrentListFilters
 		preparedFilters = filters.getLowLevelRepr()
 	}
 	// build request
-	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces (category and tag names)
+	// POST: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces (category and tag names)
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "info", preparedFilters, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -2082,7 +2082,7 @@ type CategoryDownloadPath struct {
 // validate rejects a Path the server would not use (Enabled nil or false).
 func (cdp CategoryDownloadPath) validate() (err error) {
 	if cdp.Path != "" && (cdp.Enabled == nil || !*cdp.Enabled) {
-		err = fmt.Errorf("Path %q requires Enabled to be true (the server ignores it otherwise)", cdp.Path)
+		err = fmt.Errorf("download path %q requires Enabled to be true (the server ignores it otherwise)", cdp.Path)
 	}
 	return
 }
@@ -2176,7 +2176,7 @@ func (c *Client) categoryRequest(ctx context.Context, methodName, name string, o
 }
 
 // CreateCategory creates a new category. options can be nil.
-// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#create-category
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-new-category
 func (c *Client) CreateCategory(ctx context.Context, name string, options *CategoryOptions) (err error) {
 	err = c.categoryRequest(ctx, "createCategory", name, options)
 	return
@@ -3024,7 +3024,7 @@ func (c *Client) SaveTorrentMetadata(ctx context.Context, source string) (torren
 		err = fmt.Errorf("source cannot be empty")
 		return
 	}
-	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	// POST: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "saveMetadata", map[string]string{
 		"source": escapeURLInvalidCharacters(strings.TrimSpace(source)),
 	}, nil)
@@ -3098,7 +3098,8 @@ func (c *Client) DownloadTorrentFileByPath(ctx context.Context, hash string, fil
 
 // downloadTorrentFile is the shared implementation of DownloadTorrentFile and DownloadTorrentFileByPath.
 func (c *Client) downloadTorrentFile(ctx context.Context, hash string, file string) (content io.ReadCloser, err error) {
-	req, err := c.requestBuild(ctx, "GET", torrentsAPIName, "downloadFile", map[string]string{
+	// POST: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces (file names)
+	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "downloadFile", map[string]string{
 		"hash": hash,
 		"file": file,
 	}, nil)
@@ -3228,7 +3229,7 @@ func (options AddNewTorrentsOptions) validate() (err error) {
 		}
 	}
 	if options.Downloader != nil && *options.Downloader == "" {
-		err = fmt.Errorf("Downloader cannot be empty (leave it nil to use the built-in downloader)")
+		err = fmt.Errorf("an empty Downloader is not valid (leave it nil to use the built-in downloader)")
 		return
 	}
 	if options.SSLParameters != nil {
