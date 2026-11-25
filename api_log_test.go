@@ -108,8 +108,8 @@ func TestLogDomain(t *testing.T) {
 		if err := c.BanPeers(ctx, []string{blockedIP + ":6881"}); err != nil {
 			t.Fatalf("BanPeers: %v", err)
 		}
-		if _, err := c.AddPeers(ctx, []string{hash}, []string{blockedIP + ":6881"}); err != nil {
-			t.Fatalf("AddPeers: %v", err)
+		if _, err := c.AddTorrentPeers(ctx, []string{hash}, []string{blockedIP + ":6881"}); err != nil {
+			t.Fatalf("AddTorrentPeers: %v", err)
 		}
 		var found *PeerLogEntry
 		deadline := time.Now().Add(10 * time.Second)
@@ -129,7 +129,7 @@ func TestLogDomain(t *testing.T) {
 			}
 		}
 		if found == nil {
-			t.Skipf("no peer log entry for the blocked peer %s (the server did not report the block)", blockedIP)
+			t.Fatalf("no peer log entry for the blocked peer %s (the server did not report the block)", blockedIP)
 		}
 		t.Logf("peer log entry: %+v", *found)
 		if !found.Blocked || found.Reason == "" || found.Timestamp.IsZero() || time.Since(found.Timestamp) > time.Minute {

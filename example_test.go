@@ -63,29 +63,22 @@ func Example() {
 	}
 	fmt.Printf("qBittorrent build info: %+v\n", buildInfos)
 
-	// App prefs
+	// App prefs (only the fields set are sent: the others keep their value)
 	appPrefs, err := client.GetApplicationPreferences(context.TODO())
 	if err != nil {
 		panic(err)
 	}
-	fmt.Printf("qBittorrent application preferences:\n%s\n\n", appPrefs)
-	prefs := qbtapi.ApplicationPreferences{
-		AlternativeWebuiEnabled: qbtapi.Bool(true),
-	}
-	fmt.Println(prefs)
-	err = client.SetApplicationPreferences(context.TODO(), prefs)
+	fmt.Printf("default save path: %s, queueing: %t\n", *appPrefs.SavePath, *appPrefs.QueueingEnabled)
+	err = client.SetApplicationPreferences(context.TODO(), qbtapi.ApplicationPreferences{
+		QueueingEnabled: qbtapi.Bool(true),
+	})
 	if err != nil {
 		panic(err)
 	}
 	fmt.Println("Prefs set.")
-	appPrefs, err = client.GetApplicationPreferences(context.TODO())
-	if err != nil {
-		panic(err)
-	}
-	fmt.Printf("qBittorrent new application preferences:\n%s\n\n", appPrefs)
 
 	// Torrents listing
-	torrents, err := client.GetTorrentList(context.TODO(), &qbtapi.ListFilters{
+	torrents, err := client.GetTorrentList(context.TODO(), &qbtapi.TorrentListFilters{
 		State: qbtapi.FilterStateActive.Ptr(),
 	})
 	if err != nil {
@@ -97,7 +90,7 @@ func Example() {
 	}
 
 	// Add torrents
-	files, err := qbtapi.ReadTorrentsFiles([]string{"/mnt/d/Downloads/ubuntu-25.04-desktop-amd64.iso.torrent"})
+	files, err := qbtapi.ReadTorrentFiles([]string{"/mnt/d/Downloads/ubuntu-25.04-desktop-amd64.iso.torrent"})
 	if err != nil {
 		panic(err)
 	}
@@ -105,19 +98,21 @@ func Example() {
 	if err != nil {
 		panic(err)
 	}
+	const exampleTag = "qbtapi-example" // marks the torrents added here
 	result, err := client.AddNewTorrents(context.TODO(), files, []*url.URL{trURL}, &qbtapi.AddNewTorrentsOptions{
 		Stopped:       qbtapi.Bool(true),
 		ContentLayout: qbtapi.ContentLayoutSubfolder.Ptr(),
+		Tags:          []string{exampleTag},
 	})
 	if err != nil {
 		panic(err)
 	}
 	// the summary is only filled by qBittorrent >= 5.2 (older servers stay at zero values)
 	fmt.Printf("torrents added: %d added, %d pending, %d failed\n", result.SuccessCount, result.PendingCount, result.FailureCount)
-	time.Sleep(3 * time.Second)
+	time.Sleep(3 * time.Second) // the torrent added by URL is downloaded asynchronously
 
-	// List all torrents for deletion
-	torrents, err = client.GetTorrentList(context.TODO(), nil)
+	// Delete the torrents added above (and only them), with their files
+	torrents, err = client.GetTorrentList(context.TODO(), &qbtapi.TorrentListFilters{Tag: qbtapi.String(exampleTag)})
 	if err != nil {
 		panic(err)
 	}
@@ -125,7 +120,12 @@ func Example() {
 	for index, torrent := range torrents {
 		hashes[index] = torrent.Hash
 	}
-	if err = client.DeleteTorrents(context.TODO(), hashes, true); err != nil {
+	if len(hashes) > 0 {
+		if err = client.DeleteTorrents(context.TODO(), hashes, true); err != nil {
+			panic(err)
+		}
+	}
+	if err = client.DeleteTags(context.TODO(), []string{exampleTag}); err != nil {
 		panic(err)
 	}
 	fmt.Printf("Deleted %d torrents\n", len(hashes))
@@ -172,11 +172,12 @@ func Example_shareLimits() {
 	ctx, client := exampleClient()
 	hash := "8c212779b4abde7c6bc608063a0d008b7e40ce32"
 
-	limits := qbtapi.GlobalShareLimits
-	limits.RatioLimit = 2
-	limits.SeedingTimeLimit = 48 * time.Hour
-	limits.InactiveSeedingTimeLimit = qbtapi.NoSeedingTimeLimit
-	limits.Action = qbtapi.ShareLimitActionStop // qBittorrent >= 5.2
+	limits := qbtapi.ShareLimits{
+		RatioLimit:               qbtapi.Float64(2),
+		SeedingTimeLimit:         qbtapi.Duration(48 * time.Hour),
+		InactiveSeedingTimeLimit: qbtapi.Duration(qbtapi.NoSeedingTimeLimit),
+		Action:                   qbtapi.ShareLimitActionStop.Ptr(), // qBittorrent >= 5.2
+	}
 	if err := client.SetTorrentShareLimits(ctx, []string{hash}, limits); err != nil {
 		panic(err)
 	}
@@ -193,7 +194,7 @@ func Example_incrementalSync() {
 			panic(err)
 		}
 		for hash := range delta.Torrents {
-			torrent := state.Torrents[hash] // complete, merged TorrentInfos
+			torrent := state.Torrents[hash] // complete, merged TorrentInfo
 			fmt.Printf("%s: %s %.1f%% %v\n", torrent.Name, torrent.State, torrent.Progress*100, torrent.DownloadSpeed)
 		}
 		for _, hash := range delta.TorrentsRemoved {

@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -156,6 +160,7 @@ func compareWireMaps(t *testing.T, label string, encoded, sent map[string]any) {
 		got, found := encoded[key]
 		switch {
 		case !found && want == nil:
+		case want == nil && got == "" && (key == "country" || key == "country_code"): // null: cleared (encoded empty)
 		case !found:
 			t.Errorf("%s: key %q not encoded back (server sent %v)", label, key, want)
 		case key == "magnet_uri":
@@ -191,7 +196,7 @@ func fillNonZero(t *testing.T, value reflect.Value) {
 		case time.Duration:
 			field.Set(reflect.ValueOf(time.Duration(i+1) * time.Minute))
 		case Speed:
-			field.Set(reflect.ValueOf(GetSpeedFromBytes(1024 * (i + 1))))
+			field.Set(reflect.ValueOf(SpeedFromBytes(int64(1024 * (i + 1)))))
 		case cunits.Bits:
 			field.Set(reflect.ValueOf(cunits.ImportInBytes(float64(1024 * (i + 1)))))
 		case *url.URL:
@@ -199,6 +204,8 @@ func fillNonZero(t *testing.T, value reflect.Value) {
 			field.Set(reflect.ValueOf(magnet))
 		case *bool:
 			field.Set(reflect.ValueOf(Bool(true)))
+		case CategoryDownloadPath:
+			field.Set(reflect.ValueOf(CategoryDownloadPath{Enabled: Bool(true), Path: fmt.Sprintf("/inc%d", i)}))
 		case []string:
 			field.Set(reflect.ValueOf([]string{fmt.Sprintf("a%d", i), fmt.Sprintf("b%d", i)}))
 		case []TorrentContent:
@@ -226,7 +233,7 @@ func fillNonZero(t *testing.T, value reflect.Value) {
 
 func TestOffline(t *testing.T) {
 	t.Run("torrent_list_real_payload", func(t *testing.T) {
-		var list []TorrentInfos
+		var list []TorrentInfo
 		if err := json.Unmarshal([]byte(offlineTorrentListPayload), &list); err != nil {
 			t.Fatalf("decoding torrent list: %v", err)
 		}
@@ -293,7 +300,7 @@ func TestOffline(t *testing.T) {
 		if _, hasLegacy := raw[0]["is_private"]; hasLegacy {
 			t.Error("encoded torrent infos should not contain is_private")
 		}
-		var back []TorrentInfos
+		var back []TorrentInfo
 		if err = json.Unmarshal(data, &back); err != nil {
 			t.Fatalf("decoding encoded list: %v", err)
 		}
@@ -305,7 +312,7 @@ func TestOffline(t *testing.T) {
 	})
 
 	t.Run("torrent_info_531_new_keys", func(t *testing.T) {
-		var ti TorrentInfos
+		var ti TorrentInfo
 		if err := json.Unmarshal([]byte(offlineTorrentInfo531Payload), &ti); err != nil {
 			t.Fatalf("decoding torrent infos: %v", err)
 		}
@@ -340,39 +347,39 @@ func TestOffline(t *testing.T) {
 	t.Run("torrent_info_sentinels", func(t *testing.T) {
 		for _, tc := range []struct {
 			payload string
-			check   func(ti TorrentInfos) bool
+			check   func(ti TorrentInfo) bool
 		}{
-			{`{"completion_on":-1,"seen_complete":-1,"creation_date":-1}`, func(ti TorrentInfos) bool {
+			{`{"completion_on":-1,"seen_complete":-1,"creation_date":-1}`, func(ti TorrentInfo) bool {
 				return ti.CompletionOn.IsZero() && ti.SeenComplete.IsZero() && ti.CreationDate.IsZero()
 			}},
-			{`{"completion_on":0,"seen_complete":0,"last_activity":0}`, func(ti TorrentInfos) bool {
+			{`{"completion_on":0,"seen_complete":0,"last_activity":0}`, func(ti TorrentInfo) bool {
 				return ti.CompletionOn.IsZero() && ti.SeenComplete.IsZero() && ti.LastActivity.IsZero()
 			}},
-			{`{"completion_on":1700000000}`, func(ti TorrentInfos) bool { return ti.CompletionOn.Equal(time.Unix(1700000000, 0)) }},
-			{`{"size":-1,"total_size":-1,"piece_size":-1,"amount_left":-1}`, func(ti TorrentInfos) bool {
+			{`{"completion_on":1700000000}`, func(ti TorrentInfo) bool { return ti.CompletionOn.Equal(time.Unix(1700000000, 0)) }},
+			{`{"size":-1,"total_size":-1,"piece_size":-1,"amount_left":-1}`, func(ti TorrentInfo) bool {
 				return ti.Size == 0 && ti.TotalSize == 0 && ti.PieceSize == 0 && ti.AmountLeft == 0
 			}},
-			{`{"dl_limit":0,"up_limit":0}`, func(ti TorrentInfos) bool {
-				return ti.DownloadSpeedLimit.Unlimited() && ti.UploadSpeedLimit.Unlimited()
+			{`{"dl_limit":0,"up_limit":0}`, func(ti TorrentInfo) bool {
+				return ti.DownloadSpeedLimit.IsUnlimited() && ti.UploadSpeedLimit.IsUnlimited()
 			}},
-			{`{"dl_limit":-1,"up_limit":-1}`, func(ti TorrentInfos) bool {
-				return ti.DownloadSpeedLimit.Unlimited() && ti.UploadSpeedLimit.Unlimited()
+			{`{"dl_limit":-1,"up_limit":-1}`, func(ti TorrentInfo) bool {
+				return ti.DownloadSpeedLimit.IsUnlimited() && ti.UploadSpeedLimit.IsUnlimited()
 			}},
-			{`{"dl_limit":1024}`, func(ti TorrentInfos) bool {
-				return !ti.DownloadSpeedLimit.Unlimited() && ti.DownloadSpeedLimit.Bytes() == 1024
+			{`{"dl_limit":1024}`, func(ti TorrentInfo) bool {
+				return !ti.DownloadSpeedLimit.IsUnlimited() && ti.DownloadSpeedLimit.Bytes() == 1024
 			}},
-			{`{"dlspeed":0,"upspeed":-1}`, func(ti TorrentInfos) bool {
-				return !ti.DownloadSpeed.Unlimited() && ti.DownloadSpeed.Bytes() == 0 && !ti.UploadSpeed.Unlimited() && ti.UploadSpeed.Bytes() == 0
+			{`{"dlspeed":0,"upspeed":-1}`, func(ti TorrentInfo) bool {
+				return !ti.DownloadSpeed.IsUnlimited() && ti.DownloadSpeed.Bytes() == 0 && !ti.UploadSpeed.IsUnlimited() && ti.UploadSpeed.Bytes() == 0
 			}},
-			{`{"eta":8640000}`, func(ti TorrentInfos) bool { return ti.ETA == InfiniteETA }},
-			{`{"ratio_limit":-1,"seeding_time_limit":-1,"inactive_seeding_time_limit":-1}`, func(ti TorrentInfos) bool {
+			{`{"eta":8640000}`, func(ti TorrentInfo) bool { return ti.ETA == InfiniteETA }},
+			{`{"ratio_limit":-1,"seeding_time_limit":-1,"inactive_seeding_time_limit":-1}`, func(ti TorrentInfo) bool {
 				return ti.RatioLimit == NoRatioLimit && ti.SeedingTimeLimit == NoSeedingTimeLimit && ti.InactiveSeedingTimeLimit == NoSeedingTimeLimit
 			}},
-			{`{"ratio_limit":-2,"seeding_time_limit":-2,"inactive_seeding_time_limit":-2}`, func(ti TorrentInfos) bool {
+			{`{"ratio_limit":-2,"seeding_time_limit":-2,"inactive_seeding_time_limit":-2}`, func(ti TorrentInfo) bool {
 				return ti.RatioLimit == GlobalRatioLimit && ti.SeedingTimeLimit == GlobalSeedingTimeLimit && ti.InactiveSeedingTimeLimit == GlobalSeedingTimeLimit
 			}},
 		} {
-			var ti TorrentInfos
+			var ti TorrentInfo
 			if err := json.Unmarshal([]byte(tc.payload), &ti); err != nil {
 				t.Fatalf("decoding %s: %v", tc.payload, err)
 			}
@@ -381,16 +388,16 @@ func TestOffline(t *testing.T) {
 			}
 		}
 		// zero values are encoded as the server sends them
-		raw := encodedKeys(t, TorrentInfos{})
+		raw := encodedKeys(t, TorrentInfo{})
 		for key, want := range map[string]float64{
 			"completion_on": -1, "seen_complete": -1, "creation_date": -1, "added_on": -1,
 			"dl_limit": 0, "up_limit": 0, "dlspeed": 0, "size": 0, "total_size": 0,
 		} {
 			if got, _ := raw[key].(float64); got != want {
-				t.Errorf("zero TorrentInfos: encoded %s = %v, want %v", key, raw[key], want)
+				t.Errorf("zero TorrentInfo: encoded %s = %v, want %v", key, raw[key], want)
 			}
 		}
-		raw = encodedKeys(t, TorrentInfos{DownloadSpeedLimit: UnlimitedSpeedLimit, UploadSpeedLimit: GetSpeedFromBytes(2048)})
+		raw = encodedKeys(t, TorrentInfo{DownloadSpeedLimit: UnlimitedSpeedLimit(), UploadSpeedLimit: SpeedFromBytes(2048)})
 		if raw["dl_limit"] != float64(0) || raw["up_limit"] != float64(2048) {
 			t.Errorf("speed limits encoding: dl_limit=%v up_limit=%v", raw["dl_limit"], raw["up_limit"])
 		}
@@ -409,12 +416,12 @@ func TestOffline(t *testing.T) {
 			{`{"isPrivate":true}`, true},
 			{`{}`, false},
 		} {
-			var ti TorrentInfos
+			var ti TorrentInfo
 			if err := json.Unmarshal([]byte(tc.payload), &ti); err != nil {
-				t.Fatalf("decoding %s as TorrentInfos: %v", tc.payload, err)
+				t.Fatalf("decoding %s as TorrentInfo: %v", tc.payload, err)
 			}
 			if ti.Private != tc.want {
-				t.Errorf("TorrentInfos %s: got %v, want %v", tc.payload, ti.Private, tc.want)
+				t.Errorf("TorrentInfo %s: got %v, want %v", tc.payload, ti.Private, tc.want)
 			}
 			var tgp TorrentGenericProperties
 			if err := json.Unmarshal([]byte(tc.payload), &tgp); err != nil {
@@ -434,7 +441,7 @@ func TestOffline(t *testing.T) {
 		if props.Private {
 			t.Error("private: got true, want false")
 		}
-		if props.SavePath != "/downloads" || props.NbConnectionsLimit != 100 {
+		if props.SavePath != "/downloads" || props.ConnectionsLimit != 100 {
 			t.Errorf("unexpected properties: %+v", props)
 		}
 		// sentinels of a magnet without metadata
@@ -444,11 +451,11 @@ func TestOffline(t *testing.T) {
 		if props.PieceSize != 0 || props.TotalSize != 0 || props.PiecesNum != -1 {
 			t.Errorf("metadata-less sizes: piece_size=%v total_size=%v pieces_num=%d", props.PieceSize, props.TotalSize, props.PiecesNum)
 		}
-		if !props.DownloadLimit.Unlimited() || !props.UploadLimit.Unlimited() {
+		if !props.DownloadLimit.IsUnlimited() || !props.UploadLimit.IsUnlimited() {
 			t.Errorf("limits of -1 should be unlimited: %v / %v", props.DownloadLimit, props.UploadLimit)
 		}
-		if props.DownloadSpeedAvg.Unlimited() || props.DownloadSpeedAvg.Bytes() != 0 || props.UploadSpeedAvg.Unlimited() || props.UploadSpeedAvg.Bytes() != 0 {
-			t.Errorf("average speeds of -1 should be 0, not unlimited: %v / %v", props.DownloadSpeedAvg, props.UploadSpeedAvg)
+		if props.DownloadSpeedAverage.IsUnlimited() || props.DownloadSpeedAverage.Bytes() != 0 || props.UploadSpeedAverage.IsUnlimited() || props.UploadSpeedAverage.Bytes() != 0 {
+			t.Errorf("average speeds of -1 should be 0, not unlimited: %v / %v", props.DownloadSpeedAverage, props.UploadSpeedAverage)
 		}
 		if props.ETA != InfiniteETA {
 			t.Errorf("ETA: got %v", props.ETA)
@@ -472,7 +479,7 @@ func TestOffline(t *testing.T) {
 		if err := json.Unmarshal([]byte(offlinePropertiesPayload), &props); err != nil {
 			t.Fatalf("decoding properties: %v", err)
 		}
-		if props.DownloadLimit.Unlimited() || props.DownloadLimit.Bytes() != 1048576 || !props.UploadLimit.Unlimited() ||
+		if props.DownloadLimit.IsUnlimited() || props.DownloadLimit.Bytes() != 1048576 || !props.UploadLimit.IsUnlimited() ||
 			props.PieceSize.Bytes() != 131072 || props.TotalSize.Bytes() != 129302391 || props.CreationDate != time.Unix(1490916637, 0) || !props.HasMetadata {
 			t.Errorf("unexpected properties: %+v", props)
 		}
@@ -641,15 +648,16 @@ func TestOffline(t *testing.T) {
 	})
 
 	t.Run("share_limits", func(t *testing.T) {
-		params := GlobalShareLimits.getLowLevelRepr()
+		// the zero value follows the global limits for every field
+		params := ShareLimits{}.getLowLevelRepr()
 		for key, want := range map[string]string{
 			"ratioLimit": "-2", "seedingTimeLimit": "-2", "inactiveSeedingTimeLimit": "-2", "shareLimitAction": "Default", "shareLimitsMode": "Default",
 		} {
 			if params[key] != want {
-				t.Errorf("GlobalShareLimits %s: got %q, want %q", key, params[key], want)
+				t.Errorf("ShareLimits{} %s: got %q, want %q", key, params[key], want)
 			}
 		}
-		params = ShareLimits{RatioLimit: 1.5, SeedingTimeLimit: 90 * time.Minute, InactiveSeedingTimeLimit: NoSeedingTimeLimit}.getLowLevelRepr()
+		params = ShareLimits{RatioLimit: Float64(1.5), SeedingTimeLimit: Duration(90 * time.Minute), InactiveSeedingTimeLimit: Duration(NoSeedingTimeLimit)}.getLowLevelRepr()
 		for key, want := range map[string]string{
 			"ratioLimit": "1.5", "seedingTimeLimit": "90", "inactiveSeedingTimeLimit": "-1", "shareLimitAction": "Default", "shareLimitsMode": "Default",
 		} {
@@ -658,16 +666,22 @@ func TestOffline(t *testing.T) {
 			}
 		}
 		for _, invalid := range []ShareLimits{
-			{RatioLimit: -3},
-			{SeedingTimeLimit: -3 * time.Minute},
-			{InactiveSeedingTimeLimit: -90 * time.Second},
+			{RatioLimit: Float64(-3)},
+			{SeedingTimeLimit: Duration(-3 * time.Minute)},
+			{InactiveSeedingTimeLimit: Duration(-90 * time.Second)},
 		} {
 			if err := invalid.validate(); err == nil {
 				t.Errorf("%+v: expected a validation error", invalid)
 			}
 		}
-		if err := GlobalShareLimits.validate(); err != nil {
-			t.Errorf("GlobalShareLimits: %v", err)
+		if err := (ShareLimits{}).validate(); err != nil {
+			t.Errorf("ShareLimits{}: %v", err)
+		}
+		// TorrentInfo.ShareLimits: the action and mode only when the server sends them
+		limits := TorrentInfo{RatioLimit: 2, SeedingTimeLimit: GlobalSeedingTimeLimit, InactiveSeedingTimeLimit: NoSeedingTimeLimit, ShareLimitAction: ShareLimitActionStop}.ShareLimits()
+		if *limits.RatioLimit != 2 || *limits.SeedingTimeLimit != GlobalSeedingTimeLimit || *limits.InactiveSeedingTimeLimit != NoSeedingTimeLimit ||
+			*limits.Action != ShareLimitActionStop || limits.Mode != nil {
+			t.Errorf("TorrentInfo.ShareLimits: %+v", limits)
 		}
 	})
 
@@ -680,13 +694,13 @@ func TestOffline(t *testing.T) {
 			t.Fatalf("decoding v5.0.0 categories: %v", err)
 		}
 		for version, cats := range map[string]map[string]Category{"5.3.1": cats531, "5.0.0": cats500} {
-			if a := cats["capA"]; a.SavePath != "/downloads/a" || a.DownloadPathEnabled == nil || !*a.DownloadPathEnabled || a.DownloadPath != "/downloads/a_inc" {
+			if a := cats["capA"]; a.SavePath != "/downloads/a" || !reflect.DeepEqual(a.DownloadPath, CategoryDownloadPath{Enabled: Bool(true), Path: "/downloads/a_inc"}) {
 				t.Errorf("%s capA: %+v", version, a)
 			}
-			if b := cats["capB"]; b.DownloadPathEnabled == nil || *b.DownloadPathEnabled || b.DownloadPath != "" {
+			if b := cats["capB"]; !reflect.DeepEqual(b.DownloadPath, CategoryDownloadPath{Enabled: Bool(false)}) {
 				t.Errorf("%s capB: %+v", version, b)
 			}
-			if c := cats["capC"]; c.DownloadPathEnabled != nil || c.RatioLimit != GlobalRatioLimit || c.SeedingTimeLimit != GlobalSeedingTimeLimit || c.InactiveSeedingTimeLimit != GlobalSeedingTimeLimit {
+			if c := cats["capC"]; c.DownloadPath != (CategoryDownloadPath{}) || c.RatioLimit != GlobalRatioLimit || c.SeedingTimeLimit != GlobalSeedingTimeLimit || c.InactiveSeedingTimeLimit != GlobalSeedingTimeLimit {
 				t.Errorf("%s capC: %+v", version, c)
 			}
 		}
@@ -711,12 +725,29 @@ func TestOffline(t *testing.T) {
 			}
 		}
 		// options translation
-		params := CategoryOptions{SavePath: String("/a"), DownloadPathEnabled: Bool(false), SeedingTimeLimit: Duration(2 * time.Hour), ShareLimitsMode: ShareLimitsModeMatchAny.Ptr()}.getLowLevelRepr()
+		params := CategoryOptions{SavePath: String("/a"), DownloadPath: &CategoryDownloadPath{Enabled: Bool(false)}, SeedingTimeLimit: Duration(2 * time.Hour), ShareLimitsMode: ShareLimitsModeMatchAny.Ptr()}.getLowLevelRepr()
 		if len(params) != 4 || params["savePath"] != "/a" || params["downloadPathEnabled"] != "false" || params["seedingTimeLimit"] != "120" || params["shareLimitsMode"] != "MatchAny" {
 			t.Errorf("category options: %v", params)
 		}
-		if err := (CategoryOptions{DownloadPath: String("/a")}).validate(); err == nil {
-			t.Error("DownloadPath without DownloadPathEnabled: expected a validation error")
+		// the three download path states: global (an empty downloadPathEnabled), disabled, enabled with its path
+		for _, test := range []struct {
+			downloadPath *CategoryDownloadPath
+			want         map[string]string
+		}{
+			{nil, map[string]string{}},
+			{&CategoryDownloadPath{}, map[string]string{"downloadPathEnabled": ""}},
+			{&CategoryDownloadPath{Enabled: Bool(false)}, map[string]string{"downloadPathEnabled": "false"}},
+			{&CategoryDownloadPath{Enabled: Bool(true), Path: "/inc"}, map[string]string{"downloadPathEnabled": "true", "downloadPath": "/inc"}},
+			{&CategoryDownloadPath{Enabled: Bool(true)}, map[string]string{"downloadPathEnabled": "true", "downloadPath": ""}},
+		} {
+			if params := (CategoryOptions{DownloadPath: test.downloadPath}).getLowLevelRepr(); !reflect.DeepEqual(params, test.want) {
+				t.Errorf("download path %+v: got %v, want %v", test.downloadPath, params, test.want)
+			}
+		}
+		for _, invalid := range []CategoryDownloadPath{{Path: "/a"}, {Enabled: Bool(false), Path: "/a"}} {
+			if err := (CategoryOptions{DownloadPath: &invalid}).validate(); err == nil {
+				t.Errorf("download path %+v: expected a validation error", invalid)
+			}
 		}
 	})
 
@@ -731,15 +762,70 @@ func TestOffline(t *testing.T) {
 		if raw := encodedKeys(t, contents[0]); raw["size"] != float64(129241752) || raw["priority"] != float64(7) {
 			t.Errorf("encoded content: %v", raw)
 		}
-		if FilePriorityHigh.String() != "high" || FilePriority(3).String() != "3" {
+		if FilePriorityHigh.String() != "high" || FilePriority(3).String() != "Unknown (3)" {
 			t.Errorf("FilePriority.String(): %q %q", FilePriorityHigh.String(), FilePriority(3).String())
 		}
-		var peers map[string]AddPeersResult
+		var peers map[string]AddTorrentPeersResult
 		if err := json.Unmarshal([]byte(`{"08ada5a7a6183aae1e09d831df6748d566095a10":{"added":1,"failed":1}}`), &peers); err != nil {
 			t.Fatalf("decoding add peers result: %v", err)
 		}
-		if peers["08ada5a7a6183aae1e09d831df6748d566095a10"] != (AddPeersResult{Added: 1, Failed: 1}) {
+		if peers["08ada5a7a6183aae1e09d831df6748d566095a10"] != (AddTorrentPeersResult{Added: 1, Failed: 1}) {
 			t.Errorf("add peers result: %+v", peers)
+		}
+	})
+
+	t.Run("speeds_enums_and_piece_states", func(t *testing.T) {
+		// Speed: SpeedFromBytes is the reverse of ToBytes, negative values are "no limit", 0 a zero Speed
+		for _, bytes := range []int64{-1, 0, 1, 1024, 3 << 30} {
+			if got := SpeedFromBytes(bytes).ToBytes(); got != bytes {
+				t.Errorf("SpeedFromBytes(%d).ToBytes() = %d", bytes, got)
+			}
+		}
+		if !SpeedFromBytes(-2).IsUnlimited() || SpeedFromBytes(0).IsUnlimited() || SpeedFromBytes(0) != (Speed{}) || UnlimitedSpeedLimit().String() != "unlimited" {
+			t.Errorf("speed sentinels: %v %v %v", SpeedFromBytes(-2), SpeedFromBytes(0), UnlimitedSpeedLimit())
+		}
+		// setters: no limit (UnlimitedSpeedLimit or a zero Speed, or less than 1 byte/s) is -1, above int32 refused
+		for limit, want := range map[Speed]string{
+			UnlimitedSpeedLimit(): "-1", {}: "-1", {cunits.Speed{Bits: 4}}: "-1", SpeedFromBytes(1): "1", SpeedFromBytes(maxSpeedLimitBytes): "2147483647",
+		} {
+			if got, err := speedLimitParameter(limit); err != nil || got != want {
+				t.Errorf("speedLimitParameter(%v) = %q, %v; want %q", limit, got, err, want)
+			}
+		}
+		if _, err := speedLimitParameter(SpeedFromBytes(maxSpeedLimitBytes + 1)); err == nil {
+			t.Error("speedLimitParameter above the server maximum: expected an error")
+		}
+		tooFast := SpeedFromBytes(1 << 31)
+		if err := (AddNewTorrentsOptions{UploadLimit: &tooFast}).validate(); err == nil {
+			t.Error("AddNewTorrentsOptions.UploadLimit above the server maximum: expected a validation error")
+		}
+		// piece states
+		var states []PieceState
+		if err := json.Unmarshal([]byte(`[0,0,2,1,0,0,2,1]`), &states); err != nil {
+			t.Fatalf("decoding piece states: %v", err)
+		}
+		if want := []PieceState{PieceStateNotDownloaded, PieceStateNotDownloaded, PieceStateDownloaded, PieceStateDownloading,
+			PieceStateNotDownloaded, PieceStateNotDownloaded, PieceStateDownloaded, PieceStateDownloading}; !slices.Equal(states, want) {
+			t.Errorf("piece states: %v", states)
+		}
+		if encoded, _ := json.Marshal(states); string(encoded) != `[0,0,2,1,0,0,2,1]` {
+			t.Errorf("piece states encoded as %s", encoded)
+		}
+		// every numeric enum renders known values by name and unknown ones the same way
+		for value, want := range map[fmt.Stringer]string{
+			PieceStateDownloading: "downloading", PieceState(3): "Unknown (3)",
+			TorrentTrackerWorking: "working", TorrentTrackerStatus(9): "Unknown (9)",
+			FilePriorityNormal: "normal", FilePriority(-1): "Unknown (-1)",
+			LogMessageTypeWarning: "warning", LogMessageType(16): "Unknown (16)",
+			TorrentFileAutoDeleteMode(7): "Unknown (7)", SchedulerDays(10): "Unknown (10)", EncryptionPreferred: "Prefer encryption",
+			EncryptionMode(3): "Unknown (3)", DynDNSServiceNoIP: "Use NoIP", DynDNSService(-2): "Unknown (-2)",
+			MaxRatioActionRemove: "Remove torrent", MaxRatioAction(4): "Unknown (4)", BitTorrentProtocolUTP: "μTP",
+			BitTorrentProtocol(3): "Unknown (3)", UploadChokingAlgorithm(3): "Unknown (3)", UploadSlotsBehavior(2): "Unknown (2)",
+			UTPTCPMixedMode(2): "Unknown (2)", DiskIOType(5): "Unknown (5)", DiskIOReadMode(2): "Unknown (2)", DiskIOWriteMode(3): "Unknown (3)",
+		} {
+			if got := value.String(); got != want {
+				t.Errorf("%T(%v).String() = %q, want %q", value, value, got, want)
+			}
 		}
 	})
 
@@ -778,7 +864,7 @@ func TestOffline(t *testing.T) {
 			t.Fatalf("decoding full update: %v", err)
 		}
 		delta, found := full.Torrents["08ada5a7a6183aae1e09d831df6748d566095a10"]
-		if !found || *delta.Name != "Sintel" || *delta.SeedingTimeLimit != GlobalSeedingTimeLimit || delta.MagnetURI == nil || !delta.DownloadSpeedLimit.Unlimited() {
+		if !found || *delta.Name != "Sintel" || *delta.SeedingTimeLimit != GlobalSeedingTimeLimit || delta.MagnetURI == nil || !delta.DownloadSpeedLimit.IsUnlimited() {
 			t.Errorf("unexpected full update torrent: %+v", delta)
 		}
 		var partial MainDataDelta
@@ -857,7 +943,7 @@ func TestOffline(t *testing.T) {
 			torrent := state.Torrents[hash]
 			switch step {
 			case 1: // category created
-				if cat := state.Categories["capcat"]; cat.Name != "capcat" || cat.SavePath != "/downloads/capcat" || cat.DownloadPathEnabled != nil || cat.RatioLimit != GlobalRatioLimit {
+				if cat := state.Categories["capcat"]; cat.Name != "capcat" || cat.SavePath != "/downloads/capcat" || cat.DownloadPath != (CategoryDownloadPath{}) || cat.RatioLimit != GlobalRatioLimit {
 					t.Errorf("created category: %+v", cat)
 				}
 			case 2: // torrent added
@@ -968,9 +1054,9 @@ func TestOffline(t *testing.T) {
 			}
 		}
 		// a delta switching back to the global setting resets an enabled download path
-		category := Category{Name: "c", DownloadPathEnabled: Bool(true), DownloadPath: "/inc"}
+		category := Category{Name: "c", DownloadPath: CategoryDownloadPath{Enabled: Bool(true), Path: "/inc"}}
 		CategoryDelta{DownloadPath: &CategoryDownloadPath{}}.ApplyTo(&category)
-		if category.DownloadPathEnabled != nil || category.DownloadPath != "" {
+		if category.DownloadPath != (CategoryDownloadPath{}) {
 			t.Errorf("download path not reset: %+v", category)
 		}
 		var presence struct {
@@ -987,11 +1073,11 @@ func TestOffline(t *testing.T) {
 			skip        []string // full fields with a different representation in the delta
 			deltaFields int      // expected number of delta fields (-1: the delta is shared with a bigger type)
 		}{
-			{reflect.TypeOf(TorrentInfos{}), reflect.TypeOf(TorrentInfosDelta{}), nil, reflect.TypeOf(TorrentInfos{}).NumField()},
+			{reflect.TypeOf(TorrentInfo{}), reflect.TypeOf(TorrentInfoDelta{}), nil, reflect.TypeOf(TorrentInfo{}).NumField()},
 			{reflect.TypeOf(ServerState{}), reflect.TypeOf(ServerStateDelta{}), nil, reflect.TypeOf(ServerState{}).NumField()},
 			{reflect.TypeOf(GlobalTransferInfo{}), reflect.TypeOf(ServerStateDelta{}), nil, -1},
 			{reflect.TypeOf(TorrentPeer{}), reflect.TypeOf(TorrentPeerDelta{}), nil, reflect.TypeOf(TorrentPeer{}).NumField()},
-			{reflect.TypeOf(Category{}), reflect.TypeOf(CategoryDelta{}), []string{"DownloadPathEnabled", "DownloadPath"}, reflect.TypeOf(Category{}).NumField() - 1},
+			{reflect.TypeOf(Category{}), reflect.TypeOf(CategoryDelta{}), nil, reflect.TypeOf(Category{}).NumField()},
 		} {
 			for i := 0; i < tc.full.NumField(); i++ {
 				field := tc.full.Field(i)
@@ -1012,12 +1098,12 @@ func TestOffline(t *testing.T) {
 			}
 		}
 		// ApplyTo copies every field: a full value goes through its delta unchanged
-		var torrent TorrentInfos
+		var torrent TorrentInfo
 		fillNonZero(t, reflect.ValueOf(&torrent).Elem())
-		var copied TorrentInfos
+		var copied TorrentInfo
 		torrent.delta().ApplyTo(&copied)
 		if !reflect.DeepEqual(copied, torrent) {
-			t.Errorf("TorrentInfos through its delta:\n got %+v\nwant %+v", copied, torrent)
+			t.Errorf("TorrentInfo through its delta:\n got %+v\nwant %+v", copied, torrent)
 		}
 		var serverState ServerState
 		fillNonZero(t, reflect.ValueOf(&serverState).Elem())
@@ -1045,12 +1131,12 @@ func TestOffline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encoding torrent: %v", err)
 		}
-		var back TorrentInfos
+		var back TorrentInfo
 		if err = json.Unmarshal(data, &back); err != nil {
 			t.Fatalf("decoding torrent: %v", err)
 		}
 		if diffs := diffTorrentInfos(back, torrent); len(diffs) != 0 || !reflect.DeepEqual(back, torrent) {
-			t.Errorf("TorrentInfos JSON round trip: differing fields %v\n got %+v\nwant %+v", diffs, back, torrent)
+			t.Errorf("TorrentInfo JSON round trip: differing fields %v\n got %+v\nwant %+v", diffs, back, torrent)
 		}
 	})
 
@@ -1061,7 +1147,7 @@ func TestOffline(t *testing.T) {
 			t.Fatalf("decoding server state: %v", err)
 		}
 		if state.ConnectionStatus != ConnectionStatusFirewalled || state.DownloadSpeed.Bytes() != 269444 || state.DownloadedSession.Bytes() != 5928449 ||
-			!state.DownloadSpeedLimit.Unlimited() || state.UploadSpeedLimit.Bytes() != 102400 || state.FreeSpaceOnDisk.Bytes() != 15407394816 ||
+			!state.DownloadSpeedLimit.IsUnlimited() || state.UploadSpeedLimit.Bytes() != 102400 || state.FreeSpaceOnDisk.Bytes() != 15407394816 ||
 			state.GlobalRatio != 1.37 || state.ReadCacheHits != 12.5 || state.RefreshInterval != 1500*time.Millisecond ||
 			state.AverageTimeQueue != 46*time.Microsecond || state.RequestLatency != 1234*time.Microsecond || state.TotalBuffersSize.Bytes() != 2146304 ||
 			state.QueuedTrackerAnnounces != 3 || state.LastExternalAddressV4 != "203.0.113.7" || state.AllTimeUploaded.Bytes() != 12040 {
@@ -1090,7 +1176,7 @@ func TestOffline(t *testing.T) {
 		if err := json.Unmarshal([]byte(transferPayload), &info); err != nil {
 			t.Fatalf("decoding transfer info: %v", err)
 		}
-		if info.ConnectionStatus != ConnectionStatusFirewalled || info.DHTNodes != 83 || !info.DownloadSpeedLimit.Unlimited() || !info.UploadSpeedLimit.Unlimited() || info.LastExternalAddressV4 != "203.0.113.7" {
+		if info.ConnectionStatus != ConnectionStatusFirewalled || info.DHTNodes != 83 || !info.DownloadSpeedLimit.IsUnlimited() || !info.UploadSpeedLimit.IsUnlimited() || info.LastExternalAddressV4 != "203.0.113.7" {
 			t.Errorf("unexpected transfer info: %+v", info)
 		}
 		var sentTransfer map[string]any
@@ -1105,7 +1191,7 @@ func TestOffline(t *testing.T) {
 		if err := json.Unmarshal([]byte(payload), &prefs); err != nil {
 			t.Fatalf("decoding preferences: %v", err)
 		}
-		if *prefs.ProxyType != ProxyTypeSOCKS5 || *prefs.MaxRatioAct != MaxRatioActRemoveWithContent || *prefs.DynDNSService != DynDNSNone ||
+		if *prefs.ProxyType != ProxyTypeSOCKS5 || *prefs.MaxRatioAct != MaxRatioActionRemoveWithContent || *prefs.DynDNSService != DynDNSServiceNone ||
 			*prefs.TorrentContentLayout != ContentLayoutNoSubfolder || *prefs.TorrentStopCondition != StopConditionMetadataReceived ||
 			*prefs.ShareLimitsMode != ShareLimitsModeMatchAll || *prefs.MailNotificationEncryptionType != SMTPEncryptionSTARTTLS ||
 			*prefs.ResumeDataStorageType != ResumeDataStorageSQLite || *prefs.TorrentContentRemoveOption != TorrentContentRemoveMoveToTrash ||
@@ -1120,9 +1206,9 @@ func TestOffline(t *testing.T) {
 			t.Errorf("preferences not encoded back as sent:\n got %v\nwant %v", encoded, sent)
 		}
 		for value, want := range map[fmt.Stringer]string{
-			MaxRatioActEnableSuperSeeding: "Enable super seeding for torrent", DynDNSNone: "None", TorrentFileAutoDeleteIfAdded: "If added",
+			MaxRatioActionEnableSuperSeeding: "Enable super seeding for torrent", DynDNSServiceNone: "None", TorrentFileAutoDeleteIfAdded: "If added",
 			DiskIOTypeMMap: "Memory mapped files", DiskIOReadModeEnableOSCache: "Enable OS cache", DiskIOWriteModeDisableOSCache: "Disable OS cache",
-			LogMessageTypeCritical: "critical", LogMessageType(3): "3",
+			LogMessageTypeCritical: "critical", LogMessageType(3): "Unknown (3)",
 		} {
 			if value.String() != want {
 				t.Errorf("%T(%v).String() = %q, want %q", value, value, value.String(), want)
@@ -1178,7 +1264,7 @@ func TestOffline(t *testing.T) {
 			if err := json.Unmarshal([]byte(rulePayload), &rule); err != nil {
 				t.Fatalf("%s: decoding rule: %v", version, err)
 			}
-			if rule.TorrentParams == nil || rule.TorrentParams.DownloadLimit == nil || !rule.TorrentParams.DownloadLimit.Unlimited() ||
+			if rule.TorrentParams == nil || rule.TorrentParams.DownloadLimit == nil || !rule.TorrentParams.DownloadLimit.IsUnlimited() ||
 				*rule.TorrentParams.InactiveSeedingTimeLimit != GlobalSeedingTimeLimit || rule.TorrentParams.Tags == nil {
 				t.Errorf("%s: unexpected rule: %+v / %+v", version, rule, rule.TorrentParams)
 			}
@@ -1214,7 +1300,7 @@ func TestOffline(t *testing.T) {
 		}
 		first, second := decoded.Results[0], decoded.Results[1]
 		if decoded.Status != SearchJobStatusStopped || first.FileSize.Bytes() != 1048576 || !first.PubDate.Equal(time.Unix(1700000000, 0)) || first.EngineName != "p2dummy" ||
-			second.FileSize != 0 || !second.PubDate.IsZero() || second.NbSeeders != -1 {
+			second.FileSize != 0 || !second.PubDate.IsZero() || second.NumSeeders != -1 {
 			t.Errorf("unexpected search results: %+v", decoded)
 		}
 		raw := encodedKeys(t, decoded)
@@ -1250,19 +1336,19 @@ func TestOffline(t *testing.T) {
 	t.Run("marshal_value_receivers", func(t *testing.T) {
 		u, _ := url.Parse("udp://tracker.example.org:1337/announce")
 		// values (not pointers) must use the custom encoding
-		ti := TorrentInfos{AddedOn: time.Unix(1700000000, 0), MagnetURI: u, SeedingTimeLimit: time.Hour}
+		ti := TorrentInfo{AddedOn: time.Unix(1700000000, 0), MagnetURI: u, SeedingTimeLimit: time.Hour}
 		tgp := TorrentGenericProperties{AdditionDate: time.Unix(1700000000, 0), TimeElapsed: time.Minute}
 		tt := TorrentTracker{URL: u.String(), Status: TorrentTrackerWorking, NextAnnounce: time.Unix(1700000000, 0)}
 		tw := TorrentWebSeed{URL: u}
-		content := TorrentContent{Size: GetSpeedFromBytes(2048).Bits, PieceRange: []int{0, 1}}
-		cat := Category{Name: "c", DownloadPathEnabled: Bool(true), DownloadPath: "/inc", SeedingTimeLimit: time.Hour}
+		content := TorrentContent{Size: SpeedFromBytes(2048).Bits, PieceRange: []int{0, 1}}
+		cat := Category{Name: "c", DownloadPath: CategoryDownloadPath{Enabled: Bool(true), Path: "/inc"}, SeedingTimeLimit: time.Hour}
 		for name, tc := range map[string]struct {
 			value any
 			want  string
 		}{
-			"TorrentInfos":             {ti, `"seeding_time_limit":60`},
-			"TorrentInfos magnet":      {ti, `"magnet_uri":"udp://tracker.example.org:1337/announce"`},
-			"TorrentInfos added_on":    {ti, `"added_on":1700000000`},
+			"TorrentInfo":              {ti, `"seeding_time_limit":60`},
+			"TorrentInfo magnet":       {ti, `"magnet_uri":"udp://tracker.example.org:1337/announce"`},
+			"TorrentInfo added_on":     {ti, `"added_on":1700000000`},
 			"TorrentGenericProperties": {tgp, `"time_elapsed":60`},
 			"TorrentTracker":           {tt, `"next_announce":1700000000`},
 			"TorrentWebSeed":           {tw, `"url":"udp://tracker.example.org:1337/announce"`},
@@ -1280,7 +1366,7 @@ func TestOffline(t *testing.T) {
 		}
 		// zero values (nil URLs) must not panic and must encode URLs as empty strings
 		for name, value := range map[string]any{
-			"TorrentInfos":             TorrentInfos{},
+			"TorrentInfo":              TorrentInfo{},
 			"TorrentGenericProperties": TorrentGenericProperties{},
 			"TorrentTracker":           TorrentTracker{},
 			"TorrentWebSeed":           TorrentWebSeed{},
@@ -1295,8 +1381,348 @@ func TestOffline(t *testing.T) {
 			}
 		}
 	})
+	t.Run("url_double_decoding", func(t *testing.T) {
+		// what the server gets: the form value split on "|", then QUrl::fromPercentEncoding(url.toLatin1())
+		samples := []string{
+			"http://t.example.com/announce?pk=a%2Bb", "http://t.example.com/my%20file", "http://t.example.com/x%2Fy",
+			"http://t.example.com/a+b", "http://t.example.com/café€", "http://t.example.com/a?x=1|2",
+			"http://t.example.com/a?x=%25zz", "udp://tracker.example.org:1337/announce",
+		}
+		for _, sample := range samples {
+			escaped := escapeURLForDoubleDecoding(sample)
+			if parts := strings.Split(escaped, "|"); len(parts) != 1 || serverSecondDecoding(parts[0]) != sample {
+				t.Errorf("escapeURLForDoubleDecoding(%q) = %q: the server would get %q", sample, escaped, serverSecondDecoding(escaped))
+			}
+			// the IRI escaping only touches the characters a URI cannot contain, "%" stays
+			iri := escapeURLInvalidCharacters(sample)
+			if strings.ContainsAny(iri, " |é") || strings.Count(iri, "%") < strings.Count(sample, "%") {
+				t.Errorf("escapeURLInvalidCharacters(%q) = %q", sample, iri)
+			}
+		}
+		if got := escapeURLInvalidCharacters("http://h/café x|y%2B"); got != "http://h/caf%C3%A9%20x%7Cy%2B" {
+			t.Errorf("escapeURLInvalidCharacters: %q", got)
+		}
+
+		// the requests: what each method sends for the URLs
+		var (
+			lock     sync.Mutex
+			requests []url.Values
+			paths    []string
+			methods  []string
+			trackers = `[]`
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parsing form: %v", err)
+			}
+			lock.Lock()
+			requests = append(requests, r.Form)
+			paths = append(paths, strings.TrimPrefix(r.URL.Path, "/api/v2/"))
+			methods = append(methods, r.Method)
+			body := trackers
+			lock.Unlock()
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/torrents/trackers"):
+				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+				_, _ = io.WriteString(w, body)
+			case strings.HasSuffix(r.URL.Path, "/torrentcreator/addTask"):
+				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+				_, _ = io.WriteString(w, `{"taskID":"t1"}`)
+			case strings.HasSuffix(r.URL.Path, "/torrents/fetchMetadata"):
+				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+				_, _ = io.WriteString(w, `{}`)
+			case strings.HasSuffix(r.URL.Path, "/torrents/saveMetadata"):
+				w.Header().Set(contentTypeHeader, "application/x-bittorrent")
+				_, _ = io.WriteString(w, "d4:infodee")
+			default:
+				w.WriteHeader(http.StatusNoContent)
+			}
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		reset := func(trackerList string) {
+			lock.Lock()
+			defer lock.Unlock()
+			requests, paths, methods, trackers = nil, nil, nil, trackerList
+		}
+		hash := "0123456789abcdef0123456789abcdef01234567"
+		special, plain, piped := "http://t.example.com/a%2Bb/café", "http://t.example.com/plain", "http://t.example.com/a?x=1|2"
+
+		// removeTrackers: escaped; for a single torrent, the URLs still there are sent again as is (qBittorrent < 5.0.4)
+		reset(fmt.Sprintf(`[{"url":%q,"tier":0},{"url":%q,"tier":0}]`, special, piped))
+		if err = c.RemoveTorrentTrackers(ctx, []string{hash}, []string{special, plain, piped}); err != nil {
+			t.Fatalf("RemoveTorrentTrackers: %v", err)
+		}
+		wantEscaped := escapeURLForDoubleDecoding(special) + "|" + plain + "|" + escapeURLForDoubleDecoding(piped)
+		if len(requests) != 3 || paths[1] != "torrents/trackers" || requests[0].Get("urls") != wantEscaped || requests[2].Get("urls") != special {
+			t.Errorf("RemoveTorrentTrackers (server not decoding): %v %v", paths, requests)
+		}
+		reset(`[]`) // a server decoding them removed them all at once
+		if err = c.RemoveTorrentTrackers(ctx, []string{hash}, []string{special, plain}); err != nil || len(requests) != 2 {
+			t.Errorf("RemoveTorrentTrackers (server decoding): err %v, requests %v %v", err, paths, requests)
+		}
+		reset(`[]`) // several torrents need qBittorrent ≥ 5.2, which decodes them: a single request
+		if err = c.RemoveTorrentTrackers(ctx, []string{AllTorrents}, []string{special}); err != nil || len(requests) != 1 {
+			t.Errorf("RemoveTorrentTrackers (all torrents): err %v, requests %v %v", err, paths, requests)
+		}
+		// reannounce and web seeds: escaped
+		reset(`[]`)
+		if err = c.ReannounceTorrents(ctx, []string{hash}, []string{special, piped}); err != nil ||
+			requests[0].Get("urls") != escapeURLForDoubleDecoding(special)+"|"+escapeURLForDoubleDecoding(piped) {
+			t.Errorf("ReannounceTorrents: err %v, requests %v", err, requests)
+		}
+		seed, _ := url.Parse("http://ws.example.com/my%20file/a%2Bb?q=café")
+		reset(`[]`)
+		if err = c.AddTorrentWebSeeds(ctx, hash, []*url.URL{seed, seed}); err != nil ||
+			serverSecondDecoding(requests[0].Get("urls")) != seed.String()+"|"+seed.String() {
+			t.Errorf("AddTorrentWebSeeds: err %v, requests %v", err, requests)
+		}
+		reset(`[]`)
+		if err = c.EditTorrentWebSeed(ctx, hash, seed, seed); err != nil || serverSecondDecoding(requests[0].Get("origUrl")) != seed.String() ||
+			serverSecondDecoding(requests[0].Get("newUrl")) != seed.String() {
+			t.Errorf("EditTorrentWebSeed: err %v, requests %v", err, requests)
+		}
+		if pipeSeed, _ := url.Parse("http://ws.example.com/p?a=1|2"); c.AddTorrentWebSeeds(ctx, hash, []*url.URL{pipeSeed}) == nil {
+			t.Error("AddTorrentWebSeeds with a raw |: expected an error")
+		}
+		// torrent creator and metadata source: the URI invalid characters only ("|" included)
+		reset(`[]`)
+		if _, err = c.AddTorrentCreatorTask(ctx, TorrentCreatorTaskOptions{SourcePath: "/src", Trackers: [][]string{{special}, {piped}},
+			URLSeeds: []string{"http://ws.example.com/café x"}}); err != nil {
+			t.Fatalf("AddTorrentCreatorTask: %v", err)
+		}
+		if requests[0].Get("trackers") != "http://t.example.com/a%2Bb/caf%C3%A9||http://t.example.com/a?x=1%7C2" ||
+			requests[0].Get("urlSeeds") != "http://ws.example.com/caf%C3%A9%20x" {
+			t.Errorf("AddTorrentCreatorTask: %v", requests[0])
+		}
+		reset(`[]`)
+		magnet := " magnet:?xt=urn:btih:" + hash + "&dn=café %2B&tr=udp%3A%2F%2Ft "
+		if _, err = c.FetchTorrentMetadata(ctx, magnet, ""); err != nil {
+			t.Fatalf("FetchTorrentMetadata: %v", err)
+		}
+		if _, err = c.SaveTorrentMetadata(ctx, magnet); err != nil {
+			t.Fatalf("SaveTorrentMetadata: %v", err)
+		}
+		wantSource := "magnet:?xt=urn:btih:" + hash + "&dn=caf%C3%A9%20%2B&tr=udp%3A%2F%2Ft"
+		if requests[0].Get("source") != wantSource || requests[1].Get("source") != wantSource || methods[1] != http.MethodPost {
+			t.Errorf("metadata source: %v %v", methods, requests)
+		}
+
+		// the reads taking free text are POST requests: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+		reset(`[]`)
+		_, _ = c.GetTorrentList(ctx, &TorrentListFilters{Category: String("c+d"), Tag: String("t+u")})
+		_, _ = c.GetFreeSpaceAtPath(ctx, "/a+b")
+		_, _ = c.GetDirectoryContent(ctx, "/a+b", "")
+		_, _ = c.GetDirectoryContentWithMetadata(ctx, "/a+b", "")
+		_, _ = c.GetNetworkInterfaceAddresses(ctx, "a+b")
+		_, _ = c.LoadClientData(ctx, []string{"a+b"})
+		_, _ = c.GetRSSArticlesMatchingRule(ctx, "a+b")
+		for index, method := range methods {
+			if method != http.MethodPost || !strings.Contains(fmt.Sprint(requests[index]), "+") {
+				t.Errorf("%s: sent with %s, form %v", paths[index], method, requests[index])
+			}
+		}
+		if len(methods) != 7 {
+			t.Errorf("free text reads: %d requests, want 7 (%v)", len(methods), paths)
+		}
+		// an empty, non nil, hash filter matches no torrent: no request (the server would list every torrent)
+		reset(`[]`)
+		if list, err := c.GetTorrentList(ctx, &TorrentListFilters{Hashes: []string{}}); err != nil || list == nil || len(list) != 0 || len(requests) != 0 {
+			t.Errorf("GetTorrentList with an empty hash filter: %v, %v, %d requests", list, err, len(requests))
+		}
+	})
+
+	t.Run("login_origin", func(t *testing.T) {
+		for raw, want := range map[string]string{
+			"http://127.0.0.1:8080":              "http://127.0.0.1:8080",
+			"http://[::1]:8080/qbt/":             "http://[::1]:8080",
+			"https://[2001:db8::1]":              "https://[2001:db8::1]",
+			"http://[fe80::1%25en0]:8080":        "http://[fe80::1]:8080",
+			"https://qbt.example.com/":           "https://qbt.example.com",
+			"http://user:secret@example.com:81/": "http://example.com:81",
+		} {
+			endpoint, err := url.Parse(raw)
+			if err != nil {
+				t.Fatalf("parsing %s: %v", raw, err)
+			}
+			if got := loginOrigin(endpoint); got != want {
+				t.Errorf("loginOrigin(%s) = %s, want %s", raw, got, want)
+			}
+		}
+		// the Origin the server compares with the Host header: an IPv6 endpoint logs in
+		listener, err := net.Listen("tcp", "[::1]:0")
+		if err != nil {
+			t.Skipf("no IPv6 loopback on this host: %v", err)
+		}
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/auth/login") {
+				if origin, _ := url.Parse(r.Header.Get(originHeader)); origin == nil || origin.Host != r.Host {
+					w.WriteHeader(http.StatusUnauthorized) // what the CSRF protection answers
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "s", Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+				return
+			}
+			if cookie, err := r.Cookie("SID"); err != nil || cookie.Value != "s" {
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "Forbidden")
+				return
+			}
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			_, _ = io.WriteString(w, "v5.3.1")
+		}))
+		server.Listener = listener
+		server.Start()
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "secret"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if version, err := c.GetApplicationVersion(context.Background()); err != nil || version != "v5.3.1" {
+			t.Errorf("IPv6 endpoint %s: %q, %v", server.URL, version, err)
+		}
+	})
+
+	t.Run("read_torrents_files_duplicates", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, name := range []string{"a/x.torrent", "b/x.torrent", "b/y.torrent"} {
+			path := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(name), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if content, err := ReadTorrentFiles([]string{filepath.Join(dir, "a/x.torrent"), filepath.Join(dir, "b/y.torrent")}); err != nil ||
+			len(content) != 2 || string(content["x.torrent"]) != "a/x.torrent" {
+			t.Errorf("ReadTorrentFiles: %v, %v", content, err)
+		}
+		if content, err := ReadTorrentFiles([]string{filepath.Join(dir, "a/x.torrent"), filepath.Join(dir, "b/x.torrent")}); err == nil || content != nil {
+			t.Errorf("ReadTorrentFiles with two x.torrent: expected an error, got %v", content)
+		}
+	})
+
+	t.Run("peers_country_null", func(t *testing.T) {
+		// qBittorrent ≥ 5.3 sends null countries once country resolution is turned off: they must be cleared
+		state := TorrentPeers{Hash: "h"}
+		for step, tc := range []struct {
+			payload      string
+			country, cc  string
+			showFlags    bool
+			wantedClient string
+		}{
+			{`{"full_update":true,"rid":1,"show_flags":true,"peers":{"p:1":{"client":"c","country":"France","country_code":"fr"}}}`, "France", "fr", true, "c"},
+			{`{"rid":2,"peers":{"p:1":{"client":"d"}}}`, "France", "fr", true, "d"},
+			{`{"rid":3,"show_flags":false,"peers":{"p:1":{"country":null,"country_code":null}}}`, "", "", false, "d"},
+			{`{"rid":4,"peers":{"p:1":{"client":"e"}}}`, "", "", false, "e"},
+		} {
+			var delta TorrentPeersDelta
+			if err := json.Unmarshal([]byte(tc.payload), &delta); err != nil {
+				t.Fatalf("step %d: %v", step, err)
+			}
+			state.Apply(delta)
+			peer := state.Peers["p:1"]
+			if peer.Country != tc.country || peer.CountryCode != tc.cc || state.ShowFlags != tc.showFlags || peer.Client != tc.wantedClient {
+				t.Errorf("step %d: state %+v, peer %+v", step, state, peer)
+			}
+		}
+		// qBittorrent ≤ 5.1 stops sending the country keys instead: show_flags false clears them too
+		old := TorrentPeers{Hash: "h"}
+		for _, payload := range []string{`{"full_update":true,"rid":1,"show_flags":true,"peers":{"p:1":{"client":"c","country":"France","country_code":"fr"}}}`,
+			`{"rid":2,"show_flags":false}`} {
+			var oldDelta TorrentPeersDelta
+			if err := json.Unmarshal([]byte(payload), &oldDelta); err != nil {
+				t.Fatalf("decoding %s: %v", payload, err)
+			}
+			old.Apply(oldDelta)
+		}
+		if peer := old.Peers["p:1"]; peer.Country != "" || peer.CountryCode != "" || peer.Client != "c" || old.ShowFlags {
+			t.Errorf("show_flags false (keys absent): %+v", old)
+		}
+		var delta TorrentPeerDelta
+		if err := json.Unmarshal([]byte(`{"country":null}`), &delta); err != nil || delta.Country == nil || *delta.Country != "" || delta.CountryCode != nil {
+			t.Errorf("null country: %+v, %v", delta, err)
+		}
+		if err := json.Unmarshal([]byte(`{"country":1}`), &delta); err == nil {
+			t.Error("numeric country: expected an error")
+		}
+	})
+
+	t.Run("preferences_redaction", func(t *testing.T) {
+		secrets := []string{"webui-pa55", "qbt_apikey123", "proxy-pa55", "mail-pa55", "dyndns-pa55"}
+		prefs := ApplicationPreferences{
+			WebUIPassword: String(secrets[0]), WebUIAPIKey: String(secrets[1]), ProxyPassword: String(secrets[2]),
+			MailNotificationPassword: String(secrets[3]), DynDNSPassword: String(secrets[4]),
+			ProxyUsername: String("proxy-user"), SavePath: String("/downloads"),
+		}
+		for _, format := range []string{"%v", "%+v", "%#v", "%s"} {
+			for _, value := range []any{prefs, &prefs} {
+				printed := fmt.Sprintf(format, value)
+				for _, secret := range secrets {
+					if strings.Contains(printed, secret) {
+						t.Errorf("%s of %T reveals %q: %s", format, value, secret, printed)
+					}
+				}
+				if strings.Count(printed, preferencesRedactedValue) != len(secrets) || !strings.Contains(printed, "proxy-user") || !strings.Contains(printed, "/downloads") {
+					t.Errorf("%s of %T: %s", format, value, printed)
+				}
+			}
+		}
+		// an empty credential is printed as is, the encoding itself is untouched
+		if printed := (ApplicationPreferences{WebUIAPIKey: String("")}).String(); strings.Contains(printed, preferencesRedactedValue) {
+			t.Errorf("empty API key: %s", printed)
+		}
+		if raw := encodedKeys(t, prefs); raw["proxy_password"] != secrets[2] {
+			t.Errorf("encoding: %v", raw)
+		}
+	})
+
+	t.Run("new_nil_http_client", func(t *testing.T) {
+		endpoint, _ := url.Parse("http://127.0.0.1:8080")
+		if c, err := New(endpoint, NoAuth(), WithHTTPClient(nil)); err == nil || c != nil {
+			t.Errorf("New with a nil HTTP client: %v, %v", c, err)
+		}
+	})
+
+	t.Run("wire_round_trip", func(t *testing.T) {
+		// Go -> wire -> Go is the identity for the zero value and a filled value of every wire type
+		for _, zero := range wireTypes {
+			decoded, encoded := wireRoundTrip(t, zero)
+			if _, isItem := zero.(RSSItem); isItem {
+				zero = RSSItem{Folder: RSSFolder{}} // the zero RSSItem is an empty folder
+			}
+			for _, difference := range wireDifferences(reflect.ValueOf(zero), reflect.ValueOf(decoded), fmt.Sprintf("%T", zero)) {
+				t.Errorf("zero value: %s (wire %s)", difference, encoded)
+			}
+			filled := reflect.New(reflect.TypeOf(zero)).Elem()
+			fillDeep(t, filled, 1, 0)
+			value := filled.Interface()
+			switch filledValue := value.(type) {
+			case DirectoryEntry: // the size is only sent for the files
+				filledValue.Type = DirectoryEntryFile
+				value = filledValue
+			case RSSItem: // a feed or a folder, not both
+				filledValue.Folder = nil
+				value = filledValue
+			}
+			decoded, encoded = wireRoundTrip(t, value)
+			for _, difference := range wireDifferences(reflect.ValueOf(value), reflect.ValueOf(decoded), fmt.Sprintf("%T", value)) {
+				t.Errorf("filled value: %s (wire %.300s)", difference, encoded)
+			}
+		}
+	})
 	t.Run("torrent_list_files_and_trackers", func(t *testing.T) {
-		var ti TorrentInfos
+		var ti TorrentInfo
 		if err := json.Unmarshal([]byte(offlineTorrentInfoDetails531Payload), &ti); err != nil {
 			t.Fatalf("decoding torrent infos: %v", err)
 		}
@@ -1336,17 +1762,17 @@ func TestOffline(t *testing.T) {
 			t.Errorf("v5.1.2 trackers not decoded: %+v", trackers)
 		}
 		// through the delta: absent keys stay nil, present ones are copied
-		var delta TorrentInfosDelta
+		var delta TorrentInfoDelta
 		if err := json.Unmarshal([]byte(`{"name":"x"}`), &delta); err != nil || delta.Files != nil || delta.Trackers != nil {
 			t.Errorf("delta without files / trackers: %+v (err: %v)", delta, err)
 		}
-		var copied TorrentInfos
+		var copied TorrentInfo
 		ti.delta().ApplyTo(&copied)
 		if !reflect.DeepEqual(copied.Files, ti.Files) || !reflect.DeepEqual(copied.Trackers, ti.Trackers) {
 			t.Errorf("files / trackers through the delta: %+v", copied)
 		}
 		// the filters
-		filters := ListFilters{Private: Bool(false), IncludeFiles: Bool(true), IncludeTrackers: Bool(true)}.getLowLevelRepr()
+		filters := TorrentListFilters{Private: Bool(false), IncludeFiles: Bool(true), IncludeTrackers: Bool(true)}.getLowLevelRepr()
 		if filters["private"] != "false" || filters["includeFiles"] != "true" || filters["includeTrackers"] != "true" || len(filters) != 3 {
 			t.Errorf("list filters: %v", filters)
 		}
@@ -1465,15 +1891,15 @@ func TestOffline(t *testing.T) {
 		}
 		// tracker edits, web seeds, paths and file selectors are validated before any request
 		for label, err := range map[string]error{
-			"tracker edit without change": c.EditTracker(ctx, "h", "u", TrackerEdit{}),
-			"tracker tier -1":             c.EditTracker(ctx, "h", "u", TrackerEdit{Tier: Int(-1)}),
+			"tracker edit without change": c.EditTorrentTracker(ctx, "h", "u", TorrentTrackerEdit{}),
+			"tracker tier -1":             c.EditTorrentTracker(ctx, "h", "u", TorrentTrackerEdit{Tier: Int(-1)}),
 			"web seed without host":       c.AddTorrentWebSeeds(ctx, "h", []*url.URL{{Scheme: "http", Path: "/a"}}),
 			"web seed scheme":             c.RemoveTorrentWebSeeds(ctx, "h", []*url.URL{magnet}),
 			"web seed separator":          c.AddTorrentWebSeeds(ctx, "h", []*url.URL{{Scheme: "http", Host: "a", RawQuery: "x=|"}}),
 			"no web seed":                 c.AddTorrentWebSeeds(ctx, "h", nil),
 			"nil web seed":                c.EditTorrentWebSeed(ctx, "h", nil, magnet),
 			"empty save path":             c.SetTorrentSavePath(ctx, []string{"h"}, ""),
-			"no tracker hash":             c.RemoveTrackers(ctx, nil, []string{"u"}),
+			"no tracker hash":             c.RemoveTorrentTrackers(ctx, nil, []string{"u"}),
 		} {
 			if err == nil {
 				t.Errorf("%s: expected an error", label)
@@ -1569,7 +1995,7 @@ func TestOffline(t *testing.T) {
 		}
 		var limits SpeedLimits
 		roundTrip(t, `{"alt_dl_limit":10240,"alt_up_limit":10240,"dl_limit":0,"up_limit":0}`, &limits)
-		if !limits.DownloadLimit.Unlimited() || !limits.UploadLimit.Unlimited() || limits.AlternativeDownloadLimit.Bytes() != 10240 {
+		if !limits.DownloadLimit.IsUnlimited() || !limits.UploadLimit.IsUnlimited() || limits.AlternativeDownloadLimit.Bytes() != 10240 {
 			t.Errorf("speed limits: %+v", limits)
 		}
 		var process ProcessInfo
@@ -1627,10 +2053,14 @@ func TestOffline(t *testing.T) {
 		if task.Status != TorrentCreatorTaskFailed || task.TimeStarted.Unix() != 1795541859 || task.Format == nil || *task.Format != TorrentFormatHybrid || task.IgnoreDotfiles == nil {
 			t.Errorf("5.3 task: %+v", task)
 		}
+		if task.Trackers != nil || old[0].Trackers != nil {
+			t.Errorf("tasks without tracker ([\"\"] on the wire): trackers %v / %v, want nil", task.Trackers, old[0].Trackers)
+		}
 		encoded, _ := json.Marshal(task)
 		var sent, got map[string]any
 		_ = json.Unmarshal([]byte(payload), &sent)
 		_ = json.Unmarshal(encoded, &got)
+		delete(sent, "trackers") // [""] (no tracker) decodes to nil, not encoded
 		if !reflect.DeepEqual(sent, got) {
 			t.Errorf("5.3 task round trip: %s", encoded)
 		}
@@ -1667,11 +2097,12 @@ func TestOffline(t *testing.T) {
 		// a fake server: cookie sessions opened by auth/login (expired on demand), Basic credentials and a
 		// rotating API key
 		var (
-			lock     sync.Mutex
-			sessions = map[string]bool{}
-			logins   int
-			apiKey   = "qbt_key0"
-			rotation int
+			lock          sync.Mutex
+			sessions      = map[string]bool{}
+			logins        int
+			apiKey        = "qbt_key0"
+			rotation      int
+			savePathCalls int
 		)
 		authenticated := func(r *http.Request) bool {
 			lock.Lock()
@@ -1700,8 +2131,20 @@ func TestOffline(t *testing.T) {
 				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
 				_, _ = io.WriteString(w, "Ok.")
 			case !authenticated(r):
+				// what qBittorrent answers to a request without a valid session (ForbiddenHTTPError())
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
 				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "Forbidden")
+			case strings.HasSuffix(r.URL.Path, "/torrents/setSavePath"):
+				// an AccessDenied API error: a 403 that a login does not fix
+				lock.Lock()
+				savePathCalls++
+				lock.Unlock()
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "Cannot write to directory")
 			case strings.HasSuffix(r.URL.Path, "/app/rotateAPIKey"):
+				time.Sleep(time.Millisecond) // widen the window between the rotation and the answer
 				lock.Lock()
 				rotation++
 				apiKey = fmt.Sprintf("qbt_key%d", rotation)
@@ -1761,6 +2204,18 @@ func TestOffline(t *testing.T) {
 			lock.Unlock()
 		}
 
+		// a 403 with a message (AccessDenied) is returned as is: no login, no replay
+		err = c.SetTorrentSavePath(ctx, []string{"0123456789abcdef0123456789abcdef01234567"}, "/")
+		var denied HTTPError
+		if !errors.As(err, &denied) || denied.StatusCode != http.StatusForbidden || denied.Message != "Cannot write to directory" {
+			t.Errorf("SetTorrentSavePath (access denied): expected the 403 HTTPError of the server, got %v", err)
+		}
+		lock.Lock()
+		if logins != 5 || savePathCalls != 1 {
+			t.Errorf("access denied 403: %d logins (want 5) and %d setSavePath requests (want 1)", logins, savePathCalls)
+		}
+		lock.Unlock()
+
 		// basic: the header on every concurrent request, no login
 		basic, err := New(serverURL, BasicAuth("admin", "secret"))
 		if err != nil {
@@ -1790,6 +2245,21 @@ func TestOffline(t *testing.T) {
 				t.Errorf("RotateAPIKey: %v", err)
 			}
 		}
+		// concurrent rotations are serialized: each one authenticates with the key of the previous one and
+		// the client ends up with the last key the server generated
+		var rotations sync.WaitGroup
+		for range 8 {
+			rotations.Add(1)
+			go func() {
+				defer rotations.Done()
+				for range 5 {
+					if _, err := keyClient.RotateAPIKey(ctx); err != nil {
+						t.Errorf("RotateAPIKey (concurrent): %v", err)
+					}
+				}
+			}()
+		}
+		rotations.Wait()
 		wg.Wait()
 		for _, err := range failures {
 			if !isHTTPStatus(err, http.StatusForbidden) {
@@ -1799,7 +2269,7 @@ func TestOffline(t *testing.T) {
 		lock.Lock()
 		serverKey := apiKey
 		lock.Unlock()
-		if keyClient.currentAPIKey() != serverKey || serverKey != "qbt_key10" {
+		if keyClient.currentAPIKey() != serverKey || serverKey != "qbt_key50" {
 			t.Errorf("client key %q, server key %q", keyClient.currentAPIKey(), serverKey)
 		}
 		if failures = hammer(keyClient, 16, 5); len(failures) != 0 {
@@ -1811,4 +2281,178 @@ func TestOffline(t *testing.T) {
 			t.Errorf("logins with basic auth or an API key: %d in total, want 5", logins)
 		}
 	})
+}
+
+// wireTypes are the exported types the server sends (decoded from its JSON) with the library JSON encoding.
+var wireTypes = []any{
+	LogEntry{}, PeerLogEntry{}, BuildInfo{}, ApplicationPreferences{}, Cookie{}, ProcessInfo{}, DirectoryEntry{},
+	NetworkInterface{}, SearchJob{}, SearchResults{}, SearchResult{}, SearchPluginCategory{}, SearchPlugin{},
+	TorrentCreatorTask{}, RSSItem{}, RSSFeed{}, RSSArticle{}, RSSAutoDownloadingRule{}, RSSTorrentParams{},
+	GlobalTransferInfo{}, SpeedLimits{}, MainDataDelta{}, ServerState{}, ServerStateDelta{}, TorrentInfoDelta{},
+	CategoryDelta{}, TorrentPeersDelta{}, TorrentPeer{}, TorrentPeerDelta{}, TorrentInfo{},
+	TorrentGenericProperties{}, TorrentTracker{}, TorrentTrackerEndpoint{}, AddNewTorrentsResult{}, TorrentWebSeed{},
+	TorrentContent{}, AddTorrentPeersResult{}, Category{}, TorrentSSLParameters{}, TorrentMetadata{}, TorrentMetadataInfo{},
+	TorrentMetadataFile{}, TorrentMetadataTracker{},
+}
+
+// fillDeep sets every exported field of value (recursively) to a non zero value that survives the wire
+// conversions (whole bytes, whole minutes, Unix seconds, ...); seed makes the values distinct. Recursive
+// types (RSS folders) are filled down to 3 nested structs.
+func fillDeep(t *testing.T, value reflect.Value, seed, depth int) {
+	t.Helper()
+	seed %= 1000
+	switch value.Interface().(type) {
+	case time.Time:
+		value.Set(reflect.ValueOf(time.Unix(int64(1700000000+seed), 0)))
+		return
+	case time.Duration:
+		value.Set(reflect.ValueOf(time.Duration(seed+1) * time.Minute))
+		return
+	case Speed:
+		value.Set(reflect.ValueOf(SpeedFromBytes(int64(1024 * (seed + 1)))))
+		return
+	case cunits.Bits:
+		value.Set(reflect.ValueOf(cunits.ImportInBytes(float64(1024 * (seed + 1)))))
+		return
+	case url.URL:
+		filled, _ := url.Parse(fmt.Sprintf("http://example.com/item%d?k=v", seed))
+		value.Set(reflect.ValueOf(*filled))
+		return
+	case netip.Addr:
+		value.Set(reflect.ValueOf(netip.AddrFrom4([4]byte{192, 0, 2, byte(seed)})))
+		return
+	}
+	switch value.Kind() {
+	case reflect.Struct:
+		if depth >= 3 {
+			return
+		}
+		for i := 0; i < value.NumField(); i++ {
+			if value.Type().Field(i).IsExported() {
+				fillDeep(t, value.Field(i), seed*31+i+1, depth+1)
+			}
+		}
+	case reflect.Pointer:
+		value.Set(reflect.New(value.Type().Elem()))
+		fillDeep(t, value.Elem(), seed, depth)
+	case reflect.Slice:
+		value.Set(reflect.MakeSlice(value.Type(), 1, 1))
+		fillDeep(t, value.Index(0), seed, depth)
+	case reflect.Map:
+		value.Set(reflect.MakeMap(value.Type()))
+		key := reflect.New(value.Type().Key()).Elem()
+		fillDeep(t, key, seed, depth)
+		element := reflect.New(value.Type().Elem()).Elem()
+		fillDeep(t, element, seed, depth)
+		value.SetMapIndex(key, element)
+	case reflect.Interface:
+		value.Set(reflect.ValueOf(fmt.Sprintf("v%d", seed)))
+	case reflect.Bool:
+		value.SetBool(true)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		value.SetInt(int64(seed%100 + 1))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		value.SetUint(uint64(seed%100 + 1))
+	case reflect.Float64, reflect.Float32:
+		value.SetFloat(float64(seed%100) + 0.5)
+	case reflect.String:
+		value.SetString(fmt.Sprintf("s%d", seed))
+	default:
+		t.Fatalf("fillDeep: unsupported %v", value.Type())
+	}
+}
+
+// wireRoundTrip encodes value, decodes it into a new value of the same type and returns the result.
+func wireRoundTrip(t *testing.T, value any) (decoded any, encoded []byte) {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("%T: encoding %+v: %v", value, value, err)
+	}
+	target := reflect.New(reflect.TypeOf(value))
+	if err = json.Unmarshal(encoded, target.Interface()); err != nil {
+		t.Fatalf("%T: decoding %s: %v", value, encoded, err)
+	}
+	decoded = target.Elem().Interface()
+	return
+}
+
+// wireDifferences lists the paths where got differs from want (deeply, unexported fields excepted). The
+// documented sentinel of the speed limits is not a difference: the server sends 0 for "unlimited", so a zero
+// limit comes back as UnlimitedSpeedLimit().
+func wireDifferences(want, got reflect.Value, path string) (differences []string) {
+	if want.Type() == reflect.TypeOf(Speed{}) {
+		if want.Interface().(Speed) == (Speed{}) && got.Interface().(Speed) == UnlimitedSpeedLimit() {
+			return
+		}
+	}
+	switch want.Kind() {
+	case reflect.Struct:
+		if want.Type() == reflect.TypeOf(time.Time{}) || want.Type() == reflect.TypeOf(netip.Addr{}) {
+			break
+		}
+		for i := 0; i < want.NumField(); i++ {
+			if want.Type().Field(i).IsExported() {
+				differences = append(differences, wireDifferences(want.Field(i), got.Field(i), path+"."+want.Type().Field(i).Name)...)
+			}
+		}
+		return
+	case reflect.Pointer:
+		if want.IsNil() != got.IsNil() {
+			return []string{fmt.Sprintf("%s: nil %v, decoded back nil %v (%v)", path, want.IsNil(), got.IsNil(), got)}
+		}
+		if want.IsNil() {
+			return
+		}
+		return wireDifferences(want.Elem(), got.Elem(), "*"+path)
+	case reflect.Slice, reflect.Map:
+		if want.IsNil() != got.IsNil() {
+			return []string{fmt.Sprintf("%s: nil %v, decoded back nil %v (%v)", path, want.IsNil(), got.IsNil(), got)}
+		}
+		if want.Len() != got.Len() {
+			return []string{fmt.Sprintf("%s: length %d, decoded back %d (%v)", path, want.Len(), got.Len(), got)}
+		}
+		if want.Kind() == reflect.Slice {
+			for i := 0; i < want.Len(); i++ {
+				differences = append(differences, wireDifferences(want.Index(i), got.Index(i), fmt.Sprintf("%s[%d]", path, i))...)
+			}
+			return
+		}
+		for _, key := range want.MapKeys() {
+			if !got.MapIndex(key).IsValid() {
+				differences = append(differences, fmt.Sprintf("%s[%v]: missing", path, key))
+				continue
+			}
+			differences = append(differences, wireDifferences(want.MapIndex(key), got.MapIndex(key), fmt.Sprintf("%s[%v]", path, key))...)
+		}
+		return
+	}
+	if !reflect.DeepEqual(want.Interface(), got.Interface()) {
+		differences = append(differences, fmt.Sprintf("%s: %v, decoded back %v", path, want.Interface(), got.Interface()))
+	}
+	return
+}
+
+// serverSecondDecoding does what the server does to each URL of a list it decodes twice:
+// QUrl::fromPercentEncoding(url.toLatin1()) (toLatin1 turns a character outside Latin-1 into "?").
+func serverSecondDecoding(value string) string {
+	latin1 := make([]byte, 0, len(value))
+	for _, r := range value {
+		if r > 0xff {
+			r = '?'
+		}
+		latin1 = append(latin1, byte(r))
+	}
+	decoded := make([]byte, 0, len(latin1))
+	for i := 0; i < len(latin1); i++ {
+		if latin1[i] == '%' && i+2 < len(latin1) {
+			if b, err := strconv.ParseUint(string(latin1[i+1:i+3]), 16, 8); err == nil {
+				decoded = append(decoded, byte(b))
+				i += 2
+				continue
+			}
+		}
+		decoded = append(decoded, latin1[i])
+	}
+	return strings.ToValidUTF8(string(decoded), "�")
 }

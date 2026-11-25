@@ -29,11 +29,11 @@ const (
 	Get main data
 */
 
-// GetMainData returns the changes since the response identified by rid (0 requests a full update).
+// GetMainDataDelta returns the changes since the response identified by rid (0 requests a full update).
 // With rid > 0 the server only sends what changed: absent keys are nil in the returned delta.
 // Use a MainData value and SyncMainData (or MainData.Apply) to maintain the merged state.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-main-data
-func (c *Client) GetMainData(ctx context.Context, rid int) (delta MainDataDelta, err error) {
+func (c *Client) GetMainDataDelta(ctx context.Context, rid int) (delta MainDataDelta, err error) {
 	req, err := c.requestBuild(ctx, "GET", syncAPIName, "maindata", map[string]string{
 		"rid": strconv.Itoa(rid),
 	}, nil)
@@ -56,7 +56,7 @@ func (c *Client) SyncMainData(ctx context.Context, state *MainData) (delta MainD
 		err = errors.New("state can not be nil")
 		return
 	}
-	if delta, err = c.GetMainData(ctx, state.RID); err != nil {
+	if delta, err = c.GetMainDataDelta(ctx, state.RID); err != nil {
 		err = fmt.Errorf("getting main data failed: %w", err)
 		return
 	}
@@ -68,14 +68,14 @@ func (c *Client) SyncMainData(ctx context.Context, state *MainData) (delta MainD
 // previous response are present: nil pointers (and nil maps or slices) mean "unchanged".
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-main-data
 type MainDataDelta struct {
-	RID               int                          `json:"rid"`                          // Response ID, to send back for the next request
-	FullUpdate        bool                         `json:"full_update,omitempty"`        // Whether the response contains all the data or partial data
-	Torrents          map[string]TorrentInfosDelta `json:"torrents,omitempty"`           // Property: torrent hash, value: same as torrent list (new torrents are complete, changed ones only carry the changed keys)
-	TorrentsRemoved   []string                     `json:"torrents_removed,omitempty"`   // List of hashes of torrents removed since last request
-	Categories        map[string]CategoryDelta     `json:"categories,omitempty"`         // Info for categories added (complete) or changed (changed keys only) since last request
-	CategoriesRemoved []string                     `json:"categories_removed,omitempty"` // List of categories removed since last request
-	Tags              []string                     `json:"tags,omitempty"`               // List of tags added since last request
-	TagsRemoved       []string                     `json:"tags_removed,omitempty"`       // List of tags removed since last request
+	RID               int                         `json:"rid"`                          // Response ID, to send back for the next request
+	FullUpdate        bool                        `json:"full_update,omitempty"`        // Whether the response contains all the data or partial data
+	Torrents          map[string]TorrentInfoDelta `json:"torrents,omitempty"`           // Property: torrent hash, value: same as torrent list (new torrents are complete, changed ones only carry the changed keys)
+	TorrentsRemoved   []string                    `json:"torrents_removed,omitempty"`   // List of hashes of torrents removed since last request
+	Categories        map[string]CategoryDelta    `json:"categories,omitempty"`         // Info for categories added (complete) or changed (changed keys only) since last request
+	CategoriesRemoved []string                    `json:"categories_removed,omitempty"` // List of categories removed since last request
+	Tags              []string                    `json:"tags,omitempty"`               // List of tags added since last request
+	TagsRemoved       []string                    `json:"tags_removed,omitempty"`       // List of tags removed since last request
 	// undocumented
 	Trackers map[string][]string `json:"trackers,omitempty"` // Property: tracker URL, value: complete list of the hashes of the torrents using it (for the trackers added or changed since last request)
 	// undocumented
@@ -86,12 +86,12 @@ type MainDataDelta struct {
 // MainData is the state maintained from successive sync/maindata responses (see SyncMainData).
 // Its zero value is ready to use: the first call gets a full update.
 type MainData struct {
-	RID         int                     // ID of the last response applied
-	Torrents    map[string]TorrentInfos // Torrents by hash (TorrentInfos.Hash is filled from the key)
-	Categories  map[string]Category     // Categories by name (Category.Name is filled from the key)
-	Tags        []string                // All the tags
-	Trackers    map[string][]string     // Hashes of the torrents using each tracker URL
-	ServerState ServerState             // Global transfer info and server metrics
+	RID         int                    // ID of the last response applied
+	Torrents    map[string]TorrentInfo // Torrents by hash (TorrentInfo.Hash is filled from the key)
+	Categories  map[string]Category    // Categories by name (Category.Name is filled from the key)
+	Tags        []string               // All the tags
+	Trackers    map[string][]string    // Hashes of the torrents using each tracker URL
+	ServerState ServerState            // Global transfer info and server metrics
 }
 
 // Apply merges a sync/maindata response into the state: a full update replaces everything, a partial
@@ -107,7 +107,7 @@ func (md *MainData) Apply(delta MainDataDelta) {
 	md.RID = delta.RID
 	// torrents
 	if md.Torrents == nil {
-		md.Torrents = make(map[string]TorrentInfos, len(delta.Torrents))
+		md.Torrents = make(map[string]TorrentInfo, len(delta.Torrents))
 	}
 	for hash, torrentDelta := range delta.Torrents {
 		torrent := md.Torrents[hash] // zero value for a new torrent (the server sends it complete)
@@ -176,8 +176,8 @@ type ServerState struct {
 	DownloadedSession  cunits.Bits      `json:"-"`                 // Data downloaded this session
 	UploadSpeed        Speed            `json:"-"`                 // Global upload rate
 	UploadedSession    cunits.Bits      `json:"-"`                 // Data uploaded this session
-	DownloadSpeedLimit Speed            `json:"-"`                 // Current download rate limit (alternative limit when enabled). UnlimitedSpeedLimit if unlimited (0 on the wire).
-	UploadSpeedLimit   Speed            `json:"-"`                 // Current upload rate limit (alternative limit when enabled). UnlimitedSpeedLimit if unlimited (0 on the wire).
+	DownloadSpeedLimit Speed            `json:"-"`                 // Current download rate limit (alternative limit when enabled). UnlimitedSpeedLimit() if unlimited (0 on the wire).
+	UploadSpeedLimit   Speed            `json:"-"`                 // Current upload rate limit (alternative limit when enabled). UnlimitedSpeedLimit() if unlimited (0 on the wire).
 	DHTNodes           int              `json:"dht_nodes"`         // DHT nodes connected to
 	ConnectionStatus   ConnectionStatus `json:"connection_status"` // Connection status
 	// undocumented
@@ -283,8 +283,8 @@ type ServerStateDelta struct {
 	DownloadedSession  *cunits.Bits      `json:"-"`                           // Data downloaded this session
 	UploadSpeed        *Speed            `json:"-"`                           // Global upload rate
 	UploadedSession    *cunits.Bits      `json:"-"`                           // Data uploaded this session
-	DownloadSpeedLimit *Speed            `json:"-"`                           // Current download rate limit. UnlimitedSpeedLimit if unlimited.
-	UploadSpeedLimit   *Speed            `json:"-"`                           // Current upload rate limit. UnlimitedSpeedLimit if unlimited.
+	DownloadSpeedLimit *Speed            `json:"-"`                           // Current download rate limit. UnlimitedSpeedLimit() if unlimited.
+	UploadSpeedLimit   *Speed            `json:"-"`                           // Current upload rate limit. UnlimitedSpeedLimit() if unlimited.
 	DHTNodes           *int              `json:"dht_nodes,omitempty"`         // DHT nodes connected to
 	ConnectionStatus   *ConnectionStatus `json:"connection_status,omitempty"` // Connection status
 	// undocumented
@@ -570,11 +570,11 @@ func (ssd ServerStateDelta) ApplyTo(state *ServerState) {
 	Torrent delta
 */
 
-// TorrentInfosDelta is a partial TorrentInfos as sent by sync/maindata: nil fields were not sent
+// TorrentInfoDelta is a partial TorrentInfo as sent by sync/maindata: nil fields were not sent
 // (unchanged). Its JSON decoding is the only place where the torrent wire values are converted
-// (TorrentInfos decodes through it), so both share the same units and sentinel rules (see TorrentInfos).
+// (TorrentInfo decodes through it), so both share the same units and sentinel rules (see TorrentInfo).
 // The server never sends `hash` in sync/maindata: the hash is the key of MainDataDelta.Torrents.
-type TorrentInfosDelta struct {
+type TorrentInfoDelta struct {
 	AddedOn                  *time.Time        `json:"-"`                                  // Time when the torrent was added to the client
 	AmountLeft               *cunits.Bits      `json:"-"`                                  // Amount of data left to download
 	AutoTMM                  *bool             `json:"auto_tmm,omitempty"`                 // Whether this torrent is managed by Automatic Torrent Management
@@ -589,13 +589,13 @@ type TorrentInfosDelta struct {
 	CreatedBy                *string           `json:"created_by,omitempty"`               // Torrent creator (qBittorrent ≥ 5.2)
 	CreationDate             *time.Time        `json:"-"`                                  // Torrent creation date (qBittorrent ≥ 5.2)
 	DownloadPath             *string           `json:"download_path,omitempty"`            // Path where this torrent's data is stored while incomplete
-	DownloadSpeedLimit       *Speed            `json:"-"`                                  // Torrent download speed limit. UnlimitedSpeedLimit if unlimited.
+	DownloadSpeedLimit       *Speed            `json:"-"`                                  // Torrent download speed limit. UnlimitedSpeedLimit() if unlimited.
 	DownloadSpeed            *Speed            `json:"-"`                                  // Torrent download speed
 	Downloaded               *cunits.Bits      `json:"-"`                                  // Amount of data downloaded
 	DownloadedSession        *cunits.Bits      `json:"-"`                                  // Amount of data downloaded this session
 	ETA                      *time.Duration    `json:"-"`                                  // Torrent ETA. InfiniteETA if the torrent will never complete.
 	Files                    *[]TorrentContent `json:"files,omitempty"`                    // Torrent content (torrent list with includeFiles only, never sent by sync/maindata)
-	FirstLastPiecePrio       *bool             `json:"f_l_piece_prio,omitempty"`           // True if first last piece are prioritized
+	FirstLastPiecePriority   *bool             `json:"f_l_piece_prio,omitempty"`           // True if first last piece are prioritized
 	ForceStart               *bool             `json:"force_start,omitempty"`              // True if force start is enabled for this torrent
 	HasMetadata              *bool             `json:"has_metadata,omitempty"`             // True once the torrent metadata is known
 	HasTrackerWarning        *bool             `json:"has_tracker_warning,omitempty"`      // True if a working tracker sent a message (sync/maindata only, qBittorrent ≥ 5.2)
@@ -613,7 +613,7 @@ type TorrentInfosDelta struct {
 	Name                     *string           `json:"name,omitempty"`                     // Torrent name
 	NumComplete              *int              `json:"num_complete,omitempty"`             // Number of seeds in the swarm
 	NumIncomplete            *int              `json:"num_incomplete,omitempty"`           // Number of leechers in the swarm
-	NumLeechs                *int              `json:"num_leechs,omitempty"`               // Number of leechers connected to
+	NumLeeches               *int              `json:"num_leechs,omitempty"`               // Number of leechers connected to
 	NumSeeds                 *int              `json:"num_seeds,omitempty"`                // Number of seeds connected to
 	PieceSize                *cunits.Bits      `json:"-"`                                  // Torrent piece size (qBittorrent ≥ 5.2)
 	PiecesHave               *int              `json:"pieces_have,omitempty"`              // Number of pieces owned (qBittorrent ≥ 5.2)
@@ -643,15 +643,15 @@ type TorrentInfosDelta struct {
 	Tracker                  *string           `json:"tracker,omitempty"`                  // The first tracker with working status
 	Trackers                 *[]TorrentTracker `json:"trackers,omitempty"`                 // Trackers of the torrent (torrent list with includeTrackers only, never sent by sync/maindata)
 	TrackersCount            *int              `json:"trackers_count,omitempty"`           // Number of trackers of the torrent
-	UploadSpeedLimit         *Speed            `json:"-"`                                  // Torrent upload speed limit. UnlimitedSpeedLimit if unlimited.
+	UploadSpeedLimit         *Speed            `json:"-"`                                  // Torrent upload speed limit. UnlimitedSpeedLimit() if unlimited.
 	Uploaded                 *cunits.Bits      `json:"-"`                                  // Amount of data uploaded
 	UploadedSession          *cunits.Bits      `json:"-"`                                  // Amount of data uploaded this session
 	UploadSpeed              *Speed            `json:"-"`                                  // Torrent upload speed
 }
 
-// UnmarshalJSON decodes the server wire format into the Go types of TorrentInfosDelta (units, timestamps, sentinel values).
-func (tid *TorrentInfosDelta) UnmarshalJSON(data []byte) (err error) {
-	type mask TorrentInfosDelta
+// UnmarshalJSON decodes the server wire format into the Go types of TorrentInfoDelta (units, timestamps, sentinel values).
+func (tid *TorrentInfoDelta) UnmarshalJSON(data []byte) (err error) {
+	type mask TorrentInfoDelta
 	tmp := struct {
 		*mask
 		// Custom unmarshaling
@@ -748,9 +748,9 @@ func (tid *TorrentInfosDelta) UnmarshalJSON(data []byte) (err error) {
 	return
 }
 
-// MarshalJSON encodes TorrentInfosDelta back into the server wire format (the reverse of UnmarshalJSON).
-func (tid TorrentInfosDelta) MarshalJSON() ([]byte, error) {
-	type mask TorrentInfosDelta
+// MarshalJSON encodes TorrentInfoDelta back into the server wire format (the reverse of UnmarshalJSON).
+func (tid TorrentInfoDelta) MarshalJSON() ([]byte, error) {
+	type mask TorrentInfoDelta
 	tmp := struct {
 		mask
 		// Custom marshaling
@@ -826,7 +826,7 @@ func (tid TorrentInfosDelta) MarshalJSON() ([]byte, error) {
 }
 
 // ApplyTo copies the fields present in the delta to torrent.
-func (tid TorrentInfosDelta) ApplyTo(torrent *TorrentInfos) {
+func (tid TorrentInfoDelta) ApplyTo(torrent *TorrentInfo) {
 	if tid.AddedOn != nil {
 		torrent.AddedOn = *tid.AddedOn
 	}
@@ -887,8 +887,8 @@ func (tid TorrentInfosDelta) ApplyTo(torrent *TorrentInfos) {
 	if tid.Files != nil {
 		torrent.Files = slices.Clone(*tid.Files)
 	}
-	if tid.FirstLastPiecePrio != nil {
-		torrent.FirstLastPiecePrio = *tid.FirstLastPiecePrio
+	if tid.FirstLastPiecePriority != nil {
+		torrent.FirstLastPiecePriority = *tid.FirstLastPiecePriority
 	}
 	if tid.ForceStart != nil {
 		torrent.ForceStart = *tid.ForceStart
@@ -922,6 +922,9 @@ func (tid TorrentInfosDelta) ApplyTo(torrent *TorrentInfos) {
 	}
 	if tid.MagnetURI != nil {
 		torrent.MagnetURI = tid.MagnetURI
+		if *tid.MagnetURI == (url.URL{}) {
+			torrent.MagnetURI = nil // an empty magnet_uri: no magnet URI
+		}
 	}
 	if tid.MaxRatio != nil {
 		torrent.MaxRatio = *tid.MaxRatio
@@ -941,8 +944,8 @@ func (tid TorrentInfosDelta) ApplyTo(torrent *TorrentInfos) {
 	if tid.NumIncomplete != nil {
 		torrent.NumIncomplete = *tid.NumIncomplete
 	}
-	if tid.NumLeechs != nil {
-		torrent.NumLeechs = *tid.NumLeechs
+	if tid.NumLeeches != nil {
+		torrent.NumLeeches = *tid.NumLeeches
 	}
 	if tid.NumSeeds != nil {
 		torrent.NumSeeds = *tid.NumSeeds
@@ -1011,7 +1014,10 @@ func (tid TorrentInfosDelta) ApplyTo(torrent *TorrentInfos) {
 		torrent.SuperSeeding = *tid.SuperSeeding
 	}
 	if tid.Tags != nil {
-		torrent.Tags = slices.Clone(*tid.Tags)
+		torrent.Tags = nil // an empty tag list: no tags
+		if len(*tid.Tags) > 0 {
+			torrent.Tags = slices.Clone(*tid.Tags)
+		}
 	}
 	if tid.TimeActive != nil {
 		torrent.TimeActive = *tid.TimeActive
@@ -1045,10 +1051,10 @@ func (tid TorrentInfosDelta) ApplyTo(torrent *TorrentInfos) {
 	}
 }
 
-// delta returns a TorrentInfosDelta with every field of ti set (used to encode the full value), except
+// delta returns a TorrentInfoDelta with every field of ti set (used to encode the full value), except
 // Files and Trackers which stay nil (key absent) when ti does not carry them.
-func (ti TorrentInfos) delta() (delta TorrentInfosDelta) {
-	delta = TorrentInfosDelta{
+func (ti TorrentInfo) delta() (delta TorrentInfoDelta) {
+	delta = TorrentInfoDelta{
 		AddedOn:                  &ti.AddedOn,
 		AmountLeft:               &ti.AmountLeft,
 		AutoTMM:                  &ti.AutoTMM,
@@ -1068,7 +1074,7 @@ func (ti TorrentInfos) delta() (delta TorrentInfosDelta) {
 		Downloaded:               &ti.Downloaded,
 		DownloadedSession:        &ti.DownloadedSession,
 		ETA:                      &ti.ETA,
-		FirstLastPiecePrio:       &ti.FirstLastPiecePrio,
+		FirstLastPiecePriority:   &ti.FirstLastPiecePriority,
 		ForceStart:               &ti.ForceStart,
 		HasMetadata:              &ti.HasMetadata,
 		HasTrackerWarning:        &ti.HasTrackerWarning,
@@ -1086,7 +1092,7 @@ func (ti TorrentInfos) delta() (delta TorrentInfosDelta) {
 		Name:                     &ti.Name,
 		NumComplete:              &ti.NumComplete,
 		NumIncomplete:            &ti.NumIncomplete,
-		NumLeechs:                &ti.NumLeechs,
+		NumLeeches:               &ti.NumLeeches,
 		NumSeeds:                 &ti.NumSeeds,
 		PieceSize:                &ti.PieceSize,
 		PiecesHave:               &ti.PiecesHave,
@@ -1133,12 +1139,6 @@ func (ti TorrentInfos) delta() (delta TorrentInfosDelta) {
 	Category delta
 */
 
-// CategoryDownloadPath is the download path setting of a category in a CategoryDelta.
-type CategoryDownloadPath struct {
-	Enabled *bool  // nil means "follow the global setting", false means disabled, true means Path is used
-	Path    string // Folder used while the torrents of the category are incomplete (only meaningful when Enabled is true)
-}
-
 // CategoryDelta is a partial Category as sent by sync/maindata: nil fields were not sent (unchanged).
 // Its JSON decoding is the only place where the category wire values are converted (Category decodes
 // through it). The server does not send `name` for a changed category: the name is the key of
@@ -1147,7 +1147,7 @@ type CategoryDelta struct {
 	Name     *string `json:"name,omitempty"`     // Category name
 	SavePath *string `json:"savePath,omitempty"` // Category save path
 	// undocumented
-	DownloadPath *CategoryDownloadPath `json:"-"` // Download path setting (`download_path` on the wire: null, false or the path). qBittorrent ≤ 5.1 omits the key instead of sending null, so a category switching back to the global setting is not reported by those servers.
+	DownloadPath *CategoryDownloadPath `json:"-"` // Download path setting (`download_path` on the wire: null for the global setting, false when disabled, the path when enabled). qBittorrent ≤ 5.1 omits the key instead of sending null, so a category switching back to the global setting is not reported by those servers.
 	// undocumented
 	RatioLimit *float64 `json:"ratio_limit,omitempty"` // Category share ratio limit (qBittorrent ≥ 5.2)
 	// undocumented
@@ -1232,11 +1232,10 @@ func (cd CategoryDelta) ApplyTo(category *Category) {
 		category.SavePath = *cd.SavePath
 	}
 	if cd.DownloadPath != nil {
-		category.DownloadPathEnabled = nil
+		category.DownloadPath = CategoryDownloadPath{Path: cd.DownloadPath.Path}
 		if cd.DownloadPath.Enabled != nil {
-			category.DownloadPathEnabled = Bool(*cd.DownloadPath.Enabled)
+			category.DownloadPath.Enabled = Bool(*cd.DownloadPath.Enabled)
 		}
-		category.DownloadPath = cd.DownloadPath.Path
 	}
 	if cd.RatioLimit != nil {
 		category.RatioLimit = *cd.RatioLimit
@@ -1257,14 +1256,10 @@ func (cd CategoryDelta) ApplyTo(category *Category) {
 
 // delta returns a CategoryDelta with every field of cat set (used to encode the full value).
 func (cat Category) delta() CategoryDelta {
-	downloadPath := CategoryDownloadPath{Path: cat.DownloadPath}
-	if cat.DownloadPathEnabled != nil {
-		downloadPath.Enabled = Bool(*cat.DownloadPathEnabled)
-	}
 	return CategoryDelta{
 		Name:                     &cat.Name,
 		SavePath:                 &cat.SavePath,
-		DownloadPath:             &downloadPath,
+		DownloadPath:             &cat.DownloadPath,
 		RatioLimit:               &cat.RatioLimit,
 		SeedingTimeLimit:         &cat.SeedingTimeLimit,
 		InactiveSeedingTimeLimit: &cat.InactiveSeedingTimeLimit,
@@ -1277,12 +1272,12 @@ func (cat Category) delta() CategoryDelta {
 	Get torrent peers data
 */
 
-// GetTorrentPeersData returns the peers of a torrent changed since the response identified by rid
+// GetTorrentPeersDelta returns the peers of a torrent changed since the response identified by rid
 // (0 requests a full update). With rid > 0 only what changed is sent: absent keys are nil in the
 // returned delta. Use a TorrentPeers value and SyncTorrentPeers (or TorrentPeers.Apply) to maintain
 // the merged state.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
-func (c *Client) GetTorrentPeersData(ctx context.Context, hash string, rid int) (delta TorrentPeersDelta, err error) {
+func (c *Client) GetTorrentPeersDelta(ctx context.Context, hash string, rid int) (delta TorrentPeersDelta, err error) {
 	req, err := c.requestBuild(ctx, "GET", syncAPIName, "torrentPeers", map[string]string{
 		"hash": hash,
 		"rid":  strconv.Itoa(rid),
@@ -1310,7 +1305,7 @@ func (c *Client) SyncTorrentPeers(ctx context.Context, state *TorrentPeers) (del
 		err = errors.New("state hash can not be empty")
 		return
 	}
-	if delta, err = c.GetTorrentPeersData(ctx, state.Hash, state.RID); err != nil {
+	if delta, err = c.GetTorrentPeersDelta(ctx, state.Hash, state.RID); err != nil {
 		err = fmt.Errorf("getting torrent peers data failed: %w", err)
 		return
 	}
@@ -1340,7 +1335,9 @@ type TorrentPeers struct {
 }
 
 // Apply merges a sync/torrentPeers response into the state: a full update replaces every peer, a partial
-// update only overwrites the keys present in the delta and drops the removed peers.
+// update only overwrites the keys present in the delta and drops the removed peers. While ShowFlags is false
+// the peers have no country: qBittorrent ≤ 5.1 stops sending the country keys when the country resolution is
+// turned off (instead of the null of newer servers), Apply clears them.
 func (tp *TorrentPeers) Apply(delta TorrentPeersDelta) {
 	if delta.FullUpdate {
 		tp.Peers = nil
@@ -1361,6 +1358,14 @@ func (tp *TorrentPeers) Apply(delta TorrentPeersDelta) {
 	for _, address := range delta.PeersRemoved {
 		delete(tp.Peers, address)
 	}
+	if !tp.ShowFlags {
+		for address, peer := range tp.Peers {
+			if peer.Country != "" || peer.CountryCode != "" {
+				peer.Country, peer.CountryCode = "", ""
+				tp.Peers[address] = peer
+			}
+		}
+	}
 }
 
 // TorrentPeer represents a peer of a torrent.
@@ -1368,25 +1373,25 @@ func (tp *TorrentPeers) Apply(delta TorrentPeersDelta) {
 type TorrentPeer struct {
 	Client string `json:"client"` // Client name and version (from the extension handshake)
 	// undocumented
-	PeerIDClient  string      `json:"peer_id_client"` // Client name and version deduced from the peer ID
-	Connection    string      `json:"connection"`     // Connection type (e.g. BT, μTP, Web)
-	Country       string      `json:"country"`        // Country name (empty unless ShowFlags)
-	CountryCode   string      `json:"country_code"`   // Lower case ISO 3166-1 alpha-2 country code (empty unless ShowFlags)
-	DownloadSpeed Speed       `json:"-"`              // Payload download speed from the peer
-	Downloaded    cunits.Bits `json:"-"`              // Data downloaded from the peer
-	Files         []string    `json:"-"`              // Files of the piece being downloaded from the peer (newline-separated on the wire, absent while the metadata is missing)
-	Flags         string      `json:"flags"`          // Peer flags (space-separated one letter codes, see FlagsDesc)
-	FlagsDesc     string      `json:"flags_desc"`     // Description of the flags (newline-separated)
-	IP            string      `json:"ip"`             // Peer IP address (empty for I2P peers)
-	Port          int         `json:"port"`           // Peer port (0 for I2P peers)
-	Progress      float64     `json:"progress"`       // Peer progress (percentage/100)
-	Relevance     float64     `json:"relevance"`      // Share of the pieces the peer has that we miss (percentage/100)
-	UploadSpeed   Speed       `json:"-"`              // Payload upload speed to the peer
-	Uploaded      cunits.Bits `json:"-"`              // Data uploaded to the peer
+	PeerIDClient     string      `json:"peer_id_client"` // Client name and version deduced from the peer ID
+	Connection       string      `json:"connection"`     // Connection type (e.g. BT, μTP, Web)
+	Country          string      `json:"country"`        // Country name (empty unless ShowFlags)
+	CountryCode      string      `json:"country_code"`   // Lower case ISO 3166-1 alpha-2 country code (empty unless ShowFlags)
+	DownloadSpeed    Speed       `json:"-"`              // Payload download speed from the peer
+	Downloaded       cunits.Bits `json:"-"`              // Data downloaded from the peer
+	Files            []string    `json:"-"`              // Files of the piece being downloaded from the peer (newline-separated on the wire; nil when none, and while the metadata is missing)
+	Flags            string      `json:"flags"`          // Peer flags (space-separated one letter codes, see FlagsDescription)
+	FlagsDescription string      `json:"flags_desc"`     // Description of the flags (newline-separated)
+	IP               string      `json:"ip"`             // Peer IP address (empty for I2P peers)
+	Port             int         `json:"port"`           // Peer port (0 for I2P peers)
+	Progress         float64     `json:"progress"`       // Peer progress (percentage/100)
+	Relevance        float64     `json:"relevance"`      // Share of the pieces the peer has that we miss (percentage/100)
+	UploadSpeed      Speed       `json:"-"`              // Payload upload speed to the peer
+	Uploaded         cunits.Bits `json:"-"`              // Data uploaded to the peer
 	// undocumented
 	HostName string `json:"host_name"` // Peer host name, empty unless host name resolution is enabled (qBittorrent ≥ 5.2)
 	// undocumented
-	I2PDest string `json:"i2p_dest"` // I2P destination, only for I2P peers (qBittorrent ≥ 5.2)
+	I2PDestination string `json:"i2p_dest"` // I2P destination, only for I2P peers (qBittorrent ≥ 5.2)
 	// undocumented
 	Contribution float64 `json:"contribution"` // Data uploaded to the peer relative to its progress (qBittorrent ≥ 5.3)
 }
@@ -1410,54 +1415,54 @@ func (tp TorrentPeer) MarshalJSON() ([]byte, error) {
 // delta returns a TorrentPeerDelta with every field set (used to encode the full value).
 func (tp TorrentPeer) delta() TorrentPeerDelta {
 	return TorrentPeerDelta{
-		Client:        &tp.Client,
-		PeerIDClient:  &tp.PeerIDClient,
-		Connection:    &tp.Connection,
-		Country:       &tp.Country,
-		CountryCode:   &tp.CountryCode,
-		DownloadSpeed: &tp.DownloadSpeed,
-		Downloaded:    &tp.Downloaded,
-		Files:         &tp.Files,
-		Flags:         &tp.Flags,
-		FlagsDesc:     &tp.FlagsDesc,
-		IP:            &tp.IP,
-		Port:          &tp.Port,
-		Progress:      &tp.Progress,
-		Relevance:     &tp.Relevance,
-		UploadSpeed:   &tp.UploadSpeed,
-		Uploaded:      &tp.Uploaded,
-		HostName:      &tp.HostName,
-		I2PDest:       &tp.I2PDest,
-		Contribution:  &tp.Contribution,
+		Client:           &tp.Client,
+		PeerIDClient:     &tp.PeerIDClient,
+		Connection:       &tp.Connection,
+		Country:          &tp.Country,
+		CountryCode:      &tp.CountryCode,
+		DownloadSpeed:    &tp.DownloadSpeed,
+		Downloaded:       &tp.Downloaded,
+		Files:            &tp.Files,
+		Flags:            &tp.Flags,
+		FlagsDescription: &tp.FlagsDescription,
+		IP:               &tp.IP,
+		Port:             &tp.Port,
+		Progress:         &tp.Progress,
+		Relevance:        &tp.Relevance,
+		UploadSpeed:      &tp.UploadSpeed,
+		Uploaded:         &tp.Uploaded,
+		HostName:         &tp.HostName,
+		I2PDestination:   &tp.I2PDestination,
+		Contribution:     &tp.Contribution,
 	}
 }
 
 // TorrentPeerDelta is a partial TorrentPeer: nil fields were not sent (unchanged). Its JSON decoding is
 // the only place where the peer wire values are converted (TorrentPeer decodes through it).
-// qBittorrent ≥ 5.3 sends null for Country and CountryCode when the countries are not resolved: they
-// decode as nil, like absent keys.
+// qBittorrent ≥ 5.3 sends null for Country and CountryCode when the countries are not resolved: a null decodes
+// as a pointer to an empty string (the country is cleared), unlike an absent key (nil: unchanged).
 type TorrentPeerDelta struct {
 	Client *string `json:"client,omitempty"` // Client name and version
 	// undocumented
-	PeerIDClient  *string      `json:"peer_id_client,omitempty"` // Client name and version deduced from the peer ID
-	Connection    *string      `json:"connection,omitempty"`     // Connection type
-	Country       *string      `json:"country,omitempty"`        // Country name
-	CountryCode   *string      `json:"country_code,omitempty"`   // Lower case country code
-	DownloadSpeed *Speed       `json:"-"`                        // Payload download speed from the peer
-	Downloaded    *cunits.Bits `json:"-"`                        // Data downloaded from the peer
-	Files         *[]string    `json:"-"`                        // Files of the piece being downloaded from the peer
-	Flags         *string      `json:"flags,omitempty"`          // Peer flags
-	FlagsDesc     *string      `json:"flags_desc,omitempty"`     // Description of the flags
-	IP            *string      `json:"ip,omitempty"`             // Peer IP address
-	Port          *int         `json:"port,omitempty"`           // Peer port
-	Progress      *float64     `json:"progress,omitempty"`       // Peer progress (percentage/100)
-	Relevance     *float64     `json:"relevance,omitempty"`      // Peer relevance (percentage/100)
-	UploadSpeed   *Speed       `json:"-"`                        // Payload upload speed to the peer
-	Uploaded      *cunits.Bits `json:"-"`                        // Data uploaded to the peer
+	PeerIDClient     *string      `json:"peer_id_client,omitempty"` // Client name and version deduced from the peer ID
+	Connection       *string      `json:"connection,omitempty"`     // Connection type
+	Country          *string      `json:"country,omitempty"`        // Country name (empty when null: countries not resolved)
+	CountryCode      *string      `json:"country_code,omitempty"`   // Lower case country code (empty when null: countries not resolved)
+	DownloadSpeed    *Speed       `json:"-"`                        // Payload download speed from the peer
+	Downloaded       *cunits.Bits `json:"-"`                        // Data downloaded from the peer
+	Files            *[]string    `json:"-"`                        // Files of the piece being downloaded from the peer
+	Flags            *string      `json:"flags,omitempty"`          // Peer flags
+	FlagsDescription *string      `json:"flags_desc,omitempty"`     // Description of the flags
+	IP               *string      `json:"ip,omitempty"`             // Peer IP address
+	Port             *int         `json:"port,omitempty"`           // Peer port
+	Progress         *float64     `json:"progress,omitempty"`       // Peer progress (percentage/100)
+	Relevance        *float64     `json:"relevance,omitempty"`      // Peer relevance (percentage/100)
+	UploadSpeed      *Speed       `json:"-"`                        // Payload upload speed to the peer
+	Uploaded         *cunits.Bits `json:"-"`                        // Data uploaded to the peer
 	// undocumented
 	HostName *string `json:"host_name,omitempty"` // Peer host name (qBittorrent ≥ 5.2)
 	// undocumented
-	I2PDest *string `json:"i2p_dest,omitempty"` // I2P destination (qBittorrent ≥ 5.2)
+	I2PDestination *string `json:"i2p_dest,omitempty"` // I2P destination (qBittorrent ≥ 5.2)
 	// undocumented
 	Contribution *float64 `json:"contribution,omitempty"` // Data uploaded to the peer relative to its progress (qBittorrent ≥ 5.3)
 }
@@ -1468,11 +1473,13 @@ func (tpd *TorrentPeerDelta) UnmarshalJSON(data []byte) (err error) {
 	tmp := struct {
 		*mask
 		// Custom unmarshaling
-		DownloadSpeed *int64  `json:"dl_speed"`   // Payload download speed (bytes/s)
-		Downloaded    *int64  `json:"downloaded"` // Data downloaded (bytes)
-		Files         *string `json:"files"`      // Newline-separated files
-		UploadSpeed   *int64  `json:"up_speed"`   // Payload upload speed (bytes/s)
-		Uploaded      *int64  `json:"uploaded"`   // Data uploaded (bytes)
+		Country       optionalJSONValue `json:"country"`      // Country name, null when the countries are not resolved (qBittorrent ≥ 5.3)
+		CountryCode   optionalJSONValue `json:"country_code"` // Lower case country code, null when the countries are not resolved (qBittorrent ≥ 5.3)
+		DownloadSpeed *int64            `json:"dl_speed"`     // Payload download speed (bytes/s)
+		Downloaded    *int64            `json:"downloaded"`   // Data downloaded (bytes)
+		Files         *string           `json:"files"`        // Newline-separated files
+		UploadSpeed   *int64            `json:"up_speed"`     // Payload upload speed (bytes/s)
+		Uploaded      *int64            `json:"uploaded"`     // Data uploaded (bytes)
 	}{
 		mask: (*mask)(tpd),
 	}
@@ -1481,6 +1488,14 @@ func (tpd *TorrentPeerDelta) UnmarshalJSON(data []byte) (err error) {
 		return
 	}
 	// Adapt to golang types
+	if tpd.Country, err = optionalNullableString(tmp.Country); err != nil {
+		err = fmt.Errorf("decoding country failed: %w", err)
+		return
+	}
+	if tpd.CountryCode, err = optionalNullableString(tmp.CountryCode); err != nil {
+		err = fmt.Errorf("decoding country_code failed: %w", err)
+		return
+	}
 	tpd.DownloadSpeed = optionalSpeedFromRate(tmp.DownloadSpeed)
 	tpd.Downloaded = optionalBitsFromBytes(tmp.Downloaded)
 	if tmp.Files != nil {
@@ -1543,13 +1558,16 @@ func (tpd TorrentPeerDelta) ApplyTo(peer *TorrentPeer) {
 		peer.Downloaded = *tpd.Downloaded
 	}
 	if tpd.Files != nil {
-		peer.Files = slices.Clone(*tpd.Files)
+		peer.Files = nil // an empty files value: no file
+		if len(*tpd.Files) > 0 {
+			peer.Files = slices.Clone(*tpd.Files)
+		}
 	}
 	if tpd.Flags != nil {
 		peer.Flags = *tpd.Flags
 	}
-	if tpd.FlagsDesc != nil {
-		peer.FlagsDesc = *tpd.FlagsDesc
+	if tpd.FlagsDescription != nil {
+		peer.FlagsDescription = *tpd.FlagsDescription
 	}
 	if tpd.IP != nil {
 		peer.IP = *tpd.IP
@@ -1572,8 +1590,8 @@ func (tpd TorrentPeerDelta) ApplyTo(peer *TorrentPeer) {
 	if tpd.HostName != nil {
 		peer.HostName = *tpd.HostName
 	}
-	if tpd.I2PDest != nil {
-		peer.I2PDest = *tpd.I2PDest
+	if tpd.I2PDestination != nil {
+		peer.I2PDestination = *tpd.I2PDestination
 	}
 	if tpd.Contribution != nil {
 		peer.Contribution = *tpd.Contribution

@@ -19,12 +19,12 @@ func TestRSSDomain(t *testing.T) {
 	atLeast53 := serverVersionAtLeast(t, c, ctx, 5, 3)
 
 	// Cleanup leftovers from previous runs
-	_ = c.RemoveRSSItem(ctx, "test-folder")
-	_ = c.RemoveRSSItem(ctx, "test-folder-moved")
-	_ = c.RemoveRSSItem(ctx, "test-feed")
-	_ = c.RemoveRSSAutoDownloadingRule(ctx, "test-rule")
-	_ = c.RemoveRSSAutoDownloadingRule(ctx, "test-rule-renamed")
-	_ = c.RemoveRSSAutoDownloadingRule(ctx, "test-rule-params")
+	_ = c.DeleteRSSItem(ctx, "test-folder")
+	_ = c.DeleteRSSItem(ctx, "test-folder-moved")
+	_ = c.DeleteRSSItem(ctx, "test-feed")
+	_ = c.DeleteRSSAutoDownloadingRule(ctx, "test-rule")
+	_ = c.DeleteRSSAutoDownloadingRule(ctx, "test-rule-renamed")
+	_ = c.DeleteRSSAutoDownloadingRule(ctx, "test-rule-params")
 
 	// ── add folder ──────────────────────────────────────────
 	if err := c.AddRSSFolder(ctx, "test-folder"); err != nil {
@@ -32,9 +32,9 @@ func TestRSSDomain(t *testing.T) {
 	}
 
 	// ── get all items (verify folder exists) ────────────────
-	items, err := c.GetAllRSSItems(ctx, nil)
+	items, err := c.GetRSSItems(ctx, false)
 	if err != nil {
-		t.Fatalf("GetAllRSSItems: %v", err)
+		t.Fatalf("GetRSSItems: %v", err)
 	}
 	if item, ok := items["test-folder"]; !ok || item.IsFeed() || item.Folder == nil || len(item.Folder) != 0 {
 		t.Fatalf("empty folder 'test-folder' not found in RSS items: %+v", item)
@@ -45,9 +45,9 @@ func TestRSSDomain(t *testing.T) {
 	if err := c.MoveRSSItem(ctx, "test-folder", "test-folder-moved"); err != nil {
 		t.Fatalf("MoveRSSItem: %v", err)
 	}
-	items, err = c.GetAllRSSItems(ctx, nil)
+	items, err = c.GetRSSItems(ctx, false)
 	if err != nil {
-		t.Fatalf("GetAllRSSItems (after move): %v", err)
+		t.Fatalf("GetRSSItems (after move): %v", err)
 	}
 	if _, ok := items["test-folder"]; ok {
 		t.Fatalf("old folder 'test-folder' still exists after move")
@@ -61,9 +61,9 @@ func TestRSSDomain(t *testing.T) {
 	if err := c.AddRSSFeed(ctx, testRSSFeedURL, &AddRSSFeedOptions{Path: &feedPath}); err != nil {
 		t.Fatalf("AddRSSFeed: %v", err)
 	}
-	items, err = c.GetAllRSSItems(ctx, Bool(false))
+	items, err = c.GetRSSItems(ctx, false)
 	if err != nil {
-		t.Fatalf("GetAllRSSItems (feed added): %v", err)
+		t.Fatalf("GetRSSItems (feed added): %v", err)
 	}
 	feed := items["test-folder-moved"].Folder["test-feed"].Feed
 	if feed == nil || feed.URL != testRSSFeedURL || !strings.HasPrefix(feed.UID, "{") || feed.HasData || feed.Title != "" || feed.Articles != nil {
@@ -80,13 +80,13 @@ func TestRSSDomain(t *testing.T) {
 			t.Fatalf("AddRSSFeed (root, refresh interval): %v", err)
 		}
 		defer func() {
-			if err := c.RemoveRSSItem(ctx, rootURL); err != nil {
-				t.Errorf("RemoveRSSItem (root feed): %v", err)
+			if err := c.DeleteRSSItem(ctx, rootURL); err != nil {
+				t.Errorf("DeleteRSSItem (root feed): %v", err)
 			}
 		}()
-		items, err := c.GetAllRSSItems(ctx, Bool(false))
+		items, err := c.GetRSSItems(ctx, false)
 		if err != nil {
-			t.Fatalf("GetAllRSSItems: %v", err)
+			t.Fatalf("GetRSSItems: %v", err)
 		}
 		feed := items[rootURL].Feed
 		wantInterval := time.Duration(0) // ignored before qBittorrent 5.2
@@ -107,9 +107,9 @@ func TestRSSDomain(t *testing.T) {
 	// ── feed URL and refresh interval (not documented in the wiki) ─
 	t.Run("feed_settings", func(t *testing.T) {
 		readFeed := func() *RSSFeed {
-			items, err := c.GetAllRSSItems(ctx, Bool(false))
+			items, err := c.GetRSSItems(ctx, false)
 			if err != nil {
-				t.Fatalf("GetAllRSSItems: %v", err)
+				t.Fatalf("GetRSSItems: %v", err)
 			}
 			return items["test-folder-moved"].Folder["test-feed"].Feed
 		}
@@ -172,9 +172,9 @@ func TestRSSDomain(t *testing.T) {
 		var feed *RSSFeed
 		deadline := time.Now().Add(30 * time.Second)
 		for {
-			items, err := c.GetAllRSSItems(ctx, Bool(true))
+			items, err := c.GetRSSItems(ctx, true)
 			if err != nil {
-				t.Fatalf("GetAllRSSItems (with data): %v", err)
+				t.Fatalf("GetRSSItems (with data): %v", err)
 			}
 			feed = items["test-folder-moved"].Folder["test-feed"].Feed
 			if feed == nil {
@@ -184,12 +184,12 @@ func TestRSSDomain(t *testing.T) {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Skipf("feed still loading or empty after 30s: %+v", *feed)
+				t.Fatalf("feed still loading or empty after 30s: %+v", *feed)
 			}
 			time.Sleep(time.Second)
 		}
 		if feed.HasError {
-			t.Skipf("feed %s could not be downloaded or parsed (network?)", testRSSFeedURL)
+			t.Fatalf("feed %s could not be downloaded or parsed (network?)", testRSSFeedURL)
 		}
 		t.Logf("feed %q: %d articles, last build date %q", feed.Title, len(feed.Articles), feed.LastBuildDate)
 		if feed.Title == "" {
@@ -209,23 +209,23 @@ func TestRSSDomain(t *testing.T) {
 
 		// mark one article, then the whole feed, as read
 		articleID := feed.Articles[0].ID
-		if err = c.MarkRSSItemAsRead(ctx, feedPath, &articleID); err != nil {
+		if err = c.MarkRSSItemAsRead(ctx, feedPath, articleID); err != nil {
 			t.Fatalf("MarkRSSItemAsRead (article): %v", err)
 		}
-		items, err := c.GetAllRSSItems(ctx, Bool(true))
+		items, err := c.GetRSSItems(ctx, true)
 		if err != nil {
-			t.Fatalf("GetAllRSSItems (after mark article): %v", err)
+			t.Fatalf("GetRSSItems (after mark article): %v", err)
 		}
 		for _, article := range items["test-folder-moved"].Folder["test-feed"].Feed.Articles {
 			if article.IsRead != (article.ID == articleID) {
 				t.Errorf("article %q: read=%v after marking %q as read", article.ID, article.IsRead, articleID)
 			}
 		}
-		if err = c.MarkRSSItemAsRead(ctx, feedPath, nil); err != nil {
+		if err = c.MarkRSSItemAsRead(ctx, feedPath, ""); err != nil {
 			t.Fatalf("MarkRSSItemAsRead (feed): %v", err)
 		}
-		if items, err = c.GetAllRSSItems(ctx, Bool(true)); err != nil {
-			t.Fatalf("GetAllRSSItems (after mark feed): %v", err)
+		if items, err = c.GetRSSItems(ctx, true); err != nil {
+			t.Fatalf("GetRSSItems (after mark feed): %v", err)
 		}
 		for _, article := range items["test-folder-moved"].Folder["test-feed"].Feed.Articles {
 			if !article.IsRead {
@@ -241,10 +241,10 @@ func TestRSSDomain(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SetRSSAutoDownloadingRule: %v", err)
 		}
-		defer func() { _ = c.RemoveRSSAutoDownloadingRule(ctx, "test-rule") }()
-		matching, err := c.GetAllArticlesMatchingRule(ctx, "test-rule")
+		defer func() { _ = c.DeleteRSSAutoDownloadingRule(ctx, "test-rule") }()
+		matching, err := c.GetRSSArticlesMatchingRule(ctx, "test-rule")
 		if err != nil {
-			t.Fatalf("GetAllArticlesMatchingRule: %v", err)
+			t.Fatalf("GetRSSArticlesMatchingRule: %v", err)
 		}
 		t.Logf("articles matching the rule: %v feeds", len(matching))
 		if len(matching) == 0 {
@@ -253,12 +253,12 @@ func TestRSSDomain(t *testing.T) {
 	})
 
 	// ── remove folder (and the feed it contains) ────────────
-	if err := c.RemoveRSSItem(ctx, "test-folder-moved"); err != nil {
-		t.Fatalf("RemoveRSSItem: %v", err)
+	if err := c.DeleteRSSItem(ctx, "test-folder-moved"); err != nil {
+		t.Fatalf("DeleteRSSItem: %v", err)
 	}
-	items, err = c.GetAllRSSItems(ctx, nil)
+	items, err = c.GetRSSItems(ctx, false)
 	if err != nil {
-		t.Fatalf("GetAllRSSItems (after remove): %v", err)
+		t.Fatalf("GetRSSItems (after remove): %v", err)
 	}
 	if _, ok := items["test-folder-moved"]; ok {
 		t.Fatalf("folder 'test-folder-moved' still exists after removal")
@@ -282,9 +282,9 @@ func TestRSSDomain(t *testing.T) {
 	if err := c.SetRSSAutoDownloadingRule(ctx, ruleName, rule); err != nil {
 		t.Fatalf("SetRSSAutoDownloadingRule: %v", err)
 	}
-	rules, err := c.GetAllRSSAutoDownloadingRules(ctx)
+	rules, err := c.GetRSSAutoDownloadingRules(ctx)
 	if err != nil {
-		t.Fatalf("GetAllRSSAutoDownloadingRules: %v", err)
+		t.Fatalf("GetRSSAutoDownloadingRules: %v", err)
 	}
 	got, ok := rules[ruleName]
 	if !ok {
@@ -307,7 +307,7 @@ func TestRSSDomain(t *testing.T) {
 			Tags:             []string{"rss-a", "rss-b"},
 			Stopped:          Bool(true),
 			ContentLayout:    ContentLayoutNoSubfolder.Ptr(),
-			UploadLimit:      func() *Speed { s := GetSpeedFromBytes(1048576); return &s }(),
+			UploadLimit:      func() *Speed { s := SpeedFromBytes(1048576); return &s }(),
 			RatioLimit:       Float64(2),
 			SeedingTimeLimit: Duration(90 * time.Minute),
 			OperatingMode:    TorrentOperatingModeForced.Ptr(),
@@ -317,13 +317,13 @@ func TestRSSDomain(t *testing.T) {
 	if err := c.SetRSSAutoDownloadingRule(ctx, "test-rule-params", paramsRule); err != nil {
 		t.Fatalf("SetRSSAutoDownloadingRule (torrent params): %v", err)
 	}
-	if rules, err = c.GetAllRSSAutoDownloadingRules(ctx); err != nil {
-		t.Fatalf("GetAllRSSAutoDownloadingRules (torrent params): %v", err)
+	if rules, err = c.GetRSSAutoDownloadingRules(ctx); err != nil {
+		t.Fatalf("GetRSSAutoDownloadingRules (torrent params): %v", err)
 	}
 	params := rules["test-rule-params"].TorrentParams
 	if params == nil || !reflect.DeepEqual(params.Tags, []string{"rss-a", "rss-b"}) || params.Stopped == nil || !*params.Stopped ||
 		params.ContentLayout == nil || *params.ContentLayout != ContentLayoutNoSubfolder || params.UploadLimit == nil ||
-		*params.UploadLimit != GetSpeedFromBytes(1048576) || params.DownloadLimit == nil || !params.DownloadLimit.Unlimited() ||
+		*params.UploadLimit != SpeedFromBytes(1048576) || params.DownloadLimit == nil || !params.DownloadLimit.IsUnlimited() ||
 		params.RatioLimit == nil || *params.RatioLimit != 2 || params.SeedingTimeLimit == nil || *params.SeedingTimeLimit != 90*time.Minute ||
 		params.InactiveSeedingTimeLimit == nil || *params.InactiveSeedingTimeLimit != GlobalSeedingTimeLimit ||
 		params.OperatingMode == nil || *params.OperatingMode != TorrentOperatingModeForced ||
@@ -358,9 +358,9 @@ func TestRSSDomain(t *testing.T) {
 	if err := c.RenameRSSAutoDownloadingRule(ctx, ruleName, newRuleName); err != nil {
 		t.Fatalf("RenameRSSAutoDownloadingRule: %v", err)
 	}
-	rules, err = c.GetAllRSSAutoDownloadingRules(ctx)
+	rules, err = c.GetRSSAutoDownloadingRules(ctx)
 	if err != nil {
-		t.Fatalf("GetAllRSSAutoDownloadingRules (after rename): %v", err)
+		t.Fatalf("GetRSSAutoDownloadingRules (after rename): %v", err)
 	}
 	if _, ok := rules[ruleName]; ok {
 		t.Fatalf("old rule name %q still exists", ruleName)
@@ -369,7 +369,7 @@ func TestRSSDomain(t *testing.T) {
 		t.Fatalf("new rule name %q not found after rename", newRuleName)
 	}
 	// ── clone rule (not documented in the wiki, qBittorrent ≥ 5.3) ─
-	_ = c.RemoveRSSAutoDownloadingRule(ctx, "test-rule-clone")
+	_ = c.DeleteRSSAutoDownloadingRule(ctx, "test-rule-clone")
 	if err := c.CloneRSSAutoDownloadingRule(ctx, "test-rule-params", "test-rule-clone"); !serverVersionAtLeast(t, c, ctx, 5, 3) {
 		if !isHTTPStatus(err, http.StatusNotFound) {
 			t.Fatalf("CloneRSSAutoDownloadingRule before 5.3: expected a 404 HTTPError, got %v", err)
@@ -378,9 +378,9 @@ func TestRSSDomain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CloneRSSAutoDownloadingRule: %v", err)
 		}
-		cloned, err := c.GetAllRSSAutoDownloadingRules(ctx)
+		cloned, err := c.GetRSSAutoDownloadingRules(ctx)
 		if err != nil {
-			t.Fatalf("GetAllRSSAutoDownloadingRules (after clone): %v", err)
+			t.Fatalf("GetRSSAutoDownloadingRules (after clone): %v", err)
 		}
 		source, clone := cloned["test-rule-params"], cloned["test-rule-clone"]
 		if !reflect.DeepEqual(encodedKeys(t, source), encodedKeys(t, clone)) {
@@ -389,11 +389,11 @@ func TestRSSDomain(t *testing.T) {
 		if err := c.CloneRSSAutoDownloadingRule(ctx, "qbtapi-no-such-rule", "qbtapi-clone-of-nothing"); err != nil {
 			t.Errorf("CloneRSSAutoDownloadingRule of an unknown rule: %v", err)
 		}
-		if after, _ := c.GetAllRSSAutoDownloadingRules(ctx); after["qbtapi-clone-of-nothing"].Enabled || len(after) != len(cloned) {
+		if after, _ := c.GetRSSAutoDownloadingRules(ctx); after["qbtapi-clone-of-nothing"].Enabled || len(after) != len(cloned) {
 			t.Errorf("cloning an unknown rule created something: %v", after)
 		}
-		if err := c.RemoveRSSAutoDownloadingRule(ctx, "test-rule-clone"); err != nil {
-			t.Fatalf("RemoveRSSAutoDownloadingRule (clone): %v", err)
+		if err := c.DeleteRSSAutoDownloadingRule(ctx, "test-rule-clone"); err != nil {
+			t.Fatalf("DeleteRSSAutoDownloadingRule (clone): %v", err)
 		}
 		// export, remove, import back
 		rulesFile, err := c.ExportRSSAutoDownloadingRules(ctx)
@@ -404,15 +404,15 @@ func TestRSSDomain(t *testing.T) {
 		if err := json.Unmarshal(rulesFile, &exported); err != nil || !reflect.DeepEqual(encodedKeys(t, exported["test-rule-params"]), encodedKeys(t, source)) {
 			t.Fatalf("exported rules file does not hold the rule: %v (%.300s)", err, rulesFile)
 		}
-		if err := c.RemoveRSSAutoDownloadingRule(ctx, "test-rule-params"); err != nil {
-			t.Fatalf("RemoveRSSAutoDownloadingRule (before import): %v", err)
+		if err := c.DeleteRSSAutoDownloadingRule(ctx, "test-rule-params"); err != nil {
+			t.Fatalf("DeleteRSSAutoDownloadingRule (before import): %v", err)
 		}
 		if err := c.ImportRSSAutoDownloadingRules(ctx, rulesFile); err != nil {
 			t.Fatalf("ImportRSSAutoDownloadingRules: %v", err)
 		}
-		imported, err := c.GetAllRSSAutoDownloadingRules(ctx)
+		imported, err := c.GetRSSAutoDownloadingRules(ctx)
 		if err != nil {
-			t.Fatalf("GetAllRSSAutoDownloadingRules (after import): %v", err)
+			t.Fatalf("GetRSSAutoDownloadingRules (after import): %v", err)
 		}
 		if !reflect.DeepEqual(encodedKeys(t, imported["test-rule-params"]), encodedKeys(t, source)) {
 			t.Errorf("imported rule differs: %+v vs %+v", imported["test-rule-params"], source)
@@ -430,13 +430,13 @@ func TestRSSDomain(t *testing.T) {
 		}
 	}
 	for _, name := range []string{newRuleName, "test-rule-params"} {
-		if err := c.RemoveRSSAutoDownloadingRule(ctx, name); err != nil {
-			t.Fatalf("RemoveRSSAutoDownloadingRule (%s): %v", name, err)
+		if err := c.DeleteRSSAutoDownloadingRule(ctx, name); err != nil {
+			t.Fatalf("DeleteRSSAutoDownloadingRule (%s): %v", name, err)
 		}
 	}
-	rules, err = c.GetAllRSSAutoDownloadingRules(ctx)
+	rules, err = c.GetRSSAutoDownloadingRules(ctx)
 	if err != nil {
-		t.Fatalf("GetAllRSSAutoDownloadingRules (after remove): %v", err)
+		t.Fatalf("GetRSSAutoDownloadingRules (after remove): %v", err)
 	}
 	for _, name := range []string{newRuleName, "test-rule-params"} {
 		if _, ok := rules[name]; ok {

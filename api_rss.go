@@ -92,9 +92,9 @@ func (c *Client) AddRSSFeed(ctx context.Context, url string, options *AddRSSFeed
 	Remove item
 */
 
-// RemoveRSSItem removes a folder or feed at the given path.
+// DeleteRSSItem deletes the folder or feed at the given path (rss/removeItem).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-item
-func (c *Client) RemoveRSSItem(ctx context.Context, path string) (err error) {
+func (c *Client) DeleteRSSItem(ctx context.Context, path string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "removeItem", map[string]string{
 		"path": path,
 	}, nil)
@@ -133,16 +133,13 @@ func (c *Client) MoveRSSItem(ctx context.Context, itemPath, destPath string) (er
 	Get all items
 */
 
-// GetAllRSSItems returns the RSS tree: the root folder, containing feeds and sub-folders.
+// GetRSSItems returns the RSS tree: the root folder, containing feeds and sub-folders (rss/items).
 // If withData is true, the feeds also carry their current data (title, last build date, loading and error
-// flags, articles). withData is optional and can be nil (false).
+// flags, articles).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-all-items
-func (c *Client) GetAllRSSItems(ctx context.Context, withData *bool) (root RSSFolder, err error) {
-	var params map[string]string
-	if withData != nil {
-		params = map[string]string{
-			"withData": strconv.FormatBool(*withData),
-		}
+func (c *Client) GetRSSItems(ctx context.Context, withData bool) (root RSSFolder, err error) {
+	params := map[string]string{
+		"withData": strconv.FormatBool(withData),
 	}
 	req, err := c.requestBuild(ctx, "GET", rssAPIName, "items", params, nil)
 	if err != nil {
@@ -428,15 +425,16 @@ func (ra RSSArticle) MarshalJSON() ([]byte, error) {
 	Mark as read
 */
 
-// MarkRSSItemAsRead marks an RSS feed or a specific article as read.
-// If articleID is provided, only that article is marked as read.
+// MarkRSSItemAsRead marks the articles of the RSS folder or feed itemPath as read, or only the article
+// articleID (RSSArticle.ID) of the feed itemPath when articleID is not empty (an empty articleID marks the
+// whole item). An unknown item or article is silently ignored by the server.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#mark-as-read
-func (c *Client) MarkRSSItemAsRead(ctx context.Context, itemPath string, articleID *string) (err error) {
+func (c *Client) MarkRSSItemAsRead(ctx context.Context, itemPath, articleID string) (err error) {
 	params := map[string]string{
 		"itemPath": itemPath,
 	}
-	if articleID != nil {
-		params["articleId"] = *articleID
+	if articleID != "" {
+		params["articleId"] = articleID
 	}
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "markAsRead", params, nil)
 	if err != nil {
@@ -474,7 +472,7 @@ func (c *Client) RefreshRSSItem(ctx context.Context, itemPath string) (err error
 */
 
 // RSSAutoDownloadingRule represents an auto-downloading rule for RSS feeds. A rule returned by
-// GetAllRSSAutoDownloadingRules can be passed back to SetRSSAutoDownloadingRule unchanged.
+// GetRSSAutoDownloadingRules can be passed back to SetRSSAutoDownloadingRule unchanged.
 //
 // When TorrentParams is non nil (every rule returned by the server has it), the server reads the options of
 // the added torrents from it and ignores the legacy SavePath, AssignedCategory, AddPaused and
@@ -565,8 +563,8 @@ type RSSTorrentParams struct {
 	SeedMode                 *bool                 `json:"seed_mode,omitempty"`           // Add in seed mode, skipping the hash check (qBittorrent ≥ 5.3)
 	ContentLayout            *ContentLayout        `json:"content_layout,omitempty"`      // Content layout, nil for the global setting
 	UseAutoTMM               *bool                 `json:"use_auto_tmm,omitempty"`        // Use Automatic Torrent Management, nil for the global setting
-	UploadLimit              *Speed                `json:"-"`                             // Upload speed limit. UnlimitedSpeedLimit if unlimited (-1 on the wire).
-	DownloadLimit            *Speed                `json:"-"`                             // Download speed limit. UnlimitedSpeedLimit if unlimited (-1 on the wire).
+	UploadLimit              *Speed                `json:"-"`                             // Upload speed limit. UnlimitedSpeedLimit() if unlimited (-1 on the wire, a zero Speed is sent as -1 too), at most 2147483647 bytes/s
+	DownloadLimit            *Speed                `json:"-"`                             // Download speed limit. UnlimitedSpeedLimit() if unlimited (-1 on the wire, a zero Speed is sent as -1 too), at most 2147483647 bytes/s
 	RatioLimit               *float64              `json:"ratio_limit,omitempty"`         // Share ratio limit. NoRatioLimit means no limit, GlobalRatioLimit means use the global limit.
 	SeedingTimeLimit         *time.Duration        `json:"-"`                             // Seeding time limit (minutes on the wire). NoSeedingTimeLimit means no limit, GlobalSeedingTimeLimit means use the global limit.
 	InactiveSeedingTimeLimit *time.Duration        `json:"-"`                             // Inactive seeding time limit (minutes on the wire). NoSeedingTimeLimit means no limit, GlobalSeedingTimeLimit means use the global limit.
@@ -612,8 +610,8 @@ func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
 		InactiveSeedingTimeLimit *int64 `json:"inactive_seeding_time_limit,omitempty"` // Inactive seeding time limit (minutes)
 	}{
 		mask:                     mask(rtp),
-		UploadLimit:              optionalSpeedToLimit(rtp.UploadLimit, -1),
-		DownloadLimit:            optionalSpeedToLimit(rtp.DownloadLimit, -1),
+		UploadLimit:              optionalSpeedToLimit(rtp.UploadLimit, speedLimitUnlimitedParameter),
+		DownloadLimit:            optionalSpeedToLimit(rtp.DownloadLimit, speedLimitUnlimitedParameter),
 		SeedingTimeLimit:         optionalDurationToMinutes(rtp.SeedingTimeLimit),
 		InactiveSeedingTimeLimit: optionalDurationToMinutes(rtp.InactiveSeedingTimeLimit),
 	}
@@ -623,6 +621,17 @@ func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
 // SetRSSAutoDownloadingRule creates or updates an auto-downloading rule.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-auto-downloading-rule
 func (c *Client) SetRSSAutoDownloadingRule(ctx context.Context, ruleName string, rule RSSAutoDownloadingRule) (err error) {
+	if rule.TorrentParams != nil {
+		for name, limit := range map[string]*Speed{"UploadLimit": rule.TorrentParams.UploadLimit, "DownloadLimit": rule.TorrentParams.DownloadLimit} {
+			if limit == nil {
+				continue
+			}
+			if _, err = speedLimitParameter(*limit); err != nil {
+				err = fmt.Errorf("invalid TorrentParams.%s: %w", name, err)
+				return
+			}
+		}
+	}
 	ruleJSON, err := json.Marshal(rule)
 	if err != nil {
 		err = fmt.Errorf("marshaling rule failed: %w", err)
@@ -667,9 +676,9 @@ func (c *Client) RenameRSSAutoDownloadingRule(ctx context.Context, ruleName, new
 	Remove auto-downloading rule
 */
 
-// RemoveRSSAutoDownloadingRule removes an auto-downloading rule.
+// DeleteRSSAutoDownloadingRule deletes an auto-downloading rule (rss/removeRule).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-auto-downloading-rule
-func (c *Client) RemoveRSSAutoDownloadingRule(ctx context.Context, ruleName string) (err error) {
+func (c *Client) DeleteRSSAutoDownloadingRule(ctx context.Context, ruleName string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "removeRule", map[string]string{
 		"ruleName": ruleName,
 	}, nil)
@@ -687,9 +696,9 @@ func (c *Client) RemoveRSSAutoDownloadingRule(ctx context.Context, ruleName stri
 	Get all auto-downloading rules
 */
 
-// GetAllRSSAutoDownloadingRules returns all auto-downloading rules.
+// GetRSSAutoDownloadingRules returns every auto-downloading rule, keyed by rule name (rss/rules).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-all-auto-downloading-rules
-func (c *Client) GetAllRSSAutoDownloadingRules(ctx context.Context) (rules map[string]RSSAutoDownloadingRule, err error) {
+func (c *Client) GetRSSAutoDownloadingRules(ctx context.Context) (rules map[string]RSSAutoDownloadingRule, err error) {
 	req, err := c.requestBuild(ctx, "GET", rssAPIName, "rules", nil, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -705,10 +714,12 @@ func (c *Client) GetAllRSSAutoDownloadingRules(ctx context.Context) (rules map[s
 	Get all articles matching a rule
 */
 
-// GetAllArticlesMatchingRule returns all articles that match a given rule, grouped by feed name.
+// GetRSSArticlesMatchingRule returns the articles matching a rule, their titles grouped by feed name
+// (rss/matchingArticles).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-all-articles-matching-a-rule
-func (c *Client) GetAllArticlesMatchingRule(ctx context.Context, ruleName string) (articles map[string][]string, err error) {
-	req, err := c.requestBuild(ctx, "GET", rssAPIName, "matchingArticles", map[string]string{
+func (c *Client) GetRSSArticlesMatchingRule(ctx context.Context, ruleName string) (articles map[string][]string, err error) {
+	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	req, err := c.requestBuild(ctx, "POST", rssAPIName, "matchingArticles", map[string]string{
 		"ruleName": ruleName,
 	}, nil)
 	if err != nil {
@@ -807,7 +818,7 @@ func (c *Client) CloneRSSAutoDownloadingRule(ctx context.Context, sourceName, cl
 
 // ExportRSSAutoDownloadingRules returns the auto-downloading rules as a JSON rules file (the
 // "rss-downloader-rules.json" document of the WebUI, an object keyed by rule name), suitable for
-// ImportRSSAutoDownloadingRules on this or another server. Use GetAllRSSAutoDownloadingRules for typed rules.
+// ImportRSSAutoDownloadingRules on this or another server. Use GetRSSAutoDownloadingRules for typed rules.
 // Older servers answer with a 404 HTTPError.
 // Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24842).
 func (c *Client) ExportRSSAutoDownloadingRules(ctx context.Context) (rulesFile []byte, err error) {

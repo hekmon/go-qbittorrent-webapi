@@ -52,7 +52,7 @@ func (c *Client) GetAPIVersion(ctx context.Context) (version string, err error) 
 
 // BuildInfo contains the build information (versions of the libraries) of the server.
 type BuildInfo struct {
-	QT         string `json:"qt"`         // QT version
+	Qt         string `json:"qt"`         // Qt version
 	LibTorrent string `json:"libtorrent"` // libtorrent version
 	Boost      string `json:"boost"`      // Boost version
 	OpenSSL    string `json:"openssl"`    // OpenSSL version
@@ -205,9 +205,9 @@ type ApplicationPreferences struct {
 	// undocumented
 	UseUnwantedFolder         *bool   `json:"use_unwanted_folder,omitempty"`           // True if the files not selected for download are kept in a ".unwanted" folder
 	AutoTMMEnabled            *bool   `json:"auto_tmm_enabled,omitempty"`              // True if Automatic Torrent Management is enabled by default
-	TorrentChangedTmmEnabled  *bool   `json:"torrent_changed_tmm_enabled,omitempty"`   // True if torrent should be relocated when its Category changes
-	SavePathChangedTmmEnabled *bool   `json:"save_path_changed_tmm_enabled,omitempty"` // True if torrent should be relocated when the default save path changes
-	CategoryChangedTmmEnabled *bool   `json:"category_changed_tmm_enabled,omitempty"`  // True if torrent should be relocated when its Category's save path changes
+	TorrentChangedTMMEnabled  *bool   `json:"torrent_changed_tmm_enabled,omitempty"`   // True if torrent should be relocated when its Category changes
+	SavePathChangedTMMEnabled *bool   `json:"save_path_changed_tmm_enabled,omitempty"` // True if torrent should be relocated when the default save path changes
+	CategoryChangedTMMEnabled *bool   `json:"category_changed_tmm_enabled,omitempty"`  // True if torrent should be relocated when its Category's save path changes
 	SavePath                  *string `json:"save_path,omitempty"`                     // Default save path for torrents, separated by slashes
 	TempPathEnabled           *bool   `json:"temp_path_enabled,omitempty"`             // True if folder for incomplete torrents is enabled
 	TempPath                  *string `json:"temp_path,omitempty"`                     // Path for incomplete torrents, separated by slashes
@@ -238,7 +238,7 @@ type ApplicationPreferences struct {
 	MailNotificationSMTP    *string `json:"mail_notification_smtp,omitempty"`    // smtp server for e-mail notifications
 	// undocumented
 	MailNotificationEncryptionType *SMTPEncryptionType `json:"mail_notification_encryption_type,omitempty"` // Encryption of the smtp connection (qBittorrent ≥ 5.3, replaces mail_notification_ssl_enabled)
-	MailNotificationSslEnabled     *bool               `json:"mail_notification_ssl_enabled,omitempty"`     // True if smtp server requires SSL connection (qBittorrent ≤ 5.2, see MailNotificationEncryptionType)
+	MailNotificationSSLEnabled     *bool               `json:"mail_notification_ssl_enabled,omitempty"`     // True if smtp server requires SSL connection (qBittorrent ≤ 5.2, see MailNotificationEncryptionType)
 	MailNotificationAuthEnabled    *bool               `json:"mail_notification_auth_enabled,omitempty"`    // True if smtp server requires authentication
 	MailNotificationUsername       *string             `json:"mail_notification_username,omitempty"`        // Username for smtp authentication
 	MailNotificationPassword       *string             `json:"mail_notification_password,omitempty"`        // Password for smtp authentication
@@ -308,8 +308,8 @@ type ApplicationPreferences struct {
 	UpLimit            *int                `json:"up_limit,omitempty"`            // Global upload speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
 	AltDlLimit         *int                `json:"alt_dl_limit,omitempty"`        // Alternative global download speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
 	AltUpLimit         *int                `json:"alt_up_limit,omitempty"`        // Alternative global upload speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
-	BittorrentProtocol *BittorrentProtocol `json:"bittorrent_protocol,omitempty"` // Bittorrent Protocol to use
-	LimitUtpRate       *bool               `json:"limit_utp_rate,omitempty"`      // True if [du]l_limit should be applied to uTP connections
+	BitTorrentProtocol *BitTorrentProtocol `json:"bittorrent_protocol,omitempty"` // Bittorrent Protocol to use
+	LimitUTPRate       *bool               `json:"limit_utp_rate,omitempty"`      // True if [du]l_limit should be applied to uTP connections
 	LimitTCPOverhead   *bool               `json:"limit_tcp_overhead,omitempty"`  // True if [du]l_limit should be applied to estimated TCP overhead (service data: e.g. packet headers)
 	LimitLanPeers      *bool               `json:"limit_lan_peers,omitempty"`     // True if [du]l_limit should be applied to peers on the LAN
 	SchedulerEnabled   *bool               `json:"scheduler_enabled,omitempty"`   // True if alternative limits should be applied according to schedule
@@ -345,7 +345,7 @@ type ApplicationPreferences struct {
 	MaxInactiveSeedingTime *int `json:"max_inactive_seeding_time,omitempty"` // Global inactive seeding time limit in minutes (-1 if disabled)
 	// undocumented
 	ShareLimitsMode    *ShareLimitsMode `json:"share_limits_mode,omitempty"`    // How the global share limits combine (qBittorrent ≥ 5.3)
-	MaxRatioAct        *MaxRatioAct     `json:"max_ratio_act,omitempty"`        // Action performed when a torrent reaches a global share limit
+	MaxRatioAct        *MaxRatioAction  `json:"max_ratio_act,omitempty"`        // Action performed when a torrent reaches a global share limit
 	AddTrackersEnabled *bool            `json:"add_trackers_enabled,omitempty"` // Enable automatic adding of trackers to new torrents
 	AddTrackers        *string          `json:"add_trackers,omitempty"`         // Newline-separated list of trackers to add to new torrents
 	// undocumented
@@ -359,7 +359,7 @@ type ApplicationPreferences struct {
 	WebUIDomainList                  *string `json:"web_ui_domain_list,omitempty"`                   // Semicolon-separated list of domains to accept when performing Host header validation
 	WebUIAddress                     *string `json:"web_ui_address,omitempty"`                       // IP address to use for the WebUI
 	WebUIPort                        *int    `json:"web_ui_port,omitempty"`                          // WebUI port
-	WebUIUpnp                        *bool   `json:"web_ui_upnp,omitempty"`                          // True if UPnP is used for the WebUI port
+	WebUIUPnP                        *bool   `json:"web_ui_upnp,omitempty"`                          // True if UPnP is used for the WebUI port
 	UseHTTPS                         *bool   `json:"use_https,omitempty"`                            // True if WebUI HTTPS access is enabled
 	WebUIHTTPSCertPath               *string `json:"web_ui_https_cert_path,omitempty"`               // Path to SSL certificate
 	WebUIHTTPSKeyPath                *string `json:"web_ui_https_key_path,omitempty"`                // Path to SSL keyfile
@@ -375,10 +375,10 @@ type ApplicationPreferences struct {
 	WebUISessionsCountLimit *int `json:"web_ui_sessions_count_limit,omitempty"` // Maximum number of simultaneous WebUI sessions (qBittorrent ≥ 5.3)
 	// undocumented
 	WebUIAPIKey                        *string `json:"web_ui_api_key,omitempty"`                         // WebUI API key, empty if none (qBittorrent ≥ 5.2, read-only: ignored when setting). This is a secret.
-	AlternativeWebuiEnabled            *bool   `json:"alternative_webui_enabled,omitempty"`              // True if an alternative WebUI should be used
-	AlternativeWebuiPath               *string `json:"alternative_webui_path,omitempty"`                 // File path to the alternative WebUI
+	AlternativeWebUIEnabled            *bool   `json:"alternative_webui_enabled,omitempty"`              // True if an alternative WebUI should be used
+	AlternativeWebUIPath               *string `json:"alternative_webui_path,omitempty"`                 // File path to the alternative WebUI
 	WebUIClickjackingProtectionEnabled *bool   `json:"web_ui_clickjacking_protection_enabled,omitempty"` // True if WebUI clickjacking protection is enabled
-	WebUICsrfProtectionEnabled         *bool   `json:"web_ui_csrf_protection_enabled,omitempty"`         // True if WebUI CSRF protection is enabled
+	WebUICSRFProtectionEnabled         *bool   `json:"web_ui_csrf_protection_enabled,omitempty"`         // True if WebUI CSRF protection is enabled
 	WebUISecureCookieEnabled           *bool   `json:"web_ui_secure_cookie_enabled,omitempty"`           // True if WebUI cookie Secure flag is enabled
 	WebUIHostHeaderValidationEnabled   *bool   `json:"web_ui_host_header_validation_enabled,omitempty"`  // True if WebUI host header validation is enabled
 	WebUIUseCustomHTTPHeadersEnabled   *bool   `json:"web_ui_use_custom_http_headers_enabled,omitempty"` // Enable custom http headers
@@ -455,7 +455,7 @@ type ApplicationPreferences struct {
 	BdecodeDepthLimit *int `json:"bdecode_depth_limit,omitempty"` // Maximum nesting depth of a bdecoded .torrent file
 	// undocumented
 	BdecodeTokenLimit *int `json:"bdecode_token_limit,omitempty"` // Maximum number of tokens of a bdecoded .torrent file
-	AsyncIoThreads    *int `json:"async_io_threads,omitempty"`    // Number of asynchronous I/O threads
+	AsyncIOThreads    *int `json:"async_io_threads,omitempty"`    // Number of asynchronous I/O threads
 	// undocumented
 	HashingThreads    *int `json:"hashing_threads,omitempty"`     // Number of piece hashing threads
 	FilePoolSize      *int `json:"file_pool_size,omitempty"`      // Maximum number of simultaneously open files
@@ -530,6 +530,19 @@ type ApplicationPreferences struct {
 	WebTorrentSTUNServer *string `json:"webtorrent_stun_server,omitempty"` // STUN server used for WebTorrent NAT traversal (qBittorrent ≥ 5.3)
 }
 
+// preferencesSecretKeys are the preferences holding a credential: String and GoString never print them.
+var preferencesSecretKeys = []string{
+	"web_ui_password",            // WebUIPassword
+	"web_ui_api_key",             // WebUIAPIKey
+	"proxy_password",             // ProxyPassword
+	"mail_notification_password", // MailNotificationPassword
+	"dyndns_password",            // DynDNSPassword
+}
+
+// preferencesRedactedValue replaces a non empty credential when the preferences are printed.
+const preferencesRedactedValue = "[redacted]"
+
+// getMap returns the preferences that are set as a map of their JSON keys, the credentials redacted.
 func (ap ApplicationPreferences) getMap() (data map[string]any) {
 	payload, err := json.Marshal(ap)
 	if err != nil {
@@ -540,15 +553,23 @@ func (ap ApplicationPreferences) getMap() (data map[string]any) {
 		// This should never happen
 		panic(err)
 	}
+	for _, key := range preferencesSecretKeys {
+		if value, set := data[key]; set && value != "" {
+			data[key] = preferencesRedactedValue
+		}
+	}
 	return
 }
 
-// String prints the preferences that are set (non nil fields) as a map of their JSON keys.
+// String prints the preferences that are set (non nil fields) as a map of their JSON keys. The credentials
+// (WebUIPassword, WebUIAPIKey, ProxyPassword, MailNotificationPassword, DynDNSPassword) are printed as
+// "[redacted]" when not empty.
 func (ap ApplicationPreferences) String() string {
 	return fmt.Sprintf("%v", ap.getMap())
 }
 
-// GoString prints the preferences that are set (non nil fields) as a map of their JSON keys (%#v).
+// GoString prints the preferences that are set (non nil fields) as a map of their JSON keys (%#v), the
+// credentials redacted as by String.
 func (ap ApplicationPreferences) GoString() string {
 	return fmt.Sprintf("%+v", ap.getMap())
 }
@@ -578,7 +599,7 @@ func (m TorrentFileAutoDeleteMode) String() string {
 	case TorrentFileAutoDeleteAlways:
 		return "Always"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(m))
 	}
 }
 
@@ -627,7 +648,7 @@ func (sd SchedulerDays) String() string {
 	case SchedulerDaysEverySunday:
 		return "Every Sunday"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(sd))
 	}
 }
 
@@ -640,22 +661,22 @@ func (sd SchedulerDays) Ptr() *SchedulerDays {
 type EncryptionMode uint8
 
 const (
-	EncryptionPrefered EncryptionMode = 0 // Allow both encrypted and unencrypted connections
-	EncryptionForceOn  EncryptionMode = 1 // By forcing encryption on you won't be able to use unencrypted connections
-	EncryptionForceOff EncryptionMode = 2 // By forcing encryption off you won't be able to use encrypted connections
+	EncryptionPreferred EncryptionMode = 0 // Allow both encrypted and unencrypted connections
+	EncryptionForceOn   EncryptionMode = 1 // By forcing encryption on you won't be able to use unencrypted connections
+	EncryptionForceOff  EncryptionMode = 2 // By forcing encryption off you won't be able to use encrypted connections
 )
 
 // String returns a human readable description of the value.
 func (em EncryptionMode) String() string {
 	switch em {
-	case EncryptionPrefered:
+	case EncryptionPreferred:
 		return "Prefer encryption"
 	case EncryptionForceOn:
 		return "Force encryption on"
 	case EncryptionForceOff:
 		return "Force encryption off"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(em))
 	}
 }
 
@@ -724,22 +745,22 @@ func (tcro TorrentContentRemoveOption) Ptr() *TorrentContentRemoveOption {
 type DynDNSService int8
 
 const (
-	DynDNSNone DynDNSService = -1 // No service (invalid configuration)
-	DynDNS     DynDNSService = 0  // Use DynDNS
-	NoIP       DynDNSService = 1  // Use NOIP
+	DynDNSServiceNone   DynDNSService = -1 // No service (invalid configuration)
+	DynDNSServiceDynDNS DynDNSService = 0  // Use DynDNS
+	DynDNSServiceNoIP   DynDNSService = 1  // Use NOIP
 )
 
 // String returns a human readable description of the value.
 func (d DynDNSService) String() string {
 	switch d {
-	case DynDNSNone:
+	case DynDNSServiceNone:
 		return "None"
-	case DynDNS:
+	case DynDNSServiceDynDNS:
 		return "Use DynDNS"
-	case NoIP:
+	case DynDNSServiceNoIP:
 		return "Use NoIP"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(d))
 	}
 }
 
@@ -748,63 +769,63 @@ func (d DynDNSService) Ptr() *DynDNSService {
 	return &d
 }
 
-// MaxRatioAct is the action performed when a torrent reaches a global share limit.
-// Any other value is applied as MaxRatioActStop by the server.
-type MaxRatioAct uint8
+// MaxRatioAction is the action performed when a torrent reaches a global share limit (ApplicationPreferences.MaxRatioAct).
+// Any other value is applied as MaxRatioActionStop by the server.
+type MaxRatioAction uint8
 
 const (
-	MaxRatioActStop               MaxRatioAct = 0 // Stop torrent
-	MaxRatioActRemove             MaxRatioAct = 1 // Remove torrent (keeping its content)
-	MaxRatioActEnableSuperSeeding MaxRatioAct = 2 // Enable super seeding for the torrent
-	MaxRatioActRemoveWithContent  MaxRatioAct = 3 // Remove torrent and its content
+	MaxRatioActionStop               MaxRatioAction = 0 // Stop torrent
+	MaxRatioActionRemove             MaxRatioAction = 1 // Remove torrent (keeping its content)
+	MaxRatioActionEnableSuperSeeding MaxRatioAction = 2 // Enable super seeding for the torrent
+	MaxRatioActionRemoveWithContent  MaxRatioAction = 3 // Remove torrent and its content
 )
 
 // String returns a human readable description of the value.
-func (m MaxRatioAct) String() string {
+func (m MaxRatioAction) String() string {
 	switch m {
-	case MaxRatioActStop:
+	case MaxRatioActionStop:
 		return "Stop torrent"
-	case MaxRatioActRemove:
+	case MaxRatioActionRemove:
 		return "Remove torrent"
-	case MaxRatioActEnableSuperSeeding:
+	case MaxRatioActionEnableSuperSeeding:
 		return "Enable super seeding for torrent"
-	case MaxRatioActRemoveWithContent:
+	case MaxRatioActionRemoveWithContent:
 		return "Remove torrent and its files"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(m))
 	}
 }
 
 // Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
-func (m MaxRatioAct) Ptr() *MaxRatioAct {
+func (m MaxRatioAction) Ptr() *MaxRatioAction {
 	return &m
 }
 
-// BittorrentProtocol is the BitTorrent transport protocol used.
-type BittorrentProtocol uint8
+// BitTorrentProtocol is the BitTorrent transport protocol used.
+type BitTorrentProtocol uint8
 
 const (
-	BittorrentProtocolTCPAndUTP BittorrentProtocol = 0 // TCP and μTP
-	BittorrentProtocolTCP       BittorrentProtocol = 1 // TCP
-	BittorrentProtocolUTP       BittorrentProtocol = 2 // μTP
+	BitTorrentProtocolTCPAndUTP BitTorrentProtocol = 0 // TCP and μTP
+	BitTorrentProtocolTCP       BitTorrentProtocol = 1 // TCP
+	BitTorrentProtocolUTP       BitTorrentProtocol = 2 // μTP
 )
 
 // String returns a human readable description of the value.
-func (b BittorrentProtocol) String() string {
+func (b BitTorrentProtocol) String() string {
 	switch b {
-	case BittorrentProtocolTCPAndUTP:
+	case BitTorrentProtocolTCPAndUTP:
 		return "TCP and μTP"
-	case BittorrentProtocolTCP:
+	case BitTorrentProtocolTCP:
 		return "TCP"
-	case BittorrentProtocolUTP:
+	case BitTorrentProtocolUTP:
 		return "μTP"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(b))
 	}
 }
 
 // Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
-func (b BittorrentProtocol) Ptr() *BittorrentProtocol {
+func (b BitTorrentProtocol) Ptr() *BitTorrentProtocol {
 	return &b
 }
 
@@ -827,7 +848,7 @@ func (u UploadChokingAlgorithm) String() string {
 	case UploadChokingAlgorithmAntiLeech:
 		return "Anti-leech"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(u))
 	}
 }
 
@@ -852,7 +873,7 @@ func (u UploadSlotsBehavior) String() string {
 	case UploadSlotsBehaviorUploadRateBased:
 		return "Upload rate based"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(u))
 	}
 }
 
@@ -877,7 +898,7 @@ func (u UTPTCPMixedMode) String() string {
 	case UTPTCPMixedModePeerProportional:
 		return "Peer proportional"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(u))
 	}
 }
 
@@ -911,7 +932,7 @@ func (d DiskIOType) String() string {
 	case DiskIOTypePreadPwrite:
 		return "pread/pwrite"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(d))
 	}
 }
 
@@ -936,7 +957,7 @@ func (d DiskIOReadMode) String() string {
 	case DiskIOReadModeEnableOSCache:
 		return "Enable OS cache"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(d))
 	}
 }
 
@@ -964,7 +985,7 @@ func (d DiskIOWriteMode) String() string {
 	case DiskIOWriteModeWriteThrough:
 		return "Write-through"
 	default:
-		return "Unknown"
+		return unknownEnumString(int64(d))
 	}
 }
 
@@ -1036,6 +1057,7 @@ func (c Cookie) MarshalJSON() ([]byte, error) {
 }
 
 // GetCookies returns the cookies that are sent by qBittorrent when downloading .torrent files.
+// qBittorrent ≥ 5.1 (documented in the wiki of 5.0, but added by 5.1): older servers answer with a 404 HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-cookies
 func (c *Client) GetCookies(ctx context.Context) (cookies []Cookie, err error) {
 	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "cookies", nil, nil)
@@ -1050,6 +1072,7 @@ func (c *Client) GetCookies(ctx context.Context) (cookies []Cookie, err error) {
 }
 
 // SetCookies sets the cookies that are sent by qBittorrent when downloading .torrent files.
+// qBittorrent ≥ 5.1 (documented in the wiki of 5.0, but added by 5.1): older servers answer with a 404 HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-cookies
 func (c *Client) SetCookies(ctx context.Context, cookies []Cookie) (err error) {
 	// First we need to marshal the cookies as json (the server rejects `null`: send an empty array instead)
@@ -1133,7 +1156,8 @@ func (c *Client) GetFreeSpaceAtPath(ctx context.Context, path string) (freeSpace
 		err = errors.New("path can't be empty")
 		return
 	}
-	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "getFreeSpaceAtPath", map[string]string{
+	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "getFreeSpaceAtPath", map[string]string{
 		"path": path,
 	}, nil)
 	if err != nil {
@@ -1200,7 +1224,8 @@ func (c *Client) GetDirectoryContent(ctx context.Context, dirPath string, mode D
 	if err != nil {
 		return
 	}
-	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "getDirectoryContent", parameters, nil)
+	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "getDirectoryContent", parameters, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
 		return
@@ -1288,7 +1313,8 @@ func (c *Client) GetDirectoryContentWithMetadata(ctx context.Context, dirPath st
 		return
 	}
 	parameters["withMetadata"] = "true"
-	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "getDirectoryContent", parameters, nil)
+	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "getDirectoryContent", parameters, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
 		return
@@ -1338,7 +1364,8 @@ func (c *Client) GetNetworkInterfaces(ctx context.Context) (interfaces []Network
 // empty list.
 // Not documented in the wiki (qBittorrent ≥ 5.0).
 func (c *Client) GetNetworkInterfaceAddresses(ctx context.Context, interfaceID string) (addresses []netip.Addr, err error) {
-	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "networkInterfaceAddressList", map[string]string{
+	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "networkInterfaceAddressList", map[string]string{
 		"iface": interfaceID,
 	}, nil)
 	if err != nil {
@@ -1358,9 +1385,12 @@ func (c *Client) GetNetworkInterfaceAddresses(ctx context.Context, interfaceID s
 // RotateAPIKey generates a new WebUI API key and returns it: it replaces the previous key, which stops working
 // at once. Any authentication mode may call it. When the client itself uses APIKeyAuth, it switches to the
 // new key after the call succeeds (requests already in flight with the old key may fail with a 403 HTTPError).
-// Older servers answer with a 404 HTTPError.
+// Concurrent calls on the same client are serialized, so that it always ends up with the last key the server
+// generated. Older servers answer with a 404 HTTPError.
 // Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/23212).
 func (c *Client) RotateAPIKey(ctx context.Context) (key string, err error) {
+	c.rotationLock.Lock()
+	defer c.rotationLock.Unlock()
 	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "rotateAPIKey", nil, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)

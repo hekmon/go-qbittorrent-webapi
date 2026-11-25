@@ -124,16 +124,37 @@ type SearchJob struct {
 	Plugins []string `json:"plugins"` // Plugins used by the search (the special selectors are resolved, qBittorrent ≥ 5.3)
 }
 
-// GetSearchStatus returns the status of search jobs.
-// If id is nil, all jobs are returned.
+// GetSearchStatus returns the status of the search job id. An unknown job gives a 404 HTTPError. The server
+// gives every job a positive ID: id must be positive (the server reads 0 as "every job", see GetSearchStatuses).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-search-status
-func (c *Client) GetSearchStatus(ctx context.Context, id *int) (jobs []SearchJob, err error) {
-	var params map[string]string
-	if id != nil {
-		params = map[string]string{
-			"id": strconv.Itoa(*id),
-		}
+func (c *Client) GetSearchStatus(ctx context.Context, id int) (job SearchJob, err error) {
+	if id <= 0 {
+		err = fmt.Errorf("search job ID must be positive (got %d)", id)
+		return
 	}
+	jobs, err := c.getSearchStatuses(ctx, map[string]string{
+		"id": strconv.Itoa(id),
+	})
+	if err != nil {
+		return
+	}
+	if len(jobs) != 1 {
+		err = fmt.Errorf("expected the status of 1 search job, the server returned %d", len(jobs))
+		return
+	}
+	job = jobs[0]
+	return
+}
+
+// GetSearchStatuses returns the status of every search job.
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-search-status
+func (c *Client) GetSearchStatuses(ctx context.Context) (jobs []SearchJob, err error) {
+	jobs, err = c.getSearchStatuses(ctx, nil)
+	return
+}
+
+// getSearchStatuses is the shared implementation of GetSearchStatus and GetSearchStatuses.
+func (c *Client) getSearchStatuses(ctx context.Context, params map[string]string) (jobs []SearchJob, err error) {
 	req, err := c.requestBuild(ctx, "GET", searchAPIName, "status", params, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -160,13 +181,13 @@ type SearchResults struct {
 // SearchResult represents a single search result.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-search-results
 type SearchResult struct {
-	DescrLink  string      `json:"descrLink"`  // URL of the torrent's description page (empty if the plugin does not provide it)
-	FileName   string      `json:"fileName"`   // Name of the file
-	FileSize   cunits.Bits `json:"-"`          // Size of the file (0 if unknown: the server sends -1 or 0)
-	FileURL    string      `json:"fileUrl"`    // Torrent download link (usually either .torrent file or magnet link)
-	NbLeechers int         `json:"nbLeechers"` // Number of leechers, -1 if unknown
-	NbSeeders  int         `json:"nbSeeders"`  // Number of seeders, -1 if unknown
-	SiteURL    string      `json:"siteUrl"`    // URL of the torrent site
+	DescriptionURL string      `json:"descrLink"`  // URL of the torrent's description page (empty if the plugin does not provide it)
+	FileName       string      `json:"fileName"`   // Name of the file
+	FileSize       cunits.Bits `json:"-"`          // Size of the file (0 if unknown: the server sends -1 or 0)
+	FileURL        string      `json:"fileUrl"`    // Torrent download link (usually either .torrent file or magnet link)
+	NumLeechers    int         `json:"nbLeechers"` // Number of leechers, -1 if unknown
+	NumSeeders     int         `json:"nbSeeders"`  // Number of seeders, -1 if unknown
+	SiteURL        string      `json:"siteUrl"`    // URL of the torrent site
 	// undocumented
 	EngineName string `json:"engineName"` // Name of the plugin that found the result
 	// undocumented
@@ -208,18 +229,21 @@ func (sr SearchResult) MarshalJSON() ([]byte, error) {
 	return json.Marshal(tmp)
 }
 
-// GetSearchResults returns the results of a search job. limit (0 or negative for no limit) and offset
-// (negative to count backwards from the end) are optional and can be nil.
+// GetSearchResults returns the results of the search job id, from offset (0 for the first result; a negative
+// offset counts from the end, e.g. -10 for the 10 last results) and at most limit of them (0, or a negative
+// limit, for every result). An offset beyond the number of results (or before the first one) gives a 409
+// HTTPError, an unknown job a 404 HTTPError. SearchResults.Total is always the total number of results.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-search-results
-func (c *Client) GetSearchResults(ctx context.Context, id int, limit, offset *int) (results SearchResults, err error) {
+func (c *Client) GetSearchResults(ctx context.Context, id, limit, offset int) (results SearchResults, err error) {
 	params := map[string]string{
 		"id": strconv.Itoa(id),
 	}
-	if limit != nil {
-		params["limit"] = strconv.Itoa(*limit)
+	// 0 is the server default of both (absent parameters read as 0)
+	if limit != 0 {
+		params["limit"] = strconv.Itoa(limit)
 	}
-	if offset != nil {
-		params["offset"] = strconv.Itoa(*offset)
+	if offset != 0 {
+		params["offset"] = strconv.Itoa(offset)
 	}
 	req, err := c.requestBuild(ctx, "GET", searchAPIName, "results", params, nil)
 	if err != nil {
@@ -291,9 +315,10 @@ func (c *Client) GetSearchPlugins(ctx context.Context) (plugins []SearchPlugin, 
 	Install search plugin
 */
 
-// InstallSearchPlugin installs one or more search plugins from the given sources.
+// InstallSearchPlugins installs one or more search plugins from the given sources (URLs or paths of the plugin
+// files as seen by the server) (search/installPlugin).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#install-search-plugin
-func (c *Client) InstallSearchPlugin(ctx context.Context, sources []string) (err error) {
+func (c *Client) InstallSearchPlugins(ctx context.Context, sources []string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "installPlugin", map[string]string{
 		"sources": strings.Join(sources, searchListSeparator),
 	}, nil)
@@ -311,9 +336,9 @@ func (c *Client) InstallSearchPlugin(ctx context.Context, sources []string) (err
 	Uninstall search plugin
 */
 
-// UninstallSearchPlugin uninstalls one or more search plugins by name.
+// UninstallSearchPlugins uninstalls one or more search plugins by name (search/uninstallPlugin).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#uninstall-search-plugin
-func (c *Client) UninstallSearchPlugin(ctx context.Context, names []string) (err error) {
+func (c *Client) UninstallSearchPlugins(ctx context.Context, names []string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "uninstallPlugin", map[string]string{
 		"names": strings.Join(names, searchListSeparator),
 	}, nil)
@@ -331,12 +356,13 @@ func (c *Client) UninstallSearchPlugin(ctx context.Context, names []string) (err
 	Enable search plugin
 */
 
-// EnableSearchPlugin enables or disables one or more search plugins by name.
+// SetSearchPluginsEnabled enables (true) or disables (false) one or more search plugins by name
+// (search/enablePlugin).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#enable-search-plugin
-func (c *Client) EnableSearchPlugin(ctx context.Context, names []string, enable bool) (err error) {
+func (c *Client) SetSearchPluginsEnabled(ctx context.Context, names []string, enabled bool) (err error) {
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "enablePlugin", map[string]string{
 		"names":  strings.Join(names, searchListSeparator),
-		"enable": strconv.FormatBool(enable),
+		"enable": strconv.FormatBool(enabled),
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)

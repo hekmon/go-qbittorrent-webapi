@@ -73,29 +73,22 @@ func main() {
 	}
 	fmt.Printf("qBittorrent build info: %+v\n", buildInfos)
 
-	// App prefs
+	// App prefs (only the fields set are sent: the others keep their value)
 	appPrefs, err := client.GetApplicationPreferences(context.TODO())
 	if err != nil {
 		panic(err)
 	}
-	fmt.Printf("qBittorrent application preferences:\n%s\n\n", appPrefs)
-	prefs := qbtapi.ApplicationPreferences{
-		AlternativeWebuiEnabled: qbtapi.Bool(true),
-	}
-	fmt.Println(prefs)
-	err = client.SetApplicationPreferences(context.TODO(), prefs)
+	fmt.Printf("default save path: %s, queueing: %t\n", *appPrefs.SavePath, *appPrefs.QueueingEnabled)
+	err = client.SetApplicationPreferences(context.TODO(), qbtapi.ApplicationPreferences{
+		QueueingEnabled: qbtapi.Bool(true),
+	})
 	if err != nil {
 		panic(err)
 	}
 	fmt.Println("Prefs set.")
-	appPrefs, err = client.GetApplicationPreferences(context.TODO())
-	if err != nil {
-		panic(err)
-	}
-	fmt.Printf("qBittorrent new application preferences:\n%s\n\n", appPrefs)
 
 	// Torrents listing
-	torrents, err := client.GetTorrentList(context.TODO(), &qbtapi.ListFilters{
+	torrents, err := client.GetTorrentList(context.TODO(), &qbtapi.TorrentListFilters{
 		State: qbtapi.FilterStateActive.Ptr(),
 	})
 	if err != nil {
@@ -107,7 +100,7 @@ func main() {
 	}
 
 	// Add torrents
-	files, err := qbtapi.ReadTorrentsFiles([]string{"/mnt/d/Downloads/ubuntu-25.04-desktop-amd64.iso.torrent"})
+	files, err := qbtapi.ReadTorrentFiles([]string{"/mnt/d/Downloads/ubuntu-25.04-desktop-amd64.iso.torrent"})
 	if err != nil {
 		panic(err)
 	}
@@ -115,19 +108,21 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	const exampleTag = "qbtapi-example" // marks the torrents added here
 	result, err := client.AddNewTorrents(context.TODO(), files, []*url.URL{trURL}, &qbtapi.AddNewTorrentsOptions{
 		Stopped:       qbtapi.Bool(true),
 		ContentLayout: qbtapi.ContentLayoutSubfolder.Ptr(),
+		Tags:          []string{exampleTag},
 	})
 	if err != nil {
 		panic(err)
 	}
 	// the summary is only filled by qBittorrent >= 5.2 (older servers stay at zero values)
 	fmt.Printf("torrents added: %d added, %d pending, %d failed\n", result.SuccessCount, result.PendingCount, result.FailureCount)
-	time.Sleep(3 * time.Second)
+	time.Sleep(3 * time.Second) // the torrent added by URL is downloaded asynchronously
 
-	// List all torrents for deletion
-	torrents, err = client.GetTorrentList(context.TODO(), nil)
+	// Delete the torrents added above (and only them), with their files
+	torrents, err = client.GetTorrentList(context.TODO(), &qbtapi.TorrentListFilters{Tag: qbtapi.String(exampleTag)})
 	if err != nil {
 		panic(err)
 	}
@@ -135,7 +130,12 @@ func main() {
 	for index, torrent := range torrents {
 		hashes[index] = torrent.Hash
 	}
-	if err = client.DeleteTorrents(context.TODO(), hashes, true); err != nil {
+	if len(hashes) > 0 {
+		if err = client.DeleteTorrents(context.TODO(), hashes, true); err != nil {
+			panic(err)
+		}
+	}
+	if err = client.DeleteTags(context.TODO(), []string{exampleTag}); err != nil {
 		panic(err)
 	}
 	fmt.Printf("Deleted %d torrents\n", len(hashes))
@@ -194,14 +194,15 @@ if err := client.SetApplicationPreferences(ctx, prefs); err != nil {
 
 ## Share limits
 
-A zero `qbtapi.ShareLimits` means "limits of 0" (the limit action triggers immediately). Start from `qbtapi.GlobalShareLimits` and override what you need; the `No*Limit` / `Global*Limit` constants express "no limit" and "use the global limit":
+Every `nil` field of `qbtapi.ShareLimits` follows the global setting: `qbtapi.ShareLimits{}` resets a torrent to the global limits. Set only what you need; `NoRatioLimit` / `NoSeedingTimeLimit` mean "no limit":
 
 ```go
-limits := qbtapi.GlobalShareLimits
-limits.RatioLimit = 2
-limits.SeedingTimeLimit = 48 * time.Hour
-limits.InactiveSeedingTimeLimit = qbtapi.NoSeedingTimeLimit
-limits.Action = qbtapi.ShareLimitActionStop // qBittorrent >= 5.2
+limits := qbtapi.ShareLimits{
+	RatioLimit:               qbtapi.Float64(2),
+	SeedingTimeLimit:         qbtapi.Duration(48 * time.Hour),
+	InactiveSeedingTimeLimit: qbtapi.Duration(qbtapi.NoSeedingTimeLimit),
+	Action:                   qbtapi.ShareLimitActionStop.Ptr(), // qBittorrent >= 5.2
+}
 if err := client.SetTorrentShareLimits(ctx, []string{hash}, limits); err != nil {
 	panic(err)
 }
@@ -209,7 +210,7 @@ if err := client.SetTorrentShareLimits(ctx, []string{hash}, limits); err != nil 
 
 ## Incremental sync
 
-`GetMainData` returns the raw delta of the `sync/maindata` endpoint: after the first (full) response, only the changed keys are sent and the absent ones are `nil` pointers. To follow the server state, keep a `qbtapi.MainData` value and call `SyncMainData` once per poll: it requests the changes since the last response and merges them (new, changed and removed torrents, categories, tags, trackers and the server state). The zero value is ready for the first call.
+`GetMainDataDelta` returns the raw delta of the `sync/maindata` endpoint: after the first (full) response, only the changed keys are sent and the absent ones are `nil` pointers. To follow the server state, keep a `qbtapi.MainData` value and call `SyncMainData` once per poll: it requests the changes since the last response and merges them (new, changed and removed torrents, categories, tags, trackers and the server state). The zero value is ready for the first call.
 
 ```go
 var state qbtapi.MainData
@@ -219,7 +220,7 @@ for range time.Tick(2 * time.Second) {
 		panic(err)
 	}
 	for hash := range delta.Torrents {
-		torrent := state.Torrents[hash] // complete, merged TorrentInfos
+		torrent := state.Torrents[hash] // complete, merged TorrentInfo
 		fmt.Printf("%s: %s %.1f%% %v\n", torrent.Name, torrent.State, torrent.Progress*100, torrent.DownloadSpeed)
 	}
 	for _, hash := range delta.TorrentsRemoved {
@@ -270,11 +271,14 @@ if err := client.Login(ctx); errors.Is(err, qbtapi.ErrNoLoginSession) {
 scripts/test-matrix.sh                 # every supported version, one after the other
 scripts/test-matrix.sh 5.2.4           # a single version (or several: 5.0.0 5.3.1)
 scripts/test-matrix.sh -j              # every version in parallel
-scripts/test-matrix.sh 5.3.1 -- -v -run TestTorrentsDomain   # extra `go test` arguments after --
+scripts/test-matrix.sh 5.3.1 -- -run TestTorrentsDomain   # extra `go test` arguments after --
 scripts/test-matrix.sh -k 5.3.1        # keep the container afterwards (prints how to remove it)
+scripts/test-matrix.sh --strict        # also fail on any skipped test that is not a version gate
 ```
 
-For each version the script sets the variables the tests read: `QBT_ADDR` (a localhost port from `QBT_MATRIX_BASE_PORT`, default 18480, +1 per version), `QBT_USER` / `QBT_PASS` (the temporary WebUI password of the container), and the optional fixtures `QBT_TEST_CREATOR_SOURCE` (a file for the torrent creator), `QBT_TEST_SEARCH_PLUGIN` (an offline search plugin from `testdata/`) and `QBT_TEST_SMTP_SERVER` / `QBT_TEST_SMTP_SPOOL` (an SMTP sink from `testdata/`). Logs go to a new directory under `$TMPDIR` (printed at start), and the containers are removed on exit unless `-k` is given.
+The summary lists the skipped tests of each version: a "version gate" (the server version lacks the feature the test covers) or "unexpected" (anything else, e.g. a missing fixture); `--strict` fails a version on an unexpected skip. A test skips for a version gate with `skipVersionGate`; every other failure condition fails the test.
+
+For each version the script sets the variables the tests read: `QBT_ADDR` (a localhost port from `QBT_MATRIX_BASE_PORT`, default 18480, +1 per version), `QBT_USER` / `QBT_PASS` (the temporary WebUI password of the container), and the optional fixtures `QBT_TEST_CREATOR_SOURCE` (a file for the torrent creator), `QBT_TEST_SEARCH_PLUGIN` (an offline search plugin from `testdata/`) `QBT_TEST_SMTP_SERVER` / `QBT_TEST_SMTP_SPOOL` (an SMTP sink from `testdata/`) and `QBT_TEST_TRACKER` / `QBT_TEST_TRACKER_SPOOL` (an HTTP tracker from `testdata/` recording the announces). Logs go to a new directory under `$TMPDIR` (printed at start), and the containers are removed on exit unless `-k` is given.
 
 To test against your own server instead, set `QBT_ADDR` and either `QBT_USER` + `QBT_PASS` or `QBT_API_KEY` (qBittorrent ≥ 5.2) and run `go test ./...`. The integration tests change the server state (they add and remove torrents, categories, tags, RSS items, and change then restore preferences): use a disposable server.
 
@@ -296,8 +300,8 @@ Every endpoint of qBittorrent 5.0 to 5.3 is implemented: the ones documented in 
 - [x] Get application preferences
 - [x] Set application preferences
 - [x] Get default save path
-- [x] Get cookies
-- [x] Set cookies
+- [x] Get cookies (qBittorrent ≥ 5.1)
+- [x] Set cookies (qBittorrent ≥ 5.1)
 - [x] Get directory content, with metadata on qBittorrent ≥ 5.2 (not documented in the wiki, qBittorrent ≥ 5.0)
 - [x] Get network interfaces (not documented in the wiki, qBittorrent ≥ 5.0)
 - [x] Get network interface addresses (not documented in the wiki, qBittorrent ≥ 5.0)
@@ -314,8 +318,8 @@ Every endpoint of qBittorrent 5.0 to 5.3 is implemented: the ones documented in 
 
 ### Sync
 
-- [x] Get main data
-- [x] Get torrent peers data
+- [x] Get main data (`GetMainDataDelta`; `SyncMainData` merges the deltas)
+- [x] Get torrent peers data (`GetTorrentPeersDelta`; `SyncTorrentPeers` merges the deltas)
 
 ### Transfer info
 
@@ -368,7 +372,7 @@ Every endpoint of qBittorrent 5.0 to 5.3 is implemented: the ones documented in 
 - [x] Get all categories
 - [x] Add new category
 - [x] Edit category
-- [x] Remove categories
+- [x] Remove categories (`DeleteCategories`)
 - [x] Add torrent tags
 - [x] Remove torrent tags
 - [x] Get all tags
@@ -376,7 +380,7 @@ Every endpoint of qBittorrent 5.0 to 5.3 is implemented: the ones documented in 
 - [x] Delete tags
 - [x] Set automatic torrent management
 - [x] Toggle sequential download
-- [x] Set first/last piece priority (`ToggleFirstLastPiecePrio`: the endpoint toggles it)
+- [x] Set first/last piece priority (`ToggleTorrentFirstLastPiecePriority`: the endpoint toggles it)
 - [x] Set force start
 - [x] Set super seeding
 - [x] Rename file
@@ -402,14 +406,14 @@ Every endpoint of qBittorrent 5.0 to 5.3 is implemented: the ones documented in 
 
 - [x] Add folder
 - [x] Add feed
-- [x] Remove item
+- [x] Remove item (`DeleteRSSItem`)
 - [x] Move item
 - [x] Get all items
 - [x] Mark as read
 - [x] Refresh item
 - [x] Set auto-downloading rule
 - [x] Rename auto-downloading rule
-- [x] Remove auto-downloading rule
+- [x] Remove auto-downloading rule (`DeleteRSSAutoDownloadingRule`)
 - [x] Get all auto-downloading rules
 - [x] Get all articles matching a rule
 - [x] Set feed URL (not documented in the wiki, qBittorrent ≥ 5.0)
@@ -422,13 +426,13 @@ Every endpoint of qBittorrent 5.0 to 5.3 is implemented: the ones documented in 
 
 - [x] Start search
 - [x] Stop search
-- [x] Get search status
+- [x] Get search status (`GetSearchStatus` for one job, `GetSearchStatuses` for every job)
 - [x] Get search results
 - [x] Delete search
 - [x] Get search plugins
 - [x] Install search plugin
 - [x] Uninstall search plugin
-- [x] Enable search plugin
+- [x] Enable search plugin (`SetSearchPluginsEnabled`)
 - [x] Update search plugins
 - [x] Download search result torrent (not documented in the wiki, qBittorrent ≥ 5.0)
 

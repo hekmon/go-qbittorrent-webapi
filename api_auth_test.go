@@ -3,13 +3,19 @@ package qbtapi
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/hashicorp/go-cleanhttp"
 )
 
 // exerciseClient proves a client is authenticated: a full read (version, preferences, main data, torrent
@@ -22,8 +28,8 @@ func exerciseClient(t *testing.T, ctx context.Context, client *Client, tag strin
 	if prefs, err := client.GetApplicationPreferences(ctx); err != nil || prefs.WebUIPort == nil {
 		t.Fatalf("GetApplicationPreferences: %v", err)
 	}
-	if data, err := client.GetMainData(ctx, 0); err != nil || !data.FullUpdate {
-		t.Fatalf("GetMainData: full_update=%v (%v)", data.FullUpdate, err)
+	if data, err := client.GetMainDataDelta(ctx, 0); err != nil || !data.FullUpdate {
+		t.Fatalf("GetMainDataDelta: full_update=%v (%v)", data.FullUpdate, err)
 	}
 	if _, err := client.GetTorrentList(ctx, nil); err != nil {
 		t.Fatalf("GetTorrentList: %v", err)
@@ -34,13 +40,13 @@ func exerciseClient(t *testing.T, ctx context.Context, client *Client, tag strin
 	if err := client.CreateTags(ctx, []string{tag}); err != nil {
 		t.Fatalf("CreateTags: %v", err)
 	}
-	if tags, err := client.GetAllTags(ctx); err != nil || !slices.Contains(tags, tag) {
+	if tags, err := client.GetTags(ctx); err != nil || !slices.Contains(tags, tag) {
 		t.Fatalf("created tag %q not listed: %v (%v)", tag, tags, err)
 	}
 	if err := client.DeleteTags(ctx, []string{tag}); err != nil {
 		t.Fatalf("DeleteTags: %v", err)
 	}
-	if tags, err := client.GetAllTags(ctx); err != nil || slices.Contains(tags, tag) {
+	if tags, err := client.GetTags(ctx); err != nil || slices.Contains(tags, tag) {
 		t.Fatalf("deleted tag %q still listed: %v (%v)", tag, tags, err)
 	}
 }
@@ -143,6 +149,93 @@ func TestAuthenticationDomain(t *testing.T) {
 		messages, lastLogID = logMessagesSince(t, ctx, c, lastLogID)
 		if countContaining(messages, "attempt count: 1,") != 1 || countContaining(messages, "attempt count: 2,") != 1 || countContaining(messages, "WebAPI login success") != 1 {
 			t.Errorf("failed attempts and reset not logged as expected: %q", messages)
+		}
+		// the 403 of a missing session is the bare status text (what triggers the automatic login)
+		if err = client.Logout(ctx); err != nil {
+			t.Fatalf("Logout: %v", err)
+		}
+		req, err := client.requestBuild(ctx, "GET", applicationAPIName, "version", nil, nil)
+		if err != nil {
+			t.Fatalf("building request: %v", err)
+		}
+		var missing HTTPError
+		if err = client.requestExecute(req, nil, false); !errors.As(err, &missing) || !missing.isMissingSession() {
+			t.Errorf("request without session: expected the bare 403 of a missing session, got %#v", err)
+		}
+		// any other 403 (here AccessDenied: the server user cannot write to "/") is returned as is: no login,
+		// no replay of the request
+		counting := &requestCounter{transport: cleanhttp.DefaultPooledTransport()}
+		endpoint, err := url.Parse(os.Getenv("QBT_ADDR"))
+		if err != nil {
+			t.Fatalf("parsing QBT_ADDR: %v", err)
+		}
+		counted, err := New(endpoint, PasswordAuth(user, pass), WithHTTPClient(&http.Client{Transport: counting}))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err = counted.GetApplicationVersion(ctx); err != nil { // logs in
+			t.Fatalf("GetApplicationVersion: %v", err)
+		}
+		var denied HTTPError
+		err = counted.SetTorrentSavePath(ctx, []string{"0000000000000000000000000000000000000000"}, "/")
+		if !errors.As(err, &denied) || denied.StatusCode != http.StatusForbidden || denied.Message != "Cannot write to directory" || denied.isMissingSession() {
+			t.Errorf("SetTorrentSavePath to /: expected the AccessDenied 403 HTTPError, got %v", err)
+		}
+		if logins, attempts := counting.count("auth/login"), counting.count("torrents/setSavePath"); logins != 1 || attempts != 1 {
+			t.Errorf("AccessDenied 403: %d logins (want 1, the first request) and %d setSavePath requests (want 1)", logins, attempts)
+		}
+		if err = counted.Logout(ctx); err != nil {
+			t.Fatalf("Logout: %v", err)
+		}
+	})
+
+	// ── IPv6 literal endpoint (password auth: the login Origin keeps the brackets) ──
+	t.Run("password_ipv6_endpoint", func(t *testing.T) {
+		if user == "" || pass == "" {
+			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
+		}
+		endpoint, err := url.Parse(os.Getenv("QBT_ADDR"))
+		if err != nil {
+			t.Fatalf("parsing QBT_ADDR: %v", err)
+		}
+		// a TCP relay from the IPv6 loopback to the server, on the same port (the server checks the port of
+		// the Host header)
+		listener, err := net.Listen("tcp", net.JoinHostPort("::1", endpoint.Port()))
+		if err != nil {
+			t.Skipf("cannot listen on the IPv6 loopback with the server port: %v", err)
+		}
+		defer listener.Close()
+		go func() {
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer conn.Close()
+					upstream, err := net.Dial("tcp", endpoint.Host)
+					if err != nil {
+						return
+					}
+					defer upstream.Close()
+					go func() { _, _ = io.Copy(upstream, conn) }()
+					_, _ = io.Copy(conn, upstream)
+				}()
+			}
+		}()
+		ipv6, _ := url.Parse(fmt.Sprintf("%s://[::1]:%s", endpoint.Scheme, endpoint.Port()))
+		client, err := New(ipv6, PasswordAuth(user, pass))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err = client.Login(ctx); err != nil {
+			t.Fatalf("Login on %s: %v", ipv6, err)
+		}
+		if _, err = client.GetApplicationVersion(ctx); err != nil {
+			t.Fatalf("GetApplicationVersion on %s: %v", ipv6, err)
+		}
+		if err = client.Logout(ctx); err != nil {
+			t.Fatalf("Logout on %s: %v", ipv6, err)
 		}
 	})
 
@@ -304,7 +397,10 @@ func TestAuthenticationDomain(t *testing.T) {
 			}
 		}
 		if !address.IsValid() {
-			t.Skip("no login in the server log to learn the test client address from")
+			if usingAPIKey { // an API key suite may never have logged in
+				t.Skip("no login in the server log to learn the test client address from (the suite runs with QBT_API_KEY)")
+			}
+			t.Fatal("no login in the server log to learn the test client address from")
 		}
 		original, err := c.GetApplicationPreferences(ctx)
 		if err != nil {
@@ -347,4 +443,27 @@ func TestAuthenticationDomain(t *testing.T) {
 			t.Errorf("Logout without auth: %v", err)
 		}
 	})
+}
+
+// requestCounter is a transport counting the requests per API method ("scope/action").
+type requestCounter struct {
+	transport http.RoundTripper
+	lock      sync.Mutex
+	counts    map[string]int
+}
+
+func (rc *requestCounter) RoundTrip(req *http.Request) (*http.Response, error) {
+	rc.lock.Lock()
+	if rc.counts == nil {
+		rc.counts = map[string]int{}
+	}
+	rc.counts[strings.TrimPrefix(req.URL.Path, "/"+apiPrefix+"/")]++
+	rc.lock.Unlock()
+	return rc.transport.RoundTrip(req)
+}
+
+func (rc *requestCounter) count(method string) int {
+	rc.lock.Lock()
+	defer rc.lock.Unlock()
+	return rc.counts[method]
 }

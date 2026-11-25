@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hekmon/cunits/v3"
 )
@@ -43,10 +44,58 @@ const (
 	torrentAddFailureResponse = "Fails."
 )
 
+/*
+	URL parameters decoded twice by the server
+	(not documented in the wiki: src/webui/api/torrentscontroller.cpp and torrentcreatorcontroller.cpp)
+*/
+
+// After the form decoding of the request, some actions split a URL list on "|" and run
+// QUrl::fromPercentEncoding(url.toLatin1()) on each URL: its percent-escapes are decoded a second time and its
+// characters outside Latin-1 are lost. These actions are torrents/removeTrackers (qBittorrent ≥ 5.0.4),
+// addWebSeeds, editWebSeed and removeWebSeeds (every version having them, ≥ 5.1), reannounce (`urls`, ≥ 5.2),
+// fetchMetadata and saveMetadata (`source`, 5.2.0 to 5.3.0 only) and torrentcreator/addTask (`trackers` and
+// `urlSeeds`, ≥ 5.2).
+
+// escapeURLForDoubleDecoding percent-encodes '%', '|' and every non ASCII byte of rawURL: a server decoding
+// it once more (QUrl::fromPercentEncoding(value.toLatin1()), after splitting the list on "|") gets rawURL back
+// exactly. Only for the parameters every server version decodes twice.
+func escapeURLForDoubleDecoding(rawURL string) string {
+	return percentEncodeBytes(rawURL, func(b byte) bool {
+		return b == '%' || b == '|' || b >= utf8.RuneSelf
+	})
+}
+
+// escapeURLInvalidCharacters percent-encodes (as UTF-8) the characters a URI cannot contain: controls, space,
+// `"<>\^`+"`"+`{|}` and every non ASCII character, leaving '%' (and the existing escapes) alone. The result is
+// the same URL (the RFC 3987 IRI to URI mapping) and survives the second decoding of the servers that do one:
+// for the parameters only some server versions decode twice.
+func escapeURLInvalidCharacters(rawURL string) string {
+	return percentEncodeBytes(rawURL, func(b byte) bool {
+		return b <= ' ' || b >= 0x7f || strings.IndexByte("\"<>\\^`{|}", b) >= 0
+	})
+}
+
+// percentEncodeBytes returns s with every byte for which escape is true replaced by its %XX escape.
+func percentEncodeBytes(s string, escape func(b byte) bool) string {
+	const hexDigits = "0123456789ABCDEF"
+	var encoded strings.Builder
+	encoded.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if b := s[i]; escape(b) {
+			encoded.WriteByte('%')
+			encoded.WriteByte(hexDigits[b>>4])
+			encoded.WriteByte(hexDigits[b&0x0f])
+		} else {
+			encoded.WriteByte(b)
+		}
+	}
+	return encoded.String()
+}
+
 // AllTorrents is the special hash that targets every torrent of the server: pass []string{AllTorrents}
 // as the hashes of the methods that change several torrents (start, stop, delete, recheck, reannounce,
 // limit and share limit setters, tags, category, location, ...). The queue priority methods and the
-// limit getters do not support it; AddTrackers and RemoveTrackers support it on qBittorrent ≥ 5.2 only.
+// limit getters do not support it; AddTorrentTrackers and RemoveTorrentTrackers support it on qBittorrent ≥ 5.2 only.
 const AllTorrents = "all"
 
 /*
@@ -117,9 +166,9 @@ func (slm ShareLimitsMode) Ptr() *ShareLimitsMode {
 	Listing
 */
 
-// ListFilters contains all filters that can be applied to torrent listing.
+// TorrentListFilters contains all filters that can be applied to torrent listing.
 // All values will be automatically url encoded and so does not need pre encoding.
-type ListFilters struct {
+type TorrentListFilters struct {
 	State       *FilterState // Filter torrent list by state
 	Category    *string      // Get torrents with the given category (empty string means "without category"; nil parameter means "any category").
 	Tag         *string      // Get torrents with the given tag (empty string means "without tag"; nil parameter means "any tag")
@@ -127,16 +176,16 @@ type ListFilters struct {
 	ReverseSort *bool        // Enable reverse sorting. Defaults to false.
 	Limit       *int         // Limit the number of torrents returned.
 	Offset      *int         // Set offset (if less than 0, offset from end)
-	Hashes      []string     // Filter by hashes
+	Hashes      []string     // Filter by hashes (nil: no filter; an empty, non nil, slice matches no torrent: GetTorrentList then returns an empty list without any request, the server would read an empty `hashes` as no filter)
 	// undocumented
 	Private *bool // Only the torrents from private trackers (true) or only the public ones (false) (`private`)
 	// undocumented
-	IncludeFiles *bool // Fill TorrentInfos.Files with the content of each torrent having its metadata (`includeFiles`, qBittorrent ≥ 5.2, ignored before)
+	IncludeFiles *bool // Fill TorrentInfo.Files with the content of each torrent having its metadata (`includeFiles`, qBittorrent ≥ 5.2, ignored before)
 	// undocumented
-	IncludeTrackers *bool // Fill TorrentInfos.Trackers with the trackers of each torrent (`includeTrackers`, qBittorrent ≥ 5.1, ignored before)
+	IncludeTrackers *bool // Fill TorrentInfo.Trackers with the trackers of each torrent (`includeTrackers`, qBittorrent ≥ 5.1, ignored before)
 }
 
-func (lf ListFilters) getLowLevelRepr() (filters map[string]string) {
+func (lf TorrentListFilters) getLowLevelRepr() (filters map[string]string) {
 	filters = make(map[string]string, reflect.TypeOf(lf).NumField())
 	if lf.State != nil {
 		filters["filter"] = string(*lf.State)
@@ -174,7 +223,7 @@ func (lf ListFilters) getLowLevelRepr() (filters map[string]string) {
 	return
 }
 
-// FilterState filters the torrent list by state (ListFilters.State).
+// FilterState filters the torrent list by state (TorrentListFilters.State).
 type FilterState string
 
 const (
@@ -201,13 +250,19 @@ func (fs FilterState) Ptr() *FilterState {
 
 // GetTorrentList returns a torrent listing. filters are optional and can be nil.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-list
-func (c *Client) GetTorrentList(ctx context.Context, filters *ListFilters) (list []TorrentInfos, err error) {
+func (c *Client) GetTorrentList(ctx context.Context, filters *TorrentListFilters) (list []TorrentInfo, err error) {
 	var preparedFilters map[string]string
 	if filters != nil {
+		if filters.Hashes != nil && len(filters.Hashes) == 0 {
+			// no hash matches no torrent (the server would read an empty list as "no filter")
+			list = []TorrentInfo{}
+			return
+		}
 		preparedFilters = filters.getLowLevelRepr()
 	}
 	// build request
-	req, err := c.requestBuild(ctx, "GET", torrentsAPIName, "info", preparedFilters, nil)
+	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces (category and tag names)
+	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "info", preparedFilters, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
 		return
@@ -223,11 +278,11 @@ func (c *Client) GetTorrentList(ctx context.Context, filters *ListFilters) (list
 // no download speed, no share limit to reach while seeding, ...): 8640000 seconds (100 days).
 const InfiniteETA = 8640000 * time.Second
 
-// TorrentInfos contains the properties of a torrent, as listed by GetTorrentList.
+// TorrentInfo contains the properties of a torrent, as listed by GetTorrentList.
 // Timestamps the server reports as "never" or "unknown" (-1) are the zero time.Time (use IsZero()).
 // Sizes the server reports as -1 while the metadata is missing are 0.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-list
-type TorrentInfos struct {
+type TorrentInfo struct {
 	AddedOn      time.Time   `json:"-"`            // Time when the torrent was added to the client
 	AmountLeft   cunits.Bits `json:"-"`            // Amount of data left to download
 	AutoTMM      bool        `json:"auto_tmm"`     // Whether this torrent is managed by Automatic Torrent Management
@@ -248,15 +303,15 @@ type TorrentInfos struct {
 	CreationDate time.Time `json:"-"` // Torrent creation date (qBittorrent ≥ 5.2, zero while the metadata is missing)
 	// undocumented
 	DownloadPath       string        `json:"download_path"` // Path where this torrent's data is stored while incomplete (empty if not used)
-	DownloadSpeedLimit Speed         `json:"-"`             // Torrent download speed limit per second. UnlimitedSpeedLimit if unlimited (the server sends 0, the wiki says -1).
+	DownloadSpeedLimit Speed         `json:"-"`             // Torrent download speed limit per second. UnlimitedSpeedLimit() if unlimited (the server sends 0, the wiki says -1).
 	DownloadSpeed      Speed         `json:"-"`             // Torrent download speed per second
 	Downloaded         cunits.Bits   `json:"-"`             // Amount of data downloaded
 	DownloadedSession  cunits.Bits   `json:"-"`             // Amount of data downloaded this session
 	ETA                time.Duration `json:"-"`             // Torrent ETA. InfiniteETA if the torrent will never complete.
 	// undocumented
-	Files              []TorrentContent `json:"files,omitempty"` // Torrent content, as GetTorrentContents returns it without IsSeed (only with ListFilters.IncludeFiles, qBittorrent ≥ 5.2; nil otherwise and while the metadata is missing)
-	FirstLastPiecePrio bool             `json:"f_l_piece_prio"`  // True if first last piece are prioritized
-	ForceStart         bool             `json:"force_start"`     // True if force start is enabled for this torrent
+	Files                  []TorrentContent `json:"files,omitempty"` // Torrent content, as GetTorrentContents returns it without IsSeed (only with TorrentListFilters.IncludeFiles, qBittorrent ≥ 5.2; nil otherwise and while the metadata is missing)
+	FirstLastPiecePriority bool             `json:"f_l_piece_prio"`  // True if first last piece are prioritized
+	ForceStart             bool             `json:"force_start"`     // True if force start is enabled for this torrent
 	// undocumented
 	HasMetadata bool `json:"has_metadata"` // True once the torrent metadata is known (false for a magnet still fetching it)
 	// undocumented
@@ -272,14 +327,14 @@ type TorrentInfos struct {
 	InfohashV2             string        `json:"infohash_v2"`    // BitTorrent v2 info hash (empty for v1-only torrents)
 	Private                bool          `json:"-"`              // True if torrent is from a private tracker. The server sends `private` (null, decoded as false, while metadata is missing); `is_private` and `isPrivate` are accepted as fallbacks.
 	LastActivity           time.Time     `json:"-"`              // Last time when a chunk was downloaded/uploaded
-	MagnetURI              *url.URL      `json:"-"`              // Magnet URI corresponding to this torrent (use .Query() to access values)
+	MagnetURI              *url.URL      `json:"-"`              // Magnet URI corresponding to this torrent (use .Query() to access values), nil if the server sends none
 	MaxRatio               float64       `json:"max_ratio"`      // Effective maximum share ratio until torrent is stopped from seeding/uploading. NoRatioLimit if none.
 	MaxSeedingTime         time.Duration `json:"-"`              // Effective maximum seeding time until torrent is stopped from seeding (minutes on the wire). NoSeedingTimeLimit if none.
 	MaxInactiveSeedingTime time.Duration `json:"-"`              // Effective maximum inactive seeding time until torrent is stopped from seeding (minutes on the wire). NoSeedingTimeLimit if none.
 	Name                   string        `json:"name"`           // Torrent name
 	NumComplete            int           `json:"num_complete"`   // Number of seeds in the swarm
 	NumIncomplete          int           `json:"num_incomplete"` // Number of leechers in the swarm
-	NumLeechs              int           `json:"num_leechs"`     // Number of leechers connected to
+	NumLeeches             int           `json:"num_leechs"`     // Number of leechers connected to
 	NumSeeds               int           `json:"num_seeds"`      // Number of seeds connected to
 	// undocumented
 	PieceSize cunits.Bits `json:"-"` // Torrent piece size (qBittorrent ≥ 5.2, 0 while the metadata is missing)
@@ -310,41 +365,61 @@ type TorrentInfos struct {
 	Size            cunits.Bits     `json:"-"`                 // Total size of files selected for download
 	State           TorrentState    `json:"state"`             // Torrent state
 	SuperSeeding    bool            `json:"super_seeding"`     // True if super seeding is enabled
-	Tags            []string        `json:"-"`                 // Tag list of the torrent (comma-concatenated on the wire)
+	Tags            []string        `json:"-"`                 // Tag list of the torrent (comma-concatenated on the wire), nil if none
 	TimeActive      time.Duration   `json:"-"`                 // Total active time
 	TotalSize       cunits.Bits     `json:"-"`                 // Total size of all files in this torrent (including unselected ones, 0 while the metadata is missing)
 	// undocumented
 	TotalWasted cunits.Bits `json:"-"`       // Total data wasted for torrent (qBittorrent ≥ 5.2)
 	Tracker     string      `json:"tracker"` // The first tracker with working status. Returns empty string if no tracker is working.
 	// undocumented
-	Trackers []TorrentTracker `json:"trackers,omitempty"` // Trackers of the torrent, as GetTorrentTrackers returns them without the DHT, PeX and LSD pseudo-entries (only with ListFilters.IncludeTrackers, qBittorrent ≥ 5.1; nil otherwise)
+	Trackers []TorrentTracker `json:"trackers,omitempty"` // Trackers of the torrent, as GetTorrentTrackers returns them without the DHT, PeX and LSD pseudo-entries (only with TorrentListFilters.IncludeTrackers, qBittorrent ≥ 5.1; nil otherwise)
 	// undocumented
 	TrackersCount    int         `json:"trackers_count"` // Number of trackers of the torrent
-	UploadSpeedLimit Speed       `json:"-"`              // Torrent upload speed limit per second. UnlimitedSpeedLimit if unlimited (the server sends 0, the wiki says -1).
+	UploadSpeedLimit Speed       `json:"-"`              // Torrent upload speed limit per second. UnlimitedSpeedLimit() if unlimited (the server sends 0, the wiki says -1).
 	Uploaded         cunits.Bits `json:"-"`              // Amount of data uploaded
 	UploadedSession  cunits.Bits `json:"-"`              // Amount of data uploaded this session
 	UploadSpeed      Speed       `json:"-"`              // Torrent upload speed (per second)
 }
 
-// UnmarshalJSON decodes through TorrentInfosDelta, the single place where the torrent wire values are
+// UnmarshalJSON decodes through TorrentInfoDelta, the single place where the torrent wire values are
 // converted (shared with sync/maindata). Keys absent from data leave the zero value.
-func (ti *TorrentInfos) UnmarshalJSON(data []byte) (err error) {
-	var delta TorrentInfosDelta
+func (ti *TorrentInfo) UnmarshalJSON(data []byte) (err error) {
+	var delta TorrentInfoDelta
 	if err = json.Unmarshal(data, &delta); err != nil {
 		return
 	}
-	*ti = TorrentInfos{}
+	*ti = TorrentInfo{}
 	delta.ApplyTo(ti)
 	return
 }
 
-// MarshalJSON encodes through TorrentInfosDelta (every key is written, a nil MagnetURI as an empty string).
-func (ti TorrentInfos) MarshalJSON() ([]byte, error) {
+// MarshalJSON encodes through TorrentInfoDelta (every key is written, a nil MagnetURI as an empty string).
+func (ti TorrentInfo) MarshalJSON() ([]byte, error) {
 	delta := ti.delta()
 	if delta.MagnetURI == nil {
 		delta.MagnetURI = &url.URL{}
 	}
 	return json.Marshal(delta)
+}
+
+// ShareLimits returns the share limits configured on the torrent (RatioLimit, SeedingTimeLimit,
+// InactiveSeedingTimeLimit, ShareLimitAction and ShareLimitsMode) in the form SetTorrentShareLimits takes. A
+// limit following the global setting is reported with its global sentinel (GlobalRatioLimit,
+// GlobalSeedingTimeLimit, ShareLimitActionDefault, ShareLimitsModeDefault), which SetTorrentShareLimits treats
+// as a nil field; Action and Mode are nil when the server does not send them (before qBittorrent 5.2 and 5.3).
+func (ti TorrentInfo) ShareLimits() (limits ShareLimits) {
+	limits = ShareLimits{
+		RatioLimit:               Float64(ti.RatioLimit),
+		SeedingTimeLimit:         Duration(ti.SeedingTimeLimit),
+		InactiveSeedingTimeLimit: Duration(ti.InactiveSeedingTimeLimit),
+	}
+	if ti.ShareLimitAction != "" {
+		limits.Action = ti.ShareLimitAction.Ptr()
+	}
+	if ti.ShareLimitsMode != "" {
+		limits.Mode = ti.ShareLimitsMode.Ptr()
+	}
+	return
 }
 
 // TorrentState is the state of a torrent as reported by the server.
@@ -413,17 +488,17 @@ type TorrentGenericProperties struct {
 	TotalUploadedSession   cunits.Bits   `json:"-"`                    // Total data uploaded this session
 	TotalDownloaded        cunits.Bits   `json:"-"`                    // Total data downloaded for torrent
 	TotalDownloadedSession cunits.Bits   `json:"-"`                    // Total data downloaded this session
-	UploadLimit            Speed         `json:"-"`                    // Torrent upload limit. UnlimitedSpeedLimit if unlimited (-1 on the wire).
-	DownloadLimit          Speed         `json:"-"`                    // Torrent download limit. UnlimitedSpeedLimit if unlimited (-1 on the wire).
+	UploadLimit            Speed         `json:"-"`                    // Torrent upload limit. UnlimitedSpeedLimit() if unlimited (-1 on the wire).
+	DownloadLimit          Speed         `json:"-"`                    // Torrent download limit. UnlimitedSpeedLimit() if unlimited (-1 on the wire).
 	TimeElapsed            time.Duration `json:"-"`                    // Torrent elapsed time
 	SeedingTime            time.Duration `json:"-"`                    // Torrent elapsed time while complete
-	NbConnections          int           `json:"nb_connections"`       // Torrent connection count
-	NbConnectionsLimit     int           `json:"nb_connections_limit"` // Torrent connection count limit
+	ConnectionsCount       int           `json:"nb_connections"`       // Torrent connection count
+	ConnectionsLimit       int           `json:"nb_connections_limit"` // Torrent connection count limit
 	ShareRatio             float64       `json:"share_ratio"`          // Torrent share ratio
 	AdditionDate           time.Time     `json:"-"`                    // When this torrent was added
 	CompletionDate         time.Time     `json:"-"`                    // Torrent completion date (zero if not completed yet)
 	CreatedBy              string        `json:"created_by"`           // Torrent creator
-	DownloadSpeedAvg       Speed         `json:"-"`                    // Torrent average download speed (0 while it cannot be computed yet, -1 on the wire)
+	DownloadSpeedAverage   Speed         `json:"-"`                    // Torrent average download speed (0 while it cannot be computed yet, -1 on the wire)
 	DownloadSpeed          Speed         `json:"-"`                    // Torrent download speed
 	ETA                    time.Duration `json:"-"`                    // Torrent ETA. InfiniteETA if the torrent will never complete.
 	LastSeen               time.Time     `json:"-"`                    // Last seen complete date (zero if never)
@@ -435,7 +510,7 @@ type TorrentGenericProperties struct {
 	Seeds                  int           `json:"seeds"`                // Number of seeds connected to
 	SeedsTotal             int           `json:"seeds_total"`          // Number of seeds in the swarm
 	TotalSize              cunits.Bits   `json:"-"`                    // Torrent total size (0 while the metadata is missing)
-	UploadSpeedAvg         Speed         `json:"-"`                    // Torrent average upload speed (0 while it cannot be computed yet, -1 on the wire)
+	UploadSpeedAverage     Speed         `json:"-"`                    // Torrent average upload speed (0 while it cannot be computed yet, -1 on the wire)
 	UploadSpeed            Speed         `json:"-"`                    // Torrent upload speed
 	Private                bool          `json:"-"`                    // True if torrent is from a private tracker. The server sends `private` (null while metadata is missing) and the deprecated `is_private`; `isPrivate` (documented) is also accepted.
 	// undocumented
@@ -477,13 +552,13 @@ func (tgp *TorrentGenericProperties) UnmarshalJSON(data []byte) (err error) {
 		SeedingTime            int64 `json:"seeding_time"`             // Torrent elapsed time while complete (seconds)
 		AdditionDate           int64 `json:"addition_date"`            // When this torrent was added (unix timestamp)
 		CompletionDate         int64 `json:"completion_date"`          // Torrent completion date (unix timestamp), -1 if not completed
-		DownloadSpeedAvg       int64 `json:"dl_speed_avg"`             // Torrent average download speed (bytes/second), -1 if not computable yet
+		DownloadSpeedAverage   int64 `json:"dl_speed_avg"`             // Torrent average download speed (bytes/second), -1 if not computable yet
 		DownloadSpeed          int64 `json:"dl_speed"`                 // Torrent download speed (bytes/second)
 		ETA                    int64 `json:"eta"`                      // Torrent ETA (seconds), 8640000 if infinite
 		LastSeen               int64 `json:"last_seen"`                // Last seen complete date (unix timestamp), -1 if never
 		Reannounce             int64 `json:"reannounce"`               // Number of seconds until the next announce
 		TotalSize              int64 `json:"total_size"`               // Torrent total size (bytes), -1 while the metadata is missing
-		UploadSpeedAvg         int64 `json:"up_speed_avg"`             // Torrent average upload speed (bytes/second), -1 if not computable yet
+		UploadSpeedAverage     int64 `json:"up_speed_avg"`             // Torrent average upload speed (bytes/second), -1 if not computable yet
 		UploadSpeed            int64 `json:"up_speed"`                 // Torrent upload speed (bytes/second)
 		// `private` is preferred (null when metadata is missing), `is_private` (deprecated) and `isPrivate` (documented) are fallbacks.
 		PrivateKey     *bool `json:"private"`
@@ -515,13 +590,13 @@ func (tgp *TorrentGenericProperties) UnmarshalJSON(data []byte) (err error) {
 	tgp.SeedingTime = time.Duration(tmp.SeedingTime) * time.Second
 	tgp.AdditionDate = timeFromUnix(tmp.AdditionDate)
 	tgp.CompletionDate = timeFromUnix(tmp.CompletionDate)
-	tgp.DownloadSpeedAvg = speedFromRate(tmp.DownloadSpeedAvg)
+	tgp.DownloadSpeedAverage = speedFromRate(tmp.DownloadSpeedAverage)
 	tgp.DownloadSpeed = speedFromRate(tmp.DownloadSpeed)
 	tgp.ETA = time.Duration(tmp.ETA) * time.Second
 	tgp.LastSeen = timeFromUnix(tmp.LastSeen)
 	tgp.Reannounce = time.Duration(tmp.Reannounce) * time.Second
 	tgp.TotalSize = bitsFromBytes(tmp.TotalSize)
-	tgp.UploadSpeedAvg = speedFromRate(tmp.UploadSpeedAvg)
+	tgp.UploadSpeedAverage = speedFromRate(tmp.UploadSpeedAverage)
 	tgp.UploadSpeed = speedFromRate(tmp.UploadSpeed)
 	return
 }
@@ -545,13 +620,13 @@ func (tgp TorrentGenericProperties) MarshalJSON() ([]byte, error) {
 		SeedingTime            int64 `json:"seeding_time"`             // Torrent elapsed time while complete (seconds)
 		AdditionDate           int64 `json:"addition_date"`            // When this torrent was added (unix timestamp)
 		CompletionDate         int64 `json:"completion_date"`          // Torrent completion date (unix timestamp), -1 if not completed
-		DownloadSpeedAvg       int64 `json:"dl_speed_avg"`             // Torrent average download speed (bytes/second)
+		DownloadSpeedAverage   int64 `json:"dl_speed_avg"`             // Torrent average download speed (bytes/second)
 		DownloadSpeed          int64 `json:"dl_speed"`                 // Torrent download speed (bytes/second)
 		ETA                    int64 `json:"eta"`                      // Torrent ETA (seconds), 8640000 if infinite
 		LastSeen               int64 `json:"last_seen"`                // Last seen complete date (unix timestamp), -1 if never
 		Reannounce             int64 `json:"reannounce"`               // Number of seconds until the next announce
 		TotalSize              int64 `json:"total_size"`               // Torrent total size (bytes)
-		UploadSpeedAvg         int64 `json:"up_speed_avg"`             // Torrent average upload speed (bytes/second)
+		UploadSpeedAverage     int64 `json:"up_speed_avg"`             // Torrent average upload speed (bytes/second)
 		UploadSpeed            int64 `json:"up_speed"`                 // Torrent upload speed (bytes/second)
 		// Marshal both `private` (qBittorrent v5+) and the deprecated `is_private` (as the server does).
 		Private   bool `json:"private"`
@@ -573,13 +648,13 @@ func (tgp TorrentGenericProperties) MarshalJSON() ([]byte, error) {
 		SeedingTime:            int64(tgp.SeedingTime / time.Second),
 		AdditionDate:           timeToUnix(tgp.AdditionDate, timeNeverWireValue),
 		CompletionDate:         timeToUnix(tgp.CompletionDate, timeNeverWireValue),
-		DownloadSpeedAvg:       speedToRate(tgp.DownloadSpeedAvg),
+		DownloadSpeedAverage:   speedToRate(tgp.DownloadSpeedAverage),
 		DownloadSpeed:          speedToRate(tgp.DownloadSpeed),
 		ETA:                    int64(tgp.ETA / time.Second),
 		LastSeen:               timeToUnix(tgp.LastSeen, timeNeverWireValue),
 		Reannounce:             int64(tgp.Reannounce / time.Second),
 		TotalSize:              bitsToBytes(tgp.TotalSize),
-		UploadSpeedAvg:         speedToRate(tgp.UploadSpeedAvg),
+		UploadSpeedAverage:     speedToRate(tgp.UploadSpeedAverage),
 		UploadSpeed:            speedToRate(tgp.UploadSpeed),
 	}
 	return json.Marshal(tmp)
@@ -756,7 +831,7 @@ func (tts TorrentTrackerStatus) String() string {
 	case TorrentTrackerUnreachable:
 		return "unreachable"
 	default:
-		return strconv.Itoa(int(tts))
+		return unknownEnumString(int64(tts))
 	}
 }
 
@@ -793,17 +868,28 @@ func (c *Client) DeleteTorrents(ctx context.Context, hashes []string, deleteFile
 	new torrents
 */
 
-// ReadTorrentsFiles reads the content of all files in the provided paths and returns a map of filename to content.
+// ReadTorrentFiles reads the content of all files in the provided paths and returns a map of filename to content.
+// The map is keyed by base name: two paths with the same base name (e.g. a/x.torrent and b/x.torrent) give an
+// error instead of silently keeping only one of them.
 // Helper function for AddNewTorrents().
-func ReadTorrentsFiles(paths []string) (content map[string][]byte, err error) {
+func ReadTorrentFiles(paths []string) (content map[string][]byte, err error) {
 	content = make(map[string][]byte, len(paths))
+	pathOf := make(map[string]string, len(paths))
 	for _, path := range paths {
+		name := filepath.Base(path)
+		if previous, duplicate := pathOf[name]; duplicate {
+			content = nil
+			err = fmt.Errorf("files %q and %q have the same name %q", previous, path, name)
+			return
+		}
+		pathOf[name] = path
 		var fileContent []byte
 		if fileContent, err = os.ReadFile(path); err != nil {
+			content = nil
 			err = fmt.Errorf("reading file %q failed: %w", path, err)
 			return
 		}
-		content[filepath.Base(path)] = fileContent
+		content[name] = fileContent
 	}
 	return
 }
@@ -821,8 +907,8 @@ type AddNewTorrentsOptions struct {
 	StopCondition            *StopCondition    // Condition that automatically stops the torrent (`stopCondition`)
 	ContentLayout            *ContentLayout    // Filesystem structure of the content (`contentLayout`)
 	Rename                   *string           // Rename torrent
-	UploadLimit              *Speed            // Set torrent upload speed limit (/sec)
-	DownloadLimit            *Speed            // Set torrent download speed limit (/sec)
+	UploadLimit              *Speed            // Torrent upload speed limit (`upLimit`); UnlimitedSpeedLimit() or a zero Speed for no limit (sent as -1), at most 2147483647 bytes/s
+	DownloadLimit            *Speed            // Torrent download speed limit (`dlLimit`); UnlimitedSpeedLimit() or a zero Speed for no limit (sent as -1), at most 2147483647 bytes/s
 	RatioLimit               *float64          // Set torrent share ratio limit. NoRatioLimit and GlobalRatioLimit are accepted.
 	SeedingTimeLimit         *time.Duration    // Set torrent seeding time limit (converted to minutes). NoSeedingTimeLimit and GlobalSeedingTimeLimit are accepted.
 	InactiveSeedingTimeLimit *time.Duration    // Set torrent inactive seeding time limit (converted to minutes). NoSeedingTimeLimit and GlobalSeedingTimeLimit are accepted.
@@ -850,7 +936,7 @@ type AddNewTorrentsResult struct {
 }
 
 // AddNewTorrents adds new torrents. There must be at least one file content or URL.
-// Check the ReadTorrentsFiles() helper for files content. options can be nil.
+// Check the ReadTorrentFiles() helper for files content. options can be nil.
 // An error is returned only when nothing was added ("Fails." on qBittorrent < 5.2, a 409 HTTPError on newer
 // servers); a partial failure returns a nil error and is exposed by result.FailureCount. result is only
 // filled by qBittorrent ≥ 5.2 (older servers answer "Ok." and result stays zero).
@@ -945,7 +1031,13 @@ func (tw *TorrentWebSeed) UnmarshalJSON(data []byte) (err error) {
 	if err = json.Unmarshal(data, &tmp); err != nil {
 		return
 	}
-	if tw.URL, err = url.Parse(tmp.URL); err != nil {
+	tw.URL = nil // an empty url: no URL
+	if tmp.URL == "" {
+		return
+	}
+	// the server sends the URL "pretty decoded" (e.g. a raw space next to a %2B escape): escaping the characters
+	// a URI cannot contain keeps the escapes, which url.Parse would otherwise drop
+	if tw.URL, err = url.Parse(escapeURLInvalidCharacters(tmp.URL)); err != nil {
 		err = fmt.Errorf("parsing web seed URL failed: %w", err)
 		return
 	}
@@ -1063,7 +1155,7 @@ func (fp FilePriority) String() string {
 	case FilePriorityMaximum:
 		return "maximal"
 	default:
-		return strconv.Itoa(int(fp))
+		return unknownEnumString(int64(fp))
 	}
 }
 
@@ -1087,9 +1179,39 @@ func (fp FilePriority) validate() (err error) {
 	torrent pieces states
 */
 
-// GetTorrentPiecesStates returns the states of all pieces of a torrent.
+// PieceState is the download state of a torrent piece. Its underlying type is int, not uint8: encoding/json
+// would encode a []PieceState of uint8 as a base64 string instead of the array the server sends.
+type PieceState int
+
+const (
+	PieceStateNotDownloaded PieceState = 0 // Not downloaded yet
+	PieceStateDownloading   PieceState = 1 // Now downloading
+	PieceStateDownloaded    PieceState = 2 // Already downloaded
+)
+
+// String returns a human readable description of the value.
+func (ps PieceState) String() string {
+	switch ps {
+	case PieceStateNotDownloaded:
+		return "not downloaded"
+	case PieceStateDownloading:
+		return "downloading"
+	case PieceStateDownloaded:
+		return "downloaded"
+	default:
+		return unknownEnumString(int64(ps))
+	}
+}
+
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
+func (ps PieceState) Ptr() *PieceState {
+	return &ps
+}
+
+// GetTorrentPiecesStates returns the state of every piece of a torrent, in piece order (empty while the
+// metadata is missing).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-pieces-states
-func (c *Client) GetTorrentPiecesStates(ctx context.Context, hash string) (states []int, err error) {
+func (c *Client) GetTorrentPiecesStates(ctx context.Context, hash string) (states []PieceState, err error) {
 	req, err := c.requestBuild(ctx, "GET", torrentsAPIName, "pieceStates", map[string]string{
 		"hash": hash,
 	}, nil)
@@ -1190,14 +1312,19 @@ func (c *Client) RecheckTorrents(ctx context.Context, hashes []string) (err erro
 // ReannounceTorrents reannounces one or more torrents. With a nil (or empty) trackerURLs, every tracker
 // and the DHT are announced to; otherwise only the listed trackers of each torrent are (`urls`,
 // qBittorrent ≥ 5.2, not documented in the wiki: older servers ignore it and announce to every tracker;
-// the WebAPI changelog names this parameter `trackers`, the server reads `urls`).
+// the WebAPI changelog names this parameter `trackers`, the server reads `urls`). The tracker URLs are the
+// exact strings of GetTorrentTrackers (the library escapes them for the second decoding the server does).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#reannounce-torrents
 func (c *Client) ReannounceTorrents(ctx context.Context, hashes []string, trackerURLs []string) (err error) {
 	params := map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
 	}
 	if len(trackerURLs) > 0 {
-		params["urls"] = strings.Join(trackerURLs, trackerURLListSeparator)
+		escaped := make([]string, len(trackerURLs))
+		for index, trackerURL := range trackerURLs {
+			escaped[index] = escapeURLForDoubleDecoding(trackerURL)
+		}
+		params["urls"] = strings.Join(escaped, trackerURLListSeparator)
 	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "reannounce", params, nil)
 	if err != nil {
@@ -1294,9 +1421,10 @@ func (c *Client) BottomTorrentPriority(ctx context.Context, hashes []string) (er
 	toggle sequential download
 */
 
-// ToggleSequentialDownload toggles sequential download for one or more torrents.
+// ToggleTorrentSequentialDownload toggles sequential download for one or more torrents
+// (torrents/toggleSequentialDownload).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#toggle-sequential-download
-func (c *Client) ToggleSequentialDownload(ctx context.Context, hashes []string) (err error) {
+func (c *Client) ToggleTorrentSequentialDownload(ctx context.Context, hashes []string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "toggleSequentialDownload", map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
 	}, nil)
@@ -1314,9 +1442,10 @@ func (c *Client) ToggleSequentialDownload(ctx context.Context, hashes []string) 
 	toggle first/last piece priority
 */
 
-// ToggleFirstLastPiecePrio toggles first/last piece priority for one or more torrents.
+// ToggleTorrentFirstLastPiecePriority toggles the priority of the first and last pieces for one or more torrents
+// (torrents/toggleFirstLastPiecePrio).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-firstlast-piece-priority
-func (c *Client) ToggleFirstLastPiecePrio(ctx context.Context, hashes []string) (err error) {
+func (c *Client) ToggleTorrentFirstLastPiecePriority(ctx context.Context, hashes []string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "toggleFirstLastPiecePrio", map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
 	}, nil)
@@ -1334,12 +1463,13 @@ func (c *Client) ToggleFirstLastPiecePrio(ctx context.Context, hashes []string) 
 	set force start
 */
 
-// SetForceStart sets the force start state for one or more torrents.
+// SetTorrentForceStart enables (true) or disables (false) the force start of one or more torrents (forced
+// torrents ignore the queueing limits) (torrents/setForceStart).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-force-start
-func (c *Client) SetForceStart(ctx context.Context, hashes []string, value bool) (err error) {
+func (c *Client) SetTorrentForceStart(ctx context.Context, hashes []string, enabled bool) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setForceStart", map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
-		"value":  strconv.FormatBool(value),
+		"value":  strconv.FormatBool(enabled),
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1355,12 +1485,13 @@ func (c *Client) SetForceStart(ctx context.Context, hashes []string, value bool)
 	set super seeding
 */
 
-// SetSuperSeeding sets the super seeding state for one or more torrents.
+// SetTorrentSuperSeeding enables (true) or disables (false) super seeding for one or more torrents
+// (torrents/setSuperSeeding).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-super-seeding
-func (c *Client) SetSuperSeeding(ctx context.Context, hashes []string, value bool) (err error) {
+func (c *Client) SetTorrentSuperSeeding(ctx context.Context, hashes []string, enabled bool) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setSuperSeeding", map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
-		"value":  strconv.FormatBool(value),
+		"value":  strconv.FormatBool(enabled),
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1376,12 +1507,13 @@ func (c *Client) SetSuperSeeding(ctx context.Context, hashes []string, value boo
 	set automatic torrent management
 */
 
-// SetAutoManagement sets the automatic torrent management state for one or more torrents.
+// SetTorrentAutoManagement enables (true) or disables (false) Automatic Torrent Management for one or more
+// torrents (torrents/setAutoManagement).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-automatic-torrent-management
-func (c *Client) SetAutoManagement(ctx context.Context, hashes []string, value bool) (err error) {
+func (c *Client) SetTorrentAutoManagement(ctx context.Context, hashes []string, enabled bool) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setAutoManagement", map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
-		"enable": strconv.FormatBool(value),
+		"enable": strconv.FormatBool(enabled),
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1397,12 +1529,12 @@ func (c *Client) SetAutoManagement(ctx context.Context, hashes []string, value b
 	add trackers
 */
 
-// AddTrackers adds trackers to torrents, by tier: the URLs of tiers[i] get tier i (an empty tiers[i] only
+// AddTorrentTrackers adds trackers to torrents, by tier: the URLs of tiers[i] get tier i (an empty tiers[i] only
 // skips tier i), e.g. [][]string{{primary1, primary2}, {backup}}. A URL the torrent already has is ignored (its
-// tier is unchanged, see EditTracker). Several hashes (or AllTorrents) require qBittorrent ≥ 5.2: older
+// tier is unchanged, see EditTorrentTracker). Several hashes (or AllTorrents) require qBittorrent ≥ 5.2: older
 // servers only accept a single hash (and answer a 404 HTTPError otherwise).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-trackers-to-torrent
-func (c *Client) AddTrackers(ctx context.Context, hashes []string, tiers [][]string) (err error) {
+func (c *Client) AddTorrentTrackers(ctx context.Context, hashes []string, tiers [][]string) (err error) {
 	if len(hashes) == 0 {
 		err = fmt.Errorf("no torrent hash provided")
 		return
@@ -1445,8 +1577,8 @@ func (c *Client) AddTrackers(ctx context.Context, hashes []string, tiers [][]str
 	edit trackers
 */
 
-// TrackerEdit holds the changes EditTracker applies to a tracker. At least one field must be set.
-type TrackerEdit struct {
+// TorrentTrackerEdit holds the changes EditTorrentTracker applies to a tracker. At least one field must be set.
+type TorrentTrackerEdit struct {
 	NewURL *string // New tracker URL (`newUrl`, required by qBittorrent < 5.2)
 	// undocumented
 	Tier *int // New tier of the tracker, from 0 to 255 (`tier`, qBittorrent ≥ 5.2, ignored before)
@@ -1455,7 +1587,7 @@ type TrackerEdit struct {
 // maxTrackerTier is the highest tier the server accepts for a tracker.
 const maxTrackerTier = 255
 
-func (te TrackerEdit) validate() (err error) {
+func (te TorrentTrackerEdit) validate() (err error) {
 	if te.NewURL == nil && te.Tier == nil {
 		err = fmt.Errorf("at least one of NewURL and Tier must be set")
 		return
@@ -1466,10 +1598,13 @@ func (te TrackerEdit) validate() (err error) {
 	return
 }
 
-// EditTracker changes the URL and/or the tier of the tracker trackerURL of a torrent.
-// The tracker URL is sent both as `origUrl` (qBittorrent < v5.2) and `url` (qBittorrent ≥ v5.2).
+// EditTorrentTracker changes the URL and/or the tier of the tracker trackerURL of a torrent (torrents/editTracker).
+// The tracker URL is sent both as `origUrl` (qBittorrent < v5.2) and `url` (qBittorrent ≥ v5.2). The server
+// compares the URLs as QUrl values and stores the new URL normalized by QUrl::toString (the percent-escapes
+// of characters it can show are decoded, e.g. `my%20file` is stored as `my file`): read the trackers back for
+// the exact stored URL. An unknown trackerURL gives a 409 HTTPError, a new URL the torrent already has too.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#edit-trackers
-func (c *Client) EditTracker(ctx context.Context, hash string, trackerURL string, edit TrackerEdit) (err error) {
+func (c *Client) EditTorrentTracker(ctx context.Context, hash string, trackerURL string, edit TorrentTrackerEdit) (err error) {
 	if err = edit.validate(); err != nil {
 		err = fmt.Errorf("invalid tracker edit: %w", err)
 		return
@@ -1500,14 +1635,50 @@ func (c *Client) EditTracker(ctx context.Context, hash string, trackerURL string
 	remove trackers
 */
 
-// RemoveTrackers removes trackers from torrents. Several hashes (or AllTorrents) require qBittorrent ≥ 5.2:
+// RemoveTorrentTrackers removes trackers from torrents. Several hashes (or AllTorrents) require qBittorrent ≥ 5.2:
 // older servers only accept a single hash (and answer a 404 HTTPError otherwise).
+// The URLs are the exact strings of GetTorrentTrackers. qBittorrent ≥ 5.0.4 decodes the percent-escapes of
+// the URLs a second time and qBittorrent 5.0.0 to 5.0.3 does not: the library escapes them for the former
+// and, for a single torrent, sends again as is the URLs (with a percent-escape or a non ASCII character) the
+// torrent still has afterwards (one more request to list its trackers). qBittorrent 5.0.0 to 5.0.3 cannot
+// remove a URL containing "|".
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-trackers
-func (c *Client) RemoveTrackers(ctx context.Context, hashes []string, urls []string) (err error) {
+func (c *Client) RemoveTorrentTrackers(ctx context.Context, hashes []string, urls []string) (err error) {
 	if len(hashes) == 0 {
 		err = fmt.Errorf("no torrent hash provided")
 		return
 	}
+	escaped := make([]string, len(urls))
+	var asIs []string // the URLs a server not decoding them (qBittorrent < 5.0.4) can still remove as is
+	for index, trackerURL := range urls {
+		if escaped[index] = escapeURLForDoubleDecoding(trackerURL); escaped[index] != trackerURL &&
+			!strings.Contains(trackerURL, trackerURLListSeparator) {
+			asIs = append(asIs, trackerURL)
+		}
+	}
+	if err = c.removeTrackersRequest(ctx, hashes, escaped); err != nil {
+		return
+	}
+	// several hashes need qBittorrent ≥ 5.2, which decodes the escapes: nothing more to do
+	if len(asIs) == 0 || len(hashes) != 1 || hashes[0] == AllTorrents {
+		return
+	}
+	trackers, err := c.GetTorrentTrackers(ctx, hashes[0])
+	if err != nil {
+		err = fmt.Errorf("listing the trackers left failed: %w", err)
+		return
+	}
+	asIs = slices.DeleteFunc(asIs, func(trackerURL string) bool {
+		return !slices.ContainsFunc(trackers, func(tracker TorrentTracker) bool { return tracker.URL == trackerURL })
+	})
+	if len(asIs) > 0 {
+		err = c.removeTrackersRequest(ctx, hashes, asIs)
+	}
+	return
+}
+
+// removeTrackersRequest sends torrents/removeTrackers with urls as they are given.
+func (c *Client) removeTrackersRequest(ctx context.Context, hashes []string, urls []string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "removeTrackers", map[string]string{
 		"hash": strings.Join(hashes, hashListSeparator),
 		"urls": strings.Join(urls, trackerURLListSeparator),
@@ -1526,15 +1697,16 @@ func (c *Client) RemoveTrackers(ctx context.Context, hashes []string, urls []str
 	add peers
 */
 
-// AddPeersResult is the outcome of AddPeers for one torrent.
-type AddPeersResult struct {
+// AddTorrentPeersResult is the outcome of AddTorrentPeers for one torrent.
+type AddTorrentPeersResult struct {
 	Added  int `json:"added"`  // Number of peers the torrent accepted to connect to
 	Failed int `json:"failed"` // Number of peers that were not added (invalid address or connection refused by the torrent)
 }
 
-// AddPeers adds peers to torrents and returns, for each torrent hash found, how many peers were added.
+// AddTorrentPeers adds peers ("host:port") to torrents and returns, for each torrent hash found, how many peers
+// were added (torrents/addPeers).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-peers
-func (c *Client) AddPeers(ctx context.Context, hashes []string, peers []string) (results map[string]AddPeersResult, err error) {
+func (c *Client) AddTorrentPeers(ctx context.Context, hashes []string, peers []string) (results map[string]AddTorrentPeersResult, err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "addPeers", map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
 		"peers":  strings.Join(peers, "|"),
@@ -1553,17 +1725,22 @@ func (c *Client) AddPeers(ctx context.Context, hashes []string, peers []string) 
 	get torrent download limit
 */
 
-// GetTorrentDownloadLimit returns the download limit for the given torrents, keyed by hash.
-// Unlimited torrents (and unknown hashes) report UnlimitedSpeedLimit.
+// GetTorrentDownloadLimits returns the download limit of the given torrents, keyed by hash. Unlimited torrents
+// report UnlimitedSpeedLimit() (0 on the wire). The hashes the server does not know are not in the map (the
+// server sends -1 for them): test the presence of a hash to tell an unknown torrent from an unlimited one.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-download-limit
-func (c *Client) GetTorrentDownloadLimit(ctx context.Context, hashes []string) (limits map[string]Speed, err error) {
+func (c *Client) GetTorrentDownloadLimits(ctx context.Context, hashes []string) (limits map[string]Speed, err error) {
 	if limits, err = c.getTorrentsSpeedLimits(ctx, "downloadLimit", hashes); err != nil {
 		err = fmt.Errorf("getting download limits failed: %w", err)
 	}
 	return
 }
 
-// getTorrentsSpeedLimits is the shared implementation of GetTorrentDownloadLimit and GetTorrentUploadLimit.
+// unknownTorrentSpeedLimit is the limit the server sends for a hash it does not know (torrents/downloadLimit
+// and torrents/uploadLimit; a known torrent reports 0 when unlimited).
+const unknownTorrentSpeedLimit = -1
+
+// getTorrentsSpeedLimits is the shared implementation of GetTorrentDownloadLimits and GetTorrentUploadLimits.
 func (c *Client) getTorrentsSpeedLimits(ctx context.Context, methodName string, hashes []string) (limits map[string]Speed, err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, methodName, map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
@@ -1580,6 +1757,9 @@ func (c *Client) getTorrentsSpeedLimits(ctx context.Context, methodName string, 
 	}
 	limits = make(map[string]Speed, len(rawLimits))
 	for hash, limit := range rawLimits {
+		if limit == unknownTorrentSpeedLimit {
+			continue
+		}
 		limits[hash] = speedFromLimit(limit)
 	}
 	return
@@ -1589,12 +1769,24 @@ func (c *Client) getTorrentsSpeedLimits(ctx context.Context, methodName string, 
 	set torrent download limit
 */
 
-// SetTorrentDownloadLimit sets the download limit for the given torrents.
+// SetTorrentDownloadLimit sets the download limit of the given torrents. UnlimitedSpeedLimit() (or a zero Speed)
+// removes the limit. The server stores a limit in a 32 bits int: a limit above 2147483647 bytes/s is refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-torrent-download-limit
 func (c *Client) SetTorrentDownloadLimit(ctx context.Context, hashes []string, limit Speed) (err error) {
-	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setDownloadLimit", map[string]string{
+	err = c.setTorrentsSpeedLimit(ctx, "setDownloadLimit", hashes, limit)
+	return
+}
+
+// setTorrentsSpeedLimit is the shared implementation of SetTorrentDownloadLimit and SetTorrentUploadLimit.
+func (c *Client) setTorrentsSpeedLimit(ctx context.Context, methodName string, hashes []string, limit Speed) (err error) {
+	limitParameter, err := speedLimitParameter(limit)
+	if err != nil {
+		err = fmt.Errorf("invalid limit: %w", err)
+		return
+	}
+	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, methodName, map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
-		"limit":  strconv.Itoa(limit.ToBytes()),
+		"limit":  limitParameter,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1610,10 +1802,11 @@ func (c *Client) SetTorrentDownloadLimit(ctx context.Context, hashes []string, l
 	get torrent upload limit
 */
 
-// GetTorrentUploadLimit returns the upload limit for the given torrents, keyed by hash.
-// Unlimited torrents (and unknown hashes) report UnlimitedSpeedLimit.
+// GetTorrentUploadLimits returns the upload limit of the given torrents, keyed by hash. Unlimited torrents report
+// UnlimitedSpeedLimit() (0 on the wire). The hashes the server does not know are not in the map (the server
+// sends -1 for them): test the presence of a hash to tell an unknown torrent from an unlimited one.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-upload-limit
-func (c *Client) GetTorrentUploadLimit(ctx context.Context, hashes []string) (limits map[string]Speed, err error) {
+func (c *Client) GetTorrentUploadLimits(ctx context.Context, hashes []string) (limits map[string]Speed, err error) {
 	if limits, err = c.getTorrentsSpeedLimits(ctx, "uploadLimit", hashes); err != nil {
 		err = fmt.Errorf("getting upload limits failed: %w", err)
 	}
@@ -1624,20 +1817,11 @@ func (c *Client) GetTorrentUploadLimit(ctx context.Context, hashes []string) (li
 	set torrent upload limit
 */
 
-// SetTorrentUploadLimit sets the upload limit for the given torrents.
+// SetTorrentUploadLimit sets the upload limit of the given torrents. UnlimitedSpeedLimit() (or a zero Speed)
+// removes the limit. The server stores a limit in a 32 bits int: a limit above 2147483647 bytes/s is refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-torrent-upload-limit
 func (c *Client) SetTorrentUploadLimit(ctx context.Context, hashes []string, limit Speed) (err error) {
-	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setUploadLimit", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
-		"limit":  strconv.Itoa(limit.ToBytes()),
-	}, nil)
-	if err != nil {
-		err = fmt.Errorf("building request failed: %w", err)
-		return
-	}
-	if err = c.requestExecute(req, nil, true); err != nil {
-		err = fmt.Errorf("executing request failed: %w", err)
-	}
+	err = c.setTorrentsSpeedLimit(ctx, "setUploadLimit", hashes, limit)
 	return
 }
 
@@ -1653,56 +1837,67 @@ const (
 	GlobalSeedingTimeLimit time.Duration = -2 * time.Minute // Seeding time (or inactive seeding time) limit meaning "use the global (or category) limit" (-2 minutes on the wire)
 )
 
-// ShareLimits holds the share limits of a torrent. A zero value means "limits of 0" (the limit action
-// is triggered immediately): start from GlobalShareLimits and override what you need instead.
+// ShareLimits holds the share limits SetTorrentShareLimits applies to torrents. Every nil field follows the
+// global setting (or the one of the torrent category): the zero ShareLimits{} makes the torrents use the
+// global limits for everything. TorrentInfo.ShareLimits returns the limits of a torrent in this form.
 type ShareLimits struct {
-	RatioLimit               float64          // Share ratio limit. NoRatioLimit means no limit, GlobalRatioLimit means use the global limit.
-	SeedingTimeLimit         time.Duration    // Seeding time limit (minutes on the wire). NoSeedingTimeLimit means no limit, GlobalSeedingTimeLimit means use the global limit.
-	InactiveSeedingTimeLimit time.Duration    // Inactive seeding time limit (minutes on the wire). NoSeedingTimeLimit means no limit, GlobalSeedingTimeLimit means use the global limit.
-	Action                   ShareLimitAction // Action taken when a limit is reached (qBittorrent ≥ 5.2, required there, ignored before); empty means ShareLimitActionDefault
-	Mode                     ShareLimitsMode  // How the limits combine (qBittorrent ≥ 5.3, required there, ignored before); empty means ShareLimitsModeDefault
-}
-
-// GlobalShareLimits is a ready-made ShareLimits value meaning "everything follows the global limits".
-var GlobalShareLimits = ShareLimits{
-	RatioLimit:               GlobalRatioLimit,
-	SeedingTimeLimit:         GlobalSeedingTimeLimit,
-	InactiveSeedingTimeLimit: GlobalSeedingTimeLimit,
-	Action:                   ShareLimitActionDefault,
-	Mode:                     ShareLimitsModeDefault,
+	RatioLimit               *float64          // Share ratio limit. NoRatioLimit means no limit; nil (or GlobalRatioLimit) means use the global limit.
+	SeedingTimeLimit         *time.Duration    // Seeding time limit (whole minutes on the wire, truncated). NoSeedingTimeLimit means no limit; nil (or GlobalSeedingTimeLimit) means use the global limit.
+	InactiveSeedingTimeLimit *time.Duration    // Inactive seeding time limit (whole minutes on the wire, truncated). NoSeedingTimeLimit means no limit; nil (or GlobalSeedingTimeLimit) means use the global limit.
+	Action                   *ShareLimitAction // Action taken when a limit is reached (qBittorrent ≥ 5.2, ignored before); nil means ShareLimitActionDefault
+	Mode                     *ShareLimitsMode  // How the limits combine (qBittorrent ≥ 5.3, ignored before); nil means ShareLimitsModeDefault
 }
 
 func (sl ShareLimits) validate() (err error) {
-	if err = validateRatioLimit(sl.RatioLimit); err != nil {
-		err = fmt.Errorf("invalid RatioLimit: %w", err)
-		return
+	if sl.RatioLimit != nil {
+		if err = validateRatioLimit(*sl.RatioLimit); err != nil {
+			err = fmt.Errorf("invalid RatioLimit: %w", err)
+			return
+		}
 	}
-	if err = validateSeedingTimeLimit(sl.SeedingTimeLimit); err != nil {
-		err = fmt.Errorf("invalid SeedingTimeLimit: %w", err)
-		return
+	if sl.SeedingTimeLimit != nil {
+		if err = validateSeedingTimeLimit(*sl.SeedingTimeLimit); err != nil {
+			err = fmt.Errorf("invalid SeedingTimeLimit: %w", err)
+			return
+		}
 	}
-	if err = validateSeedingTimeLimit(sl.InactiveSeedingTimeLimit); err != nil {
-		err = fmt.Errorf("invalid InactiveSeedingTimeLimit: %w", err)
-		return
+	if sl.InactiveSeedingTimeLimit != nil {
+		if err = validateSeedingTimeLimit(*sl.InactiveSeedingTimeLimit); err != nil {
+			err = fmt.Errorf("invalid InactiveSeedingTimeLimit: %w", err)
+			return
+		}
 	}
 	return
 }
 
 func (sl ShareLimits) getLowLevelRepr() (params map[string]string) {
-	action := sl.Action
-	if action == "" {
-		action = ShareLimitActionDefault
+	ratioLimit := GlobalRatioLimit
+	if sl.RatioLimit != nil {
+		ratioLimit = *sl.RatioLimit
 	}
-	mode := sl.Mode
-	if mode == "" {
-		mode = ShareLimitsModeDefault
+	seedingTimeLimit := GlobalSeedingTimeLimit
+	if sl.SeedingTimeLimit != nil {
+		seedingTimeLimit = *sl.SeedingTimeLimit
 	}
-	// always send the five parameters: qBittorrent ≥ 5.2 requires shareLimitAction, ≥ 5.3 shareLimitsMode,
-	// older servers ignore the parameters they do not know
+	inactiveSeedingTimeLimit := GlobalSeedingTimeLimit
+	if sl.InactiveSeedingTimeLimit != nil {
+		inactiveSeedingTimeLimit = *sl.InactiveSeedingTimeLimit
+	}
+	action := ShareLimitActionDefault
+	if sl.Action != nil {
+		action = *sl.Action
+	}
+	mode := ShareLimitsModeDefault
+	if sl.Mode != nil {
+		mode = *sl.Mode
+	}
+	// always send the five parameters (the nil fields as their "global" value): every server requires the three
+	// limits, qBittorrent ≥ 5.2 shareLimitAction, ≥ 5.3 shareLimitsMode; older servers ignore the ones they do
+	// not know
 	return map[string]string{
-		"ratioLimit":               strconv.FormatFloat(sl.RatioLimit, 'f', -1, 64),
-		"seedingTimeLimit":         strconv.FormatInt(durationToMinutes(sl.SeedingTimeLimit), 10),
-		"inactiveSeedingTimeLimit": strconv.FormatInt(durationToMinutes(sl.InactiveSeedingTimeLimit), 10),
+		"ratioLimit":               strconv.FormatFloat(ratioLimit, 'f', -1, 64),
+		"seedingTimeLimit":         strconv.FormatInt(durationToMinutes(seedingTimeLimit), 10),
+		"inactiveSeedingTimeLimit": strconv.FormatInt(durationToMinutes(inactiveSeedingTimeLimit), 10),
 		"shareLimitAction":         string(action),
 		"shareLimitsMode":          string(mode),
 	}
@@ -1728,10 +1923,11 @@ func validateSeedingTimeLimit(limit time.Duration) (err error) {
 	return
 }
 
-// SetTorrentShareLimits sets the share limits for the given torrents. Start from GlobalShareLimits
-// and override the fields you need: a zero ShareLimits means "limits of 0".
-// All five parameters are always sent; servers older than qBittorrent 5.2 (Action) and 5.3 (Mode)
-// ignore the ones they do not support.
+// SetTorrentShareLimits sets the share limits of the given torrents. Every nil field of limits makes the
+// torrents follow the global setting for it: SetTorrentShareLimits(ctx, hashes, ShareLimits{}) resets them to
+// the global limits (read back as GlobalRatioLimit, GlobalSeedingTimeLimit, ShareLimitActionDefault and
+// ShareLimitsModeDefault). All five parameters are always sent; servers older than qBittorrent 5.2 (Action)
+// and 5.3 (Mode) ignore the ones they do not support.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-torrent-share-limit
 func (c *Client) SetTorrentShareLimits(ctx context.Context, hashes []string, limits ShareLimits) (err error) {
 	if err = limits.validate(); err != nil {
@@ -1802,9 +1998,7 @@ type Category struct {
 	Name     string `json:"name"`     // Category name
 	SavePath string `json:"savePath"` // Category save path
 	// undocumented
-	DownloadPathEnabled *bool `json:"-"` // Download path setting: nil means "follow the global setting", false means disabled, true means DownloadPath is used (`download_path` on the wire: null, false or the path; qBittorrent ≤ 5.1 omits the key instead of sending null)
-	// undocumented
-	DownloadPath string `json:"-"` // Folder used while the torrents of this category are incomplete (only meaningful when DownloadPathEnabled is true)
+	DownloadPath CategoryDownloadPath `json:"-"` // Download path setting (`download_path` on the wire: null for the global setting, false when disabled, the path when enabled; qBittorrent ≤ 5.1 omits the key instead of sending null)
 	// undocumented
 	RatioLimit float64 `json:"-"` // Category share ratio limit (qBittorrent ≥ 5.2, GlobalRatioLimit when absent). NoRatioLimit means no limit, GlobalRatioLimit means use the global limit.
 	// undocumented
@@ -1844,9 +2038,9 @@ func (cat Category) MarshalJSON() ([]byte, error) {
 	return json.Marshal(cat.delta())
 }
 
-// GetAllCategories returns all categories.
+// GetCategories returns every category, keyed by name (torrents/categories).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-all-categories
-func (c *Client) GetAllCategories(ctx context.Context) (categories map[string]Category, err error) {
+func (c *Client) GetCategories(ctx context.Context) (categories map[string]Category, err error) {
 	req, err := c.requestBuild(ctx, "GET", torrentsAPIName, "categories", nil, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1864,23 +2058,41 @@ func (c *Client) GetAllCategories(ctx context.Context) (categories map[string]Ca
 
 // CategoryOptions holds the settings of a category for CreateCategory and EditCategory.
 // Every nil field is not sent: CreateCategory then uses the server default, EditCategory keeps the current
-// value on qBittorrent ≥ 5.3 (older servers require SavePath and reset the download path setting to
-// "follow the global setting" when DownloadPathEnabled is nil).
+// value on qBittorrent ≥ 5.3 (older servers require SavePath, reset the download path setting to "follow the
+// global setting" when DownloadPath is nil and ignore the share limits).
 type CategoryOptions struct {
-	SavePath                 *string           // Category save path (`savePath`; required by EditCategory on qBittorrent < 5.3)
-	DownloadPathEnabled      *bool             // Whether the torrents of this category use a download path while incomplete (`downloadPathEnabled`)
-	DownloadPath             *string           // Folder used while incomplete (`downloadPath`, requires DownloadPathEnabled)
-	RatioLimit               *float64          // Category share ratio limit (`ratioLimit`, qBittorrent ≥ 5.3, ignored before). NoRatioLimit and GlobalRatioLimit are accepted.
-	SeedingTimeLimit         *time.Duration    // Category seeding time limit (`seedingTimeLimit`, converted to minutes, qBittorrent ≥ 5.3, ignored before). NoSeedingTimeLimit and GlobalSeedingTimeLimit are accepted.
-	InactiveSeedingTimeLimit *time.Duration    // Category inactive seeding time limit (`inactiveSeedingTimeLimit`, converted to minutes, qBittorrent ≥ 5.3, ignored before). NoSeedingTimeLimit and GlobalSeedingTimeLimit are accepted.
-	ShareLimitAction         *ShareLimitAction // Action taken when a share limit is reached (`shareLimitAction`, qBittorrent ≥ 5.3, ignored before)
-	ShareLimitsMode          *ShareLimitsMode  // How the share limits combine (`shareLimitsMode`, qBittorrent ≥ 5.3, ignored before)
+	SavePath *string // Category save path (`savePath`; required by EditCategory on qBittorrent < 5.3)
+	// undocumented
+	DownloadPath             *CategoryDownloadPath // Download path setting (`downloadPathEnabled` and `downloadPath`): &CategoryDownloadPath{} follows the global setting (also resets an edited category to it), Enabled false disables it, Enabled true uses Path
+	RatioLimit               *float64              // Category share ratio limit (`ratioLimit`, qBittorrent ≥ 5.3, ignored before). NoRatioLimit and GlobalRatioLimit are accepted.
+	SeedingTimeLimit         *time.Duration        // Category seeding time limit (`seedingTimeLimit`, converted to minutes, qBittorrent ≥ 5.3, ignored before). NoSeedingTimeLimit and GlobalSeedingTimeLimit are accepted.
+	InactiveSeedingTimeLimit *time.Duration        // Category inactive seeding time limit (`inactiveSeedingTimeLimit`, converted to minutes, qBittorrent ≥ 5.3, ignored before). NoSeedingTimeLimit and GlobalSeedingTimeLimit are accepted.
+	ShareLimitAction         *ShareLimitAction     // Action taken when a share limit is reached (`shareLimitAction`, qBittorrent ≥ 5.3, ignored before)
+	ShareLimitsMode          *ShareLimitsMode      // How the share limits combine (`shareLimitsMode`, qBittorrent ≥ 5.3, ignored before)
+}
+
+// CategoryDownloadPath is the download path setting of a category: where its incomplete torrents are stored.
+// Its three states: the zero value follows the global setting (ApplicationPreferences.TempPathEnabled and
+// TempPath), Enabled false disables the download path, Enabled true stores the incomplete torrents in Path.
+type CategoryDownloadPath struct {
+	Enabled *bool  // nil: follow the global setting; false: no download path; true: use Path
+	Path    string // Folder used while the torrents are incomplete, only with Enabled true (empty: a folder named after the category in the global download path)
+}
+
+// validate rejects a Path the server would not use (Enabled nil or false).
+func (cdp CategoryDownloadPath) validate() (err error) {
+	if cdp.Path != "" && (cdp.Enabled == nil || !*cdp.Enabled) {
+		err = fmt.Errorf("Path %q requires Enabled to be true (the server ignores it otherwise)", cdp.Path)
+	}
+	return
 }
 
 func (co CategoryOptions) validate() (err error) {
-	if co.DownloadPath != nil && co.DownloadPathEnabled == nil {
-		err = fmt.Errorf("DownloadPath requires DownloadPathEnabled to be set (the server ignores it otherwise)")
-		return
+	if co.DownloadPath != nil {
+		if err = co.DownloadPath.validate(); err != nil {
+			err = fmt.Errorf("invalid DownloadPath: %w", err)
+			return
+		}
 	}
 	if co.RatioLimit != nil {
 		if err = validateRatioLimit(*co.RatioLimit); err != nil {
@@ -1908,11 +2120,16 @@ func (co CategoryOptions) getLowLevelRepr() (params map[string]string) {
 	if co.SavePath != nil {
 		params["savePath"] = *co.SavePath
 	}
-	if co.DownloadPathEnabled != nil {
-		params["downloadPathEnabled"] = strconv.FormatBool(*co.DownloadPathEnabled)
-	}
 	if co.DownloadPath != nil {
-		params["downloadPath"] = *co.DownloadPath
+		// an empty downloadPathEnabled means "follow the global setting" on every version: qBittorrent ≤ 5.2 reads
+		// it as a missing value (no download path option), ≥ 5.3 resets the option when it is empty
+		params["downloadPathEnabled"] = ""
+		if co.DownloadPath.Enabled != nil {
+			params["downloadPathEnabled"] = strconv.FormatBool(*co.DownloadPath.Enabled)
+		}
+		if co.DownloadPath.Enabled != nil && *co.DownloadPath.Enabled {
+			params["downloadPath"] = co.DownloadPath.Path
+		}
 	}
 	if co.RatioLimit != nil {
 		params["ratioLimit"] = strconv.FormatFloat(*co.RatioLimit, 'f', -1, 64)
@@ -1970,8 +2187,9 @@ func (c *Client) CreateCategory(ctx context.Context, name string, options *Categ
 */
 
 // EditCategory edits an existing category. On qBittorrent ≥ 5.3 only the non nil options are changed;
-// older servers require options.SavePath and reset the download path setting when
-// options.DownloadPathEnabled is nil (see CategoryOptions).
+// older servers require options.SavePath and reset the download path setting to the global one when
+// options.DownloadPath is nil (see CategoryOptions). options.DownloadPath = &CategoryDownloadPath{} makes the
+// category follow the global download path setting again, on every version.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#edit-category
 func (c *Client) EditCategory(ctx context.Context, name string, options *CategoryOptions) (err error) {
 	err = c.categoryRequest(ctx, "editCategory", name, options)
@@ -1982,9 +2200,10 @@ func (c *Client) EditCategory(ctx context.Context, name string, options *Categor
 	remove categories
 */
 
-// RemoveCategories removes one or more categories.
+// DeleteCategories deletes one or more categories (torrents/removeCategories); their torrents are left
+// without category. Unknown names are ignored.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-categories
-func (c *Client) RemoveCategories(ctx context.Context, categories []string) (err error) {
+func (c *Client) DeleteCategories(ctx context.Context, categories []string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "removeCategories", map[string]string{
 		"categories": strings.Join(categories, "\n"),
 	}, nil)
@@ -2002,9 +2221,9 @@ func (c *Client) RemoveCategories(ctx context.Context, categories []string) (err
 	get all tags
 */
 
-// GetAllTags returns all tags.
+// GetTags returns every tag (torrents/tags).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-all-tags
-func (c *Client) GetAllTags(ctx context.Context) (tags []string, err error) {
+func (c *Client) GetTags(ctx context.Context) (tags []string, err error) {
 	req, err := c.requestBuild(ctx, "GET", torrentsAPIName, "tags", nil, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -2123,9 +2342,10 @@ func (c *Client) RenameTorrent(ctx context.Context, hash string, name string) (e
 	rename file
 */
 
-// RenameFile renames a file in a torrent.
+// RenameTorrentFile renames (or moves) the file oldPath of a torrent to newPath, paths relative to the torrent
+// root (torrents/renameFile).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#rename-file
-func (c *Client) RenameFile(ctx context.Context, hash string, oldPath string, newPath string) (err error) {
+func (c *Client) RenameTorrentFile(ctx context.Context, hash string, oldPath string, newPath string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "renameFile", map[string]string{
 		"hash":    hash,
 		"oldPath": oldPath,
@@ -2145,9 +2365,10 @@ func (c *Client) RenameFile(ctx context.Context, hash string, oldPath string, ne
 	rename folder
 */
 
-// RenameFolder renames a folder in a torrent.
+// RenameTorrentFolder renames (or moves) the folder oldPath of a torrent to newPath, paths relative to the
+// torrent root (torrents/renameFolder).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#rename-folder
-func (c *Client) RenameFolder(ctx context.Context, hash string, oldPath string, newPath string) (err error) {
+func (c *Client) RenameTorrentFolder(ctx context.Context, hash string, oldPath string, newPath string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "renameFolder", map[string]string{
 		"hash":    hash,
 		"oldPath": oldPath,
@@ -2167,9 +2388,9 @@ func (c *Client) RenameFolder(ctx context.Context, hash string, oldPath string, 
 	set file priority
 */
 
-// SetFilePriority sets the priority for files in a torrent.
+// SetTorrentFilePriority sets the priority of the files ids (TorrentContent.Index) of a torrent (torrents/filePrio).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-file-priority
-func (c *Client) SetFilePriority(ctx context.Context, hash string, ids []int, priority FilePriority) (err error) {
+func (c *Client) SetTorrentFilePriority(ctx context.Context, hash string, ids []int, priority FilePriority) (err error) {
 	idStrs := make([]string, len(ids))
 	for i, id := range ids {
 		idStrs[i] = strconv.Itoa(id)
@@ -2291,7 +2512,9 @@ func (c *Client) SetTorrentComment(ctx context.Context, hashes []string, comment
 // webSeedSchemes are the URL schemes the server accepts for a web seed.
 var webSeedSchemes = []string{"http", "https", "ftp"}
 
-// encodeWebSeedURL checks a web seed URL as the server does and encodes it for a `urls` list.
+// encodeWebSeedURL checks a web seed URL as the server does and encodes it for a `urls` list (escaped for the
+// second decoding the server does: a percent-escape such as %20 or %2B, or a non ASCII character, reaches it
+// intact).
 func encodeWebSeedURL(webSeed *url.URL) (encoded string, err error) {
 	if webSeed == nil {
 		err = fmt.Errorf("nil web seed URL")
@@ -2307,8 +2530,11 @@ func encodeWebSeedURL(webSeed *url.URL) (encoded string, err error) {
 	}
 	encoded = webSeed.String()
 	if strings.Contains(encoded, webSeedURLListSeparator) {
-		err = fmt.Errorf("web seed URL %q: contains the %q list separator", encoded, webSeedURLListSeparator)
+		// the server would decode an escaped "|" and reject the URL (not a valid URL)
+		err = fmt.Errorf("web seed URL %q: contains %q (escape it as %%7C)", encoded, webSeedURLListSeparator)
+		return
 	}
+	encoded = escapeURLForDoubleDecoding(encoded)
 	return
 }
 
@@ -2584,7 +2810,7 @@ func (tm *TorrentMetadata) UnmarshalJSON(data []byte) (err error) {
 	if tmp.WebSeeds != nil {
 		tm.WebSeeds = make([]*url.URL, len(tmp.WebSeeds))
 		for index, webSeed := range tmp.WebSeeds {
-			if tm.WebSeeds[index], err = url.Parse(webSeed); err != nil {
+			if tm.WebSeeds[index], err = url.Parse(escapeURLInvalidCharacters(webSeed)); err != nil { // see TorrentWebSeed
 				err = fmt.Errorf("parsing web seed URL %q failed: %w", webSeed, err)
 				return
 			}
@@ -2724,6 +2950,10 @@ type TorrentMetadataTracker struct {
 // The server answers asynchronously: call it again with the same source until metadata.Info is not nil. The
 // metadata then stays on the server, ready for AddNewTorrents (with metadata.MagnetURI()) or
 // SaveTorrentMetadata, until the torrent is added.
+// The library percent-encodes the characters a URI cannot contain (spaces, non ASCII characters, "|", ...),
+// which gives the same magnet URI or URL. qBittorrent 5.2.0 to 5.3.0 decodes the percent-escapes of source a
+// second time (fixed in 5.3.1): there, an escape encoding a magnet or URL delimiter (%26 for "&", %2B for
+// "+", %25 for "%", ...) is turned into that delimiter.
 // Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/21015;
 // downloader: https://github.com/qbittorrent/qBittorrent/pull/23163).
 func (c *Client) FetchTorrentMetadata(ctx context.Context, source string, downloader string) (metadata TorrentMetadata, err error) {
@@ -2732,7 +2962,7 @@ func (c *Client) FetchTorrentMetadata(ctx context.Context, source string, downlo
 		return
 	}
 	params := map[string]string{
-		"source": source,
+		"source": escapeURLInvalidCharacters(strings.TrimSpace(source)),
 	}
 	if downloader != "" {
 		params["downloader"] = downloader
@@ -2749,7 +2979,7 @@ func (c *Client) FetchTorrentMetadata(ctx context.Context, source string, downlo
 	return
 }
 
-// ParseTorrentMetadata returns the metadata of .torrent files (keyed by file name, see ReadTorrentsFiles)
+// ParseTorrentMetadata returns the metadata of .torrent files (keyed by file name, see ReadTorrentFiles)
 // without adding them. The server keeps the metadata, ready for AddNewTorrents (with metadata.MagnetURI())
 // or SaveTorrentMetadata, until the torrent is added. The order of the result is not the order of files
 // (the server stores the files in a hash table): match the entries by Hash.
@@ -2787,15 +3017,16 @@ func (c *Client) ParseTorrentMetadata(ctx context.Context, files map[string][]by
 // SaveTorrentMetadata returns the .torrent file built from the metadata the server holds for source (the
 // source given to FetchTorrentMetadata, or the hash of a ParseTorrentMetadata result). A hash or magnet URI
 // whose metadata the server does not hold (yet) gives a 409 HTTPError, a source that is neither a hash, a
-// magnet URI nor a fetched URL a 404 HTTPError.
+// magnet URI nor a fetched URL a 404 HTTPError. source is encoded as by FetchTorrentMetadata.
 // Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/21015).
 func (c *Client) SaveTorrentMetadata(ctx context.Context, source string) (torrentFile []byte, err error) {
 	if strings.TrimSpace(source) == "" {
 		err = fmt.Errorf("source cannot be empty")
 		return
 	}
-	req, err := c.requestBuild(ctx, "GET", torrentsAPIName, "saveMetadata", map[string]string{
-		"source": source,
+	// POST: qBittorrent ≤ 5.2 turns the "+" of a query string into spaces
+	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "saveMetadata", map[string]string{
+		"source": escapeURLInvalidCharacters(strings.TrimSpace(source)),
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -3006,6 +3237,18 @@ func (options AddNewTorrentsOptions) validate() (err error) {
 			return
 		}
 	}
+	if options.UploadLimit != nil {
+		if _, err = speedLimitParameter(*options.UploadLimit); err != nil {
+			err = fmt.Errorf("invalid UploadLimit: %w", err)
+			return
+		}
+	}
+	if options.DownloadLimit != nil {
+		if _, err = speedLimitParameter(*options.DownloadLimit); err != nil {
+			err = fmt.Errorf("invalid DownloadLimit: %w", err)
+			return
+		}
+	}
 	if options.RatioLimit != nil {
 		if err = validateRatioLimit(*options.RatioLimit); err != nil {
 			err = fmt.Errorf("invalid RatioLimit: %w", err)
@@ -3068,10 +3311,10 @@ func (options AddNewTorrentsOptions) getFormFields() (fields [][2]string) {
 		add("rename", *options.Rename)
 	}
 	if options.UploadLimit != nil {
-		add("upLimit", strconv.Itoa(options.UploadLimit.ToBytes()))
+		add("upLimit", strconv.FormatInt(speedToLimit(*options.UploadLimit, speedLimitUnlimitedParameter), 10))
 	}
 	if options.DownloadLimit != nil {
-		add("dlLimit", strconv.Itoa(options.DownloadLimit.ToBytes()))
+		add("dlLimit", strconv.FormatInt(speedToLimit(*options.DownloadLimit, speedLimitUnlimitedParameter), 10))
 	}
 	if options.RatioLimit != nil {
 		add("ratioLimit", strconv.FormatFloat(*options.RatioLimit, 'f', -1, 64))

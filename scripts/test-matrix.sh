@@ -9,9 +9,14 @@
 #   -k, --keep      keep the containers after the run (for debugging): their address and the file holding
 #                   their password are printed, remove them with the printed command
 #   -j, --parallel  test the versions in parallel (default: one after the other)
+#   -s, --strict    also fail a version on any skipped test that is not a version gate
 #   -h, --help      show this help
-#   --              everything after it is passed to `go test` (e.g. -- -v -run TestTorrentsDomain);
-#                   with -v the summary also counts the skipped tests
+#   --              everything after it is passed to `go test` (e.g. -- -run TestTorrentsDomain)
+#
+# The tests run verbose (go test -v, in the log files): the summary lists the skipped tests of each version,
+# either "version gate" (the server version lacks the feature: the skip message starts with
+# "[version gate] <test name>:", see skipVersionGate in integration_test.go) or "unexpected" (any other
+# skip, e.g. a missing optional fixture). --strict makes an unexpected skip fail the version.
 #
 # Requirements: bash, docker, curl and the Go toolchain. Each server listens on its own localhost port
 # (QBT_MATRIX_BASE_PORT, default 18480, then +1 per version). The exit status is non-zero if any version failed.
@@ -26,6 +31,8 @@ creatorSource="$fixturesDir/creator-source.bin"
 searchPlugin="$fixturesDir/qbtapi_dummy.py"
 smtpServer="127.0.0.1:2525" # SMTP sink running inside each container (testdata/smtp_sink.py)
 smtpSpool="$fixturesDir/mail"
+trackerServer="127.0.0.1:6970" # HTTP tracker running inside each container (testdata/tracker.py)
+trackerSpool="$fixturesDir/announces"
 
 # imageTag returns the exact (pinned) image tag of a qBittorrent version.
 imageTag() {
@@ -39,18 +46,20 @@ imageTag() {
 }
 
 usage() {
-	sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '3,23p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # ── arguments ────────────────────────────────────────────────
 keep=0
 parallel=0
+strict=0
 versions=()
 goArgs=()
 while [ $# -gt 0 ]; do
 	case "$1" in
 	-k | --keep) keep=1 ;;
 	-j | --parallel) parallel=1 ;;
+	-s | --strict) strict=1 ;;
 	-h | --help)
 		usage
 		exit 0
@@ -146,12 +155,14 @@ provisionServer() { # version port
 	fi
 	(umask 077 && printf '%s' "$password" >"$workDir/$version.pass")
 	# default save path (owned by the server user) and the optional test fixtures
-	if ! docker exec -u 0 "$name" sh -c "mkdir -p /downloads $smtpSpool && chown qbtUser:qbtUser /downloads $smtpSpool &&
+	if ! docker exec -u 0 "$name" sh -c "mkdir -p /downloads $smtpSpool $trackerSpool && chown qbtUser:qbtUser /downloads $smtpSpool $trackerSpool &&
 		head -c 262144 /dev/zero | tr '\\000' q >$creatorSource" ||
 		! docker cp -q "$repoRoot/testdata/qbtapi_dummy.py" "$name:$searchPlugin" ||
 		! docker cp -q "$repoRoot/testdata/smtp_sink.py" "$name:$fixturesDir/smtp_sink.py" ||
+		! docker cp -q "$repoRoot/testdata/tracker.py" "$name:$fixturesDir/tracker.py" ||
 		! docker exec -u 0 "$name" chmod -R a+rX "$fixturesDir" ||
-		! docker exec -d -u qbtUser "$name" python3 "$fixturesDir/smtp_sink.py" "$smtpServer" "$smtpSpool"; then
+		! docker exec -d -u qbtUser "$name" python3 "$fixturesDir/smtp_sink.py" "$smtpServer" "$smtpSpool" ||
+		! docker exec -d -u qbtUser "$name" python3 "$fixturesDir/tracker.py" "$trackerServer" "$trackerSpool"; then
 		echo "$version: provisioning the server failed" >&2
 		return 1
 	fi
@@ -165,7 +176,8 @@ runTests() { # version port
 			QBT_ADDR="http://127.0.0.1:$port" QBT_USER="admin" QBT_PASS="$(cat "$workDir/$version.pass")" \
 				QBT_TEST_CREATOR_SOURCE="$creatorSource" QBT_TEST_SEARCH_PLUGIN="$searchPlugin" \
 				QBT_TEST_SMTP_SERVER="$smtpServer" QBT_TEST_SMTP_SPOOL="$smtpSpool" \
-				go test -count=1 ${goArgs[@]+"${goArgs[@]}"} ./...
+				QBT_TEST_TRACKER="$trackerServer" QBT_TEST_TRACKER_SPOOL="$trackerSpool" \
+				go test -count=1 -v ${goArgs[@]+"${goArgs[@]}"} ./...
 	)
 }
 
@@ -196,7 +208,8 @@ for i in "${!versions[@]}"; do
 		pids[i]=$!
 	else
 		echo "── qBittorrent $version (http://127.0.0.1:${ports[i]})"
-		runTests "$version" "${ports[i]}" 2>&1 | tee "$log"
+		# the log keeps the verbose output, the console only the failures and the package results
+		runTests "$version" "${ports[i]}" 2>&1 | tee "$log" | grep -v -E '^ *(=== (RUN|PAUSE|CONT|NAME)|--- (PASS|SKIP))'
 		if [ "${PIPESTATUS[0]}" -eq 0 ]; then results[i]="PASS"; else results[i]="FAIL"; fi
 	fi
 done
@@ -208,17 +221,40 @@ if [ "$parallel" -eq 1 ]; then
 fi
 
 # ── summary ──────────────────────────────────────────────────
+# skippedTests prints the names of the skipped tests of a log, gatedTests the ones skipped by a version gate.
+skippedTests() { sed -n 's/^ *--- SKIP: \([^ ]*\) .*/\1/p' "$1" | sort -u; }
+gatedTests() { sed -n 's/.*\[version gate\] \([^:]*\):.*/\1/p' "$1" | sort -u; }
+
 echo
 echo "── summary"
 status=0
 for i in "${!versions[@]}"; do
 	version="${versions[i]}"
 	log="$workDir/$version.log"
+	skipped=()
+	unexpected=()
+	if [ -f "$log" ]; then
+		while IFS= read -r name; do
+			[ -n "$name" ] || continue
+			if gatedTests "$log" | grep -qxF -- "$name"; then
+				skipped+=("$name (version gate)")
+			else
+				skipped+=("$name (unexpected)")
+				unexpected+=("$name")
+			fi
+		done < <(skippedTests "$log")
+	fi
+	if [ "$strict" -eq 1 ] && [ "${results[i]}" = "PASS" ] && [ ${#unexpected[@]} -gt 0 ]; then
+		results[i]="FAIL (strict)"
+	fi
 	note=""
-	if [ -f "$log" ] && skips="$(grep -c -- '--- SKIP' "$log")"; then
-		note="($skips skipped, see $log)"
+	if [ -f "$log" ]; then
+		note="(${#skipped[@]} skipped, ${#unexpected[@]} unexpected, log: $log)"
 	fi
 	printf '%-6s %-20s %s\n' "$version" "${results[i]}" "$note"
+	for name in ${skipped[@]+"${skipped[@]}"}; do
+		printf '         skip: %s\n' "$name"
+	done
 	[ "${results[i]}" = "PASS" ] || status=1
 done
 exit "$status"

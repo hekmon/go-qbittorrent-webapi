@@ -102,11 +102,11 @@ func TestTransferDomain(t *testing.T) {
 			set  Speed
 			want Speed
 		}{
-			{GetSpeedFromBytes(102400), GetSpeedFromBytes(102400)}, // 100 KiB/s
-			{GetSpeedFromBytes(1500), GetSpeedFromBytes(1024)},     // the server stores whole KiB/s
-			{GetSpeedFromBytes(512), GetSpeedFromBytes(1024)},      // 1 KiB/s minimum
-			{UnlimitedSpeedLimit, UnlimitedSpeedLimit},
-			{Speed{}, UnlimitedSpeedLimit}, // 0 means no limit
+			{SpeedFromBytes(102400), SpeedFromBytes(102400)}, // 100 KiB/s
+			{SpeedFromBytes(1500), SpeedFromBytes(1024)},     // the server stores whole KiB/s
+			{SpeedFromBytes(512), SpeedFromBytes(1024)},      // 1 KiB/s minimum
+			{UnlimitedSpeedLimit(), UnlimitedSpeedLimit()},
+			{Speed{}, UnlimitedSpeedLimit()}, // 0 means no limit
 		} {
 			if err := tc.set(ctx, step.set); err != nil {
 				t.Fatalf("setting global %s limit to %v: %v", tc.name, step.set, err)
@@ -177,7 +177,7 @@ func TestTransferDomain(t *testing.T) {
 			}
 		}()
 		kib := func(n float64) Speed { return Speed{cunits.Speed{Bits: cunits.ImportInBytes(n * 1024)}} }
-		want := SpeedLimits{UploadLimit: kib(100), DownloadLimit: UnlimitedSpeedLimit, AlternativeUploadLimit: kib(30), AlternativeDownloadLimit: kib(40)}
+		want := SpeedLimits{UploadLimit: kib(100), DownloadLimit: UnlimitedSpeedLimit(), AlternativeUploadLimit: kib(30), AlternativeDownloadLimit: kib(40)}
 		if err := c.SetSpeedLimits(ctx, want); err != nil {
 			t.Fatalf("SetSpeedLimits: %v", err)
 		}
@@ -205,9 +205,9 @@ func TestTransferDomain(t *testing.T) {
 			return
 		}
 		sessionPaused := func() bool {
-			data, err := c.GetMainData(ctx, 0)
+			data, err := c.GetMainDataDelta(ctx, 0)
 			if err != nil || data.ServerState == nil || data.ServerState.SessionPaused == nil {
-				t.Fatalf("GetMainData (session state): %v", err)
+				t.Fatalf("GetMainDataDelta (session state): %v", err)
 			}
 			return *data.ServerState.SessionPaused
 		}

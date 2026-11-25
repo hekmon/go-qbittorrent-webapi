@@ -3,7 +3,6 @@ package qbtapi
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -214,7 +213,7 @@ func TestApplicationDomain(t *testing.T) {
 		// get current prefs
 		prefsBefore, err := c.GetApplicationPreferences(ctx)
 		if err != nil {
-			t.Skipf("GetApplicationPreferences failed — server may run a WebAPI version outside the supported range (%s to %s): %v", MinSupportedWebAPIVersion, LatestTestedWebAPIVersion, err)
+			t.Fatalf("GetApplicationPreferences: %v", err)
 		}
 		if prefsBefore.WebUISessionTimeout == nil {
 			t.Fatal("WebUISessionTimeout is nil in fetched preferences")
@@ -262,7 +261,7 @@ func TestApplicationDomain(t *testing.T) {
 	t.Run("preferences_special_characters", func(t *testing.T) {
 		prefsBefore, err := c.GetApplicationPreferences(ctx)
 		if err != nil {
-			t.Skipf("GetApplicationPreferences failed: %v", err)
+			t.Fatalf("GetApplicationPreferences: %v", err)
 		}
 		if prefsBefore.AutorunEnabled == nil || *prefsBefore.AutorunEnabled {
 			t.Skip("autorun is enabled (or unknown) on the server: not touching autorun_program")
@@ -434,8 +433,8 @@ func TestApplicationDomain(t *testing.T) {
 			t.Errorf("max seeding time: got enabled=%v minutes=%v", *prefs.MaxSeedingTimeEnabled, *prefs.MaxSeedingTime)
 		}
 		// action of the share limits
-		set(ApplicationPreferences{MaxRatioAct: MaxRatioActEnableSuperSeeding.Ptr()})
-		if prefs := get(); *prefs.MaxRatioAct != MaxRatioActEnableSuperSeeding {
+		set(ApplicationPreferences{MaxRatioAct: MaxRatioActionEnableSuperSeeding.Ptr()})
+		if prefs := get(); *prefs.MaxRatioAct != MaxRatioActionEnableSuperSeeding {
 			t.Errorf("max_ratio_act: got %v", *prefs.MaxRatioAct)
 		}
 		// global download limit: bytes/s on the wire, same value as the transfer getter
@@ -443,7 +442,7 @@ func TestApplicationDomain(t *testing.T) {
 		if prefs := get(); *prefs.DlLimit != 1048576 {
 			t.Errorf("dl_limit: got %v bytes/s", *prefs.DlLimit)
 		} else if alternative, err := c.GetAlternativeSpeedLimitsState(ctx); err == nil && !alternative {
-			if limit, err := c.GetGlobalDownloadLimit(ctx); err != nil || limit != GetSpeedFromBytes(1048576) {
+			if limit, err := c.GetGlobalDownloadLimit(ctx); err != nil || limit != SpeedFromBytes(1048576) {
 				t.Errorf("dl_limit 1 MiB/s: global download limit %v (%v)", limit, err)
 			}
 		}
@@ -466,7 +465,7 @@ func TestApplicationDomain(t *testing.T) {
 			if prefs := get(); *prefs.MailNotificationEncryptionType != SMTPEncryptionSTARTTLS || *prefs.ShareLimitsMode != ShareLimitsModeMatchAll {
 				t.Errorf("mail_notification_encryption_type / share_limits_mode: got %v %v", *prefs.MailNotificationEncryptionType, *prefs.ShareLimitsMode)
 			}
-		} else if original.ExportDir == nil || original.MailNotificationSslEnabled == nil {
+		} else if original.ExportDir == nil || original.MailNotificationSSLEnabled == nil {
 			t.Errorf("export_dir / mail_notification_ssl_enabled missing before 5.3")
 		}
 	})
@@ -613,9 +612,9 @@ func TestApplicationDomain(t *testing.T) {
 			t.Fatalf("GetFreeSpaceAtPath: %v (%v)", free, err)
 		}
 		// the same figure as the sync main data free_space_on_disk (default save path /downloads)
-		data, err := c.GetMainData(ctx, 0)
+		data, err := c.GetMainDataDelta(ctx, 0)
 		if err != nil || data.ServerState == nil || data.ServerState.FreeSpaceOnDisk == nil {
-			t.Fatalf("GetMainData: %v", err)
+			t.Fatalf("GetMainDataDelta: %v", err)
 		}
 		if diff := free.Bytes() - data.ServerState.FreeSpaceOnDisk.Bytes(); diff > 1<<30 || diff < -(1<<30) {
 			t.Errorf("free space %v far from free_space_on_disk %v", free, *data.ServerState.FreeSpaceOnDisk)
@@ -638,7 +637,7 @@ func TestApplicationDomain(t *testing.T) {
 				MailNotificationSender:         prefs.MailNotificationSender,
 				MailNotificationEmail:          prefs.MailNotificationEmail,
 				MailNotificationSMTP:           prefs.MailNotificationSMTP,
-				MailNotificationSslEnabled:     prefs.MailNotificationSslEnabled,     // qBittorrent ≤ 5.2
+				MailNotificationSSLEnabled:     prefs.MailNotificationSSLEnabled,     // qBittorrent ≤ 5.2
 				MailNotificationEncryptionType: prefs.MailNotificationEncryptionType, // qBittorrent ≥ 5.3
 				MailNotificationAuthEnabled:    prefs.MailNotificationAuthEnabled,
 			}
@@ -672,7 +671,7 @@ func TestApplicationDomain(t *testing.T) {
 			MailNotificationSender:         String("qbtapi-sender@example.invalid"),
 			MailNotificationEmail:          String(recipient),
 			MailNotificationSMTP:           String(server),
-			MailNotificationSslEnabled:     Bool(false),
+			MailNotificationSSLEnabled:     Bool(false),
 			MailNotificationEncryptionType: SMTPEncryptionNone.Ptr(),
 			MailNotificationAuthEnabled:    Bool(false),
 		}); err != nil {
@@ -701,12 +700,17 @@ func TestApplicationDomain(t *testing.T) {
 
 	t.Run("cookies_round_trip", func(t *testing.T) {
 		// save original cookies
+		if !serverVersionAtLeast(t, c, ctx, 5, 1) {
+			if _, err := c.GetCookies(ctx); !isHTTPStatus(err, http.StatusNotFound) {
+				t.Errorf("GetCookies before qBittorrent 5.1: expected a 404 HTTPError, got %v", err)
+			}
+			if err := c.SetCookies(ctx, nil); !isHTTPStatus(err, http.StatusNotFound) {
+				t.Errorf("SetCookies before qBittorrent 5.1: expected a 404 HTTPError, got %v", err)
+			}
+			skipVersionGate(t, "the cookies endpoints need qBittorrent ≥ 5.1 (their 404 is checked)")
+		}
 		originalCookies, err := c.GetCookies(ctx)
 		if err != nil {
-			var httpErr HTTPError
-			if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
-				t.Skipf("cookies endpoints not available on this server (added in qBittorrent v5.1): %v", err)
-			}
 			t.Fatalf("GetCookies (before): %v", err)
 		}
 
@@ -820,8 +824,8 @@ func TestApplicationDomain(t *testing.T) {
 // A silent json tag typo would leave these empty.
 func validateBuildInfo(t *testing.T, bi BuildInfo) {
 	t.Helper()
-	if bi.QT == "" {
-		t.Fatal("BuildInfo.QT is empty")
+	if bi.Qt == "" {
+		t.Fatal("BuildInfo.Qt is empty")
 	}
 	if bi.LibTorrent == "" {
 		t.Fatal("BuildInfo.LibTorrent is empty")

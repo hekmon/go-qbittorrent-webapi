@@ -2,6 +2,7 @@ package qbtapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"strconv"
 	"time"
@@ -45,48 +46,63 @@ func Duration(value time.Duration) *time.Duration {
 	return &value
 }
 
-var (
-	// UnlimitedSpeedLimit is the Speed meaning "no limit": the decoded limits use it for the server "no limit"
-	// values (0 or -1) and the methods setting a limit send it as the server "no limit" value.
-	UnlimitedSpeedLimit = Speed{cunits.Speed{Bits: math.MaxUint64}}
-)
+// unlimitedSpeedBits is the value of the Speed meaning "no limit" (see UnlimitedSpeedLimit).
+const unlimitedSpeedBits = cunits.Bits(math.MaxUint64)
+
+// maxSpeedLimitBytes is the highest speed limit (bytes/s) the server can store: every limit is a 32 bits int there.
+const maxSpeedLimitBytes = math.MaxInt32
+
+// UnlimitedSpeedLimit returns the Speed meaning "no limit": the decoded limits use it for the server "no limit"
+// values (0 or -1) and the methods setting a limit send it as the server "no limit" value. Test a Speed with
+// Speed.IsUnlimited.
+func UnlimitedSpeedLimit() Speed {
+	return Speed{cunits.Speed{Bits: unlimitedSpeedBits}}
+}
 
 // Speed is a transfer rate or a speed limit. It wraps cunits.Speed (use its methods for the unit conversions)
-// and represents "no limit" with UnlimitedSpeedLimit, printed as "unlimited".
+// and represents "no limit" with UnlimitedSpeedLimit(), printed as "unlimited".
+//
+// As a limit, a zero Speed also means "no limit": the server reads a 0 limit as no limit, so the methods
+// setting a limit send a zero Speed as no limit, and the limits read back report UnlimitedSpeedLimit().
 type Speed struct {
 	cunits.Speed // Speed value (bits per second, see cunits for the conversions)
 }
 
-// Unlimited reports whether the speed is UnlimitedSpeedLimit ("no limit").
-func (s Speed) Unlimited() bool {
-	return s == UnlimitedSpeedLimit
+// IsUnlimited reports whether the speed is UnlimitedSpeedLimit() ("no limit").
+func (s Speed) IsUnlimited() bool {
+	return s.Bits == unlimitedSpeedBits
 }
 
-// ToBytes returns the speed in bytes per second, or -1 for UnlimitedSpeedLimit.
-func (s Speed) ToBytes() int {
-	if s.Unlimited() {
+// ToBytes returns the speed in bytes per second (truncated), or -1 for UnlimitedSpeedLimit().
+func (s Speed) ToBytes() int64 {
+	if s.IsUnlimited() {
 		return -1
 	}
-	return int(s.Bytes())
+	return int64(s.Bytes())
 }
 
-// String returns the speed in a human readable form, or "unlimited" for UnlimitedSpeedLimit.
+// String returns the speed in a human readable form, or "unlimited" for UnlimitedSpeedLimit().
 func (s Speed) String() string {
-	if s.Unlimited() {
+	if s.IsUnlimited() {
 		return "unlimited"
 	}
 	return s.Speed.String()
 }
 
-// GetSpeedFromBytes returns the Speed of a number of bytes per second, -1 giving UnlimitedSpeedLimit
-// (the reverse of Speed.ToBytes). 0 gives a zero Speed, not UnlimitedSpeedLimit.
-func GetSpeedFromBytes(bytes int) Speed {
-	switch bytes {
-	case -1:
-		return UnlimitedSpeedLimit
-	default:
-		return Speed{cunits.Speed{Bits: cunits.ImportInBytes(float64(bytes))}}
+// SpeedFromBytes returns the Speed of a number of bytes per second, the reverse of Speed.ToBytes: -1 (or any
+// negative value, the server "no limit" sentinel) gives UnlimitedSpeedLimit(), 0 gives a zero Speed (a zero rate;
+// as a limit, it also means "no limit", see Speed).
+func SpeedFromBytes(bytes int64) Speed {
+	if bytes < 0 {
+		return UnlimitedSpeedLimit()
 	}
+	return Speed{cunits.Speed{Bits: cunits.ImportInBytes(float64(bytes))}}
+}
+
+// unknownEnumString is the String() of a numeric enum value that has no known meaning, the same for every
+// numeric enum (e.g. "Unknown (7)").
+func unknownEnumString(value int64) string {
+	return fmt.Sprintf("Unknown (%d)", value)
 }
 
 /*
@@ -105,28 +121,49 @@ func speedFromRate(bytesPerSecond int64) Speed {
 
 // speedToRate is the reverse of speedFromRate.
 func speedToRate(speed Speed) int64 {
-	if speed.Unlimited() {
+	if speed.IsUnlimited() {
 		return 0
 	}
 	return int64(speed.Bytes())
 }
 
 // speedFromLimit converts a speed limit (bytes/s) sent by the server: 0 (torrent list, limits getters)
-// and -1 (torrent properties) both mean "no limit" and decode to UnlimitedSpeedLimit.
+// and -1 (torrent properties) both mean "no limit" and decode to UnlimitedSpeedLimit().
 func speedFromLimit(bytesPerSecond int64) Speed {
 	if bytesPerSecond <= 0 {
-		return UnlimitedSpeedLimit
+		return UnlimitedSpeedLimit()
 	}
 	return Speed{cunits.Speed{Bits: cunits.ImportInBytes(float64(bytesPerSecond))}}
 }
 
-// speedToLimit is the reverse of speedFromLimit: "no limit" is encoded as unlimitedWireValue
-// (0 in the torrent list, -1 in the torrent properties, matching what the server sends).
+// speedToLimit is the reverse of speedFromLimit: "no limit" (UnlimitedSpeedLimit or a speed below 1 byte/s) is
+// encoded as unlimitedWireValue (0 in the torrent list, -1 in the torrent properties, matching what the server
+// sends).
 func speedToLimit(speed Speed, unlimitedWireValue int64) int64 {
-	if speed.Unlimited() || speed.Bytes() == 0 {
+	bytesPerSecond := int64(speed.Bytes())
+	if speed.IsUnlimited() || bytesPerSecond <= 0 {
 		return unlimitedWireValue
 	}
-	return int64(speed.Bytes())
+	return bytesPerSecond
+}
+
+// speedLimitUnlimitedParameter is the "no limit" value every setter sends: -1 is understood by every endpoint
+// of every v5 server (torrents/setDownloadLimit and transfer/setDownloadLimit turn 0 into -1 then store any
+// negative value as no limit, transfer/setSpeedLimits stores any value ≤ 0 as no limit, and -1 is the
+// "unset" default of torrents/add `upLimit` / `dlLimit` and of the RSS rules torrent parameters).
+const speedLimitUnlimitedParameter = -1
+
+// speedLimitParameter encodes a limit for a setter parameter, in bytes/s: speedLimitUnlimitedParameter for no
+// limit (UnlimitedSpeedLimit or a zero Speed). The server stores every limit in a 32 bits int: a higher limit
+// is refused (the server would silently truncate it).
+func speedLimitParameter(limit Speed) (value string, err error) {
+	bytesPerSecond := speedToLimit(limit, speedLimitUnlimitedParameter)
+	if bytesPerSecond > maxSpeedLimitBytes {
+		err = fmt.Errorf("speed limit %v exceeds the highest limit the server can store (%d bytes/s)", limit, maxSpeedLimitBytes)
+		return
+	}
+	value = strconv.FormatInt(bytesPerSecond, 10)
+	return
 }
 
 // bitsFromBytes converts a size (bytes) sent by the server. Sizes are -1 while the torrent
@@ -310,5 +347,22 @@ type optionalJSONValue struct {
 func (ojv *optionalJSONValue) UnmarshalJSON(data []byte) (err error) {
 	ojv.present = true
 	err = json.Unmarshal(data, &ojv.value)
+	return
+}
+
+// optionalNullableString converts an optional string key of a delta: nil when absent (unchanged), a pointer
+// to an empty string when null (cleared), a pointer to the string otherwise.
+func optionalNullableString(ojv optionalJSONValue) (value *string, err error) {
+	if !ojv.present {
+		return
+	}
+	switch raw := ojv.value.(type) {
+	case nil:
+		value = String("")
+	case string:
+		value = String(raw)
+	default:
+		err = fmt.Errorf("unexpected value %v (%T), expected a string or null", raw, raw)
+	}
 	return
 }

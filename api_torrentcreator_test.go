@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 func TestTorrentCreatorDomain(t *testing.T) {
 	c := newTestClient(t)
 	ctx := context.Background()
+	atLeast52 := serverVersionAtLeast(t, c, ctx, 5, 2)
 	atLeast53 := serverVersionAtLeast(t, c, ctx, 5, 3)
 
 	waitTask := func(t *testing.T, taskID string) (task TorrentCreatorTask) {
@@ -44,6 +46,9 @@ func TestTorrentCreatorDomain(t *testing.T) {
 		}
 		encoded := encodedKeys(t, task)
 		want := raw[0].(map[string]any)
+		if trackers, _ := want["trackers"].([]any); len(trackers) == 1 && trackers[0] == "" {
+			delete(want, "trackers") // the server sends [""] for no tracker: decoded as nil, not encoded
+		}
 		if !atLeast53 {
 			for _, key := range []string{"timeAdded", "timeStarted", "timeFinished"} {
 				if text, isText := want[key].(string); isText {
@@ -64,8 +69,8 @@ func TestTorrentCreatorDomain(t *testing.T) {
 	if _, err := c.AddTorrentCreatorTask(ctx, TorrentCreatorTaskOptions{}); err == nil {
 		t.Error("AddTorrentCreatorTask without SourcePath: expected an error")
 	}
-	if _, err := c.AddTorrentCreatorTask(ctx, TorrentCreatorTaskOptions{SourcePath: "/x", Trackers: []string{"http://a|b"}}); err == nil {
-		t.Error("AddTorrentCreatorTask with a separator in a tracker: expected an error")
+	if _, err := c.AddTorrentCreatorTask(ctx, TorrentCreatorTaskOptions{SourcePath: "/src", Trackers: [][]string{{"http://a.example/announce", " "}}}); err == nil {
+		t.Error("AddTorrentCreatorTask with a blank tracker URL: expected an error")
 	}
 	if _, err := c.GetTorrentCreatorTask(ctx, "qbtapi-no-such-task"); !isHTTPStatus(err, http.StatusNotFound) {
 		t.Errorf("GetTorrentCreatorTask (unknown): expected a 404 HTTPError, got %v", err)
@@ -106,8 +111,18 @@ func TestTorrentCreatorDomain(t *testing.T) {
 			Private:      Bool(true),
 			Comment:      String("qbtapi comment"),
 			Source:       String("qbtapi-source"),
-			Trackers:     []string{"http://tracker1.example/announce", "", "http://tracker2.example/announce"},
-			URLSeeds:     []string{"http://seed.example/file"},
+			Trackers: [][]string{{"http://tracker1.example/announce"}, {"http://tracker2.example/announce",
+				"http://tracker3.example/caf\u00e9/announce?x=1|2", "http://tracker4.example/a%2Bb/announce"}},
+			URLSeeds: []string{"http://seed.example/file", "http://seed.example/my file"},
+		}
+		// the URLs the server stores: qBittorrent ≥ 5.2 decodes their percent-escapes once more (the library
+		// escapes the characters a URI cannot contain, the given "%2B" is decoded), 5.0 and 5.1 do not
+		storedTrackers := [][]string{{"http://tracker1.example/announce"}, {"http://tracker2.example/announce",
+			"http://tracker3.example/caf\u00e9/announce?x=1|2", "http://tracker4.example/a+b/announce"}}
+		storedSeeds := []string{"http://seed.example/file", "http://seed.example/my file"}
+		if !atLeast52 {
+			storedTrackers[1][1], storedTrackers[1][2] = "http://tracker3.example/caf%C3%A9/announce?x=1%7C2", "http://tracker4.example/a%2Bb/announce"
+			storedSeeds[1] = "http://seed.example/my%20file"
 		}
 		taskID, err := c.AddTorrentCreatorTask(ctx, options)
 		if err != nil {
@@ -122,7 +137,7 @@ func TestTorrentCreatorDomain(t *testing.T) {
 		task := waitTask(t, taskID)
 		if task.Status != TorrentCreatorTaskFinished || task.ID != taskID || task.SourcePath != source || !task.Private ||
 			task.Comment != "qbtapi comment" || task.PieceSize.Bytes() <= 0 || task.TimeFinished.Before(task.TimeAdded) ||
-			!reflect.DeepEqual(task.Trackers, options.Trackers) || !reflect.DeepEqual(task.URLSeeds, options.URLSeeds) {
+			!reflect.DeepEqual(task.Trackers, storedTrackers) || !reflect.DeepEqual(task.URLSeeds, storedSeeds) {
 			t.Fatalf("finished task: %+v", task)
 		}
 		if atLeast53 != (task.IgnoreDotfiles != nil) {
@@ -147,8 +162,12 @@ func TestTorrentCreatorDomain(t *testing.T) {
 			t.Fatalf("GetTorrentCreatorTaskFile: %v", err)
 		}
 		name := path.Base(source)
-		for _, want := range []string{"d", "4:infod", strconv.Itoa(len(name)) + ":" + name, "7:privatei1e", "14:qbtapi comment",
-			"32:http://tracker1.example/announce", "24:http://seed.example/file", "12:piece lengthi" + strconv.FormatInt(int64(task.PieceSize.Bytes()), 10) + "e"} {
+		wanted := []string{"d", "4:infod", strconv.Itoa(len(name)) + ":" + name, "7:privatei1e", "14:qbtapi comment",
+			"32:http://tracker1.example/announce", "24:http://seed.example/file", "12:piece lengthi" + strconv.FormatInt(int64(task.PieceSize.Bytes()), 10) + "e"}
+		for _, stored := range append(slices.Clone(storedTrackers[1][1:]), storedSeeds[1]) {
+			wanted = append(wanted, strconv.Itoa(len(stored))+":"+stored)
+		}
+		for _, want := range wanted {
 			if !bytes.Contains(torrentFile, []byte(want)) {
 				t.Errorf("created torrent without %q: %.300q", want, torrentFile)
 			}

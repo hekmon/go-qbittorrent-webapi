@@ -43,7 +43,7 @@ func (lmt LogMessageType) String() string {
 	case LogMessageTypeCritical:
 		return "critical"
 	default:
-		return strconv.Itoa(int(lmt))
+		return unknownEnumString(int64(lmt))
 	}
 }
 

@@ -16,7 +16,7 @@ safe for concurrent use by multiple goroutines.
 	if err != nil {
 		return err
 	}
-	torrents, err := client.GetTorrentList(ctx, &qbtapi.ListFilters{State: qbtapi.FilterStateActive.Ptr()})
+	torrents, err := client.GetTorrentList(ctx, &qbtapi.TorrentListFilters{State: qbtapi.FilterStateActive.Ptr()})
 	if err != nil {
 		return err
 	}
@@ -46,7 +46,7 @@ an HTTPError.
 
 # Types and errors
 
-The API values are decoded into Go types: sizes are cunits.Bits, rates and limits are Speed (UnlimitedSpeedLimit
+The API values are decoded into Go types: sizes are cunits.Bits, rates and limits are Speed (UnlimitedSpeedLimit()
 for "no limit"), timestamps are time.Time (the zero time for "never") and durations are time.Duration.
 Optional fields are pointers: build them with String, Int, Int64, Bool, Float64, Duration or the Ptr method of
 the enum types. ApplicationPreferences is the exception: it keeps the raw wire types, with the unit of every

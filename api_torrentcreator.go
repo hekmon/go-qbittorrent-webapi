@@ -19,7 +19,7 @@ import (
 const (
 	torrentCreatorAPIName = "torrentcreator"
 	// torrentCreatorURLListSeparator separates the trackers and the URL seeds of a task (an empty tracker
-	// entry starts a new tracker tier).
+	// entry starts a new tracker tier, see trackerTiersToList).
 	torrentCreatorURLListSeparator = "|"
 	// torrentCreatorTextDateLayout is the Qt::TextDate format of the task times sent by qBittorrent ≤ 5.2.
 	torrentCreatorTextDateLayout = "Mon Jan _2 15:04:05 2006"
@@ -62,6 +62,12 @@ func (tcts TorrentCreatorTaskStatus) Ptr() *TorrentCreatorTaskStatus {
 // Only SourcePath is required; nil fields take the server default. Some options depend on the libtorrent
 // version the server is built with: Format (libtorrent ≥ 2.0) or OptimizeAlignment / PaddedFileSizeLimit
 // (libtorrent 1.2); the others are ignored by the server.
+//
+// URL encoding: the library percent-encodes the characters a URI cannot contain (spaces, non ASCII characters,
+// "|", ...) in Trackers and URLSeeds, which gives the same URLs. qBittorrent ≥ 5.2 decodes the percent-escapes
+// of these URLs once more and stores the URLs as given; qBittorrent 5.0 and 5.1 do not and store them in their
+// percent-encoded form (e.g. "caf%C3%A9" for "café"). Because of that second decoding, a URL already
+// containing a percent-escape (e.g. %2B) gets it decoded by qBittorrent ≥ 5.2 (stored with "+").
 type TorrentCreatorTaskOptions struct {
 	SourcePath          string         // File or folder to create the torrent from (absolute path on the server)
 	TorrentFilePath     *string        // Where the server saves the .torrent file; nil: a temporary file of the server (<temp dir>/.qBittorrent/file_.XXXXXX), only removed when the server exits
@@ -70,8 +76,8 @@ type TorrentCreatorTaskOptions struct {
 	StartSeeding        *bool          // True adds the created torrent to the session (default true when TorrentFilePath is nil)
 	Comment             *string        // Torrent comment
 	Source              *string        // Torrent source field
-	Trackers            []string       // Tracker URLs (an empty entry starts a new tier); URLs must not contain "|"
-	URLSeeds            []string       // Web seed URLs; URLs must not contain "|"
+	Trackers            [][]string     // Tracker URLs by tier, as for AddTorrentTrackers: the URLs of Trackers[i] get tier i (an empty Trackers[i] only skips tier i); see the URL encoding note above
+	URLSeeds            []string       // Web seed URLs, see the URL encoding note above
 	Format              *TorrentFormat // Torrent format (libtorrent ≥ 2.0, default hybrid)
 	OptimizeAlignment   *bool          // True aligns the files on pieces (libtorrent 1.2, default true)
 	PaddedFileSizeLimit *int           // Files bigger than this many bytes are aligned, -1 for all (libtorrent 1.2, default -1)
@@ -102,16 +108,21 @@ func (o TorrentCreatorTaskOptions) getLowLevelRepr() (parameters map[string]stri
 	if o.Source != nil {
 		parameters["source"] = *o.Source
 	}
-	for key, urls := range map[string][]string{"trackers": o.Trackers, "urlSeeds": o.URLSeeds} {
-		for _, u := range urls {
-			if strings.Contains(u, torrentCreatorURLListSeparator) {
-				err = fmt.Errorf("%s entry %q contains %q", key, u, torrentCreatorURLListSeparator)
-				return
-			}
+	trackers, err := trackerTiersToList(o.Trackers)
+	if err != nil {
+		err = fmt.Errorf("invalid Trackers: %w", err)
+		return
+	}
+	for key, urls := range map[string][]string{"trackers": trackers, "urlSeeds": o.URLSeeds} {
+		if len(urls) == 0 {
+			continue
 		}
-		if len(urls) > 0 {
-			parameters[key] = strings.Join(urls, torrentCreatorURLListSeparator)
+		// "|" (the separator) is escaped too
+		escaped := make([]string, len(urls))
+		for index, u := range urls {
+			escaped[index] = escapeURLInvalidCharacters(u)
 		}
+		parameters[key] = strings.Join(escaped, torrentCreatorURLListSeparator)
 	}
 	if o.Format != nil {
 		parameters["format"] = string(*o.Format)
@@ -124,6 +135,50 @@ func (o TorrentCreatorTaskOptions) getLowLevelRepr() (parameters map[string]stri
 	}
 	if o.IgnoreDotfiles != nil {
 		parameters["ignoreDotfiles"] = strconv.FormatBool(*o.IgnoreDotfiles)
+	}
+	return
+}
+
+// trackerTiersToList flattens tracker tiers into the list of the torrent creator: an empty entry starts the
+// next tier (trailing empty tiers are dropped). An empty (or blank) URL is refused: it would start a tier.
+func trackerTiersToList(tiers [][]string) (list []string, err error) {
+	for tier, urls := range tiers {
+		if tier > 0 {
+			list = append(list, "")
+		}
+		for _, trackerURL := range urls {
+			if strings.TrimSpace(trackerURL) == "" {
+				err = fmt.Errorf("empty tracker URL in tier %d", tier)
+				return
+			}
+			list = append(list, trackerURL)
+		}
+	}
+	// trailing separators only make empty tiers
+	for len(list) > 0 && list[len(list)-1] == "" {
+		list = list[:len(list)-1]
+	}
+	return
+}
+
+// trackerTiersFromList is the reverse of trackerTiersToList: nil when the list has no URL (the server sends
+// [""] for a task without tracker), trailing empty tiers dropped.
+func trackerTiersFromList(list []string) (tiers [][]string) {
+	current := []string{}
+	for _, entry := range list {
+		if entry == "" {
+			tiers = append(tiers, current)
+			current = []string{}
+			continue
+		}
+		current = append(current, entry)
+	}
+	tiers = append(tiers, current)
+	for len(tiers) > 0 && len(tiers[len(tiers)-1]) == 0 {
+		tiers = tiers[:len(tiers)-1]
+	}
+	if len(tiers) == 0 {
+		tiers = nil
 	}
 	return
 }
@@ -182,8 +237,8 @@ type TorrentCreatorTask struct {
 	Private             bool                     `json:"private"`                       // True for a private torrent
 	Comment             string                   `json:"comment,omitempty"`             // Torrent comment
 	Source              string                   `json:"source,omitempty"`              // Torrent source field (qBittorrent 5.0 sends the comment here)
-	Trackers            []string                 `json:"trackers,omitempty"`            // Tracker URLs, empty entries separate tiers (qBittorrent ≤ 5.2 sends [""] when none)
-	URLSeeds            []string                 `json:"urlSeeds,omitempty"`            // Web seed URLs (qBittorrent ≤ 5.2 sends [""] when none)
+	Trackers            [][]string               `json:"-"`                             // Tracker URLs by tier (Trackers[i] are the URLs of tier i), nil when none (on the wire: a flat list where an empty entry starts the next tier; the server sends [""] when none)
+	URLSeeds            []string                 `json:"urlSeeds,omitempty"`            // Web seed URLs (the server sends [""] when none)
 	Format              *TorrentFormat           `json:"format,omitempty"`              // Torrent format (servers built with libtorrent ≥ 2.0)
 	OptimizeAlignment   *bool                    `json:"optimizeAlignment,omitempty"`   // True if files are aligned on pieces (servers built with libtorrent 1.2)
 	PaddedFileSizeLimit *int                     `json:"paddedFileSizeLimit,omitempty"` // Alignment size threshold in bytes, -1 for all (servers built with libtorrent 1.2)
@@ -221,10 +276,11 @@ func (tct *TorrentCreatorTask) UnmarshalJSON(data []byte) (err error) {
 	type mask TorrentCreatorTask
 	tmp := struct {
 		*mask
-		PieceSize    int64 `json:"pieceSize"`
-		TimeAdded    any   `json:"timeAdded"`
-		TimeStarted  any   `json:"timeStarted"`
-		TimeFinished any   `json:"timeFinished"`
+		PieceSize    int64    `json:"pieceSize"`
+		Trackers     []string `json:"trackers"` // flat list, an empty entry starts the next tier
+		TimeAdded    any      `json:"timeAdded"`
+		TimeStarted  any      `json:"timeStarted"`
+		TimeFinished any      `json:"timeFinished"`
 	}{
 		mask: (*mask)(tct),
 	}
@@ -232,6 +288,7 @@ func (tct *TorrentCreatorTask) UnmarshalJSON(data []byte) (err error) {
 		return
 	}
 	tct.PieceSize = bitsFromBytes(tmp.PieceSize)
+	tct.Trackers = trackerTiersFromList(tmp.Trackers)
 	if tct.TimeAdded, err = parseTorrentCreatorTime(tmp.TimeAdded); err != nil {
 		return
 	}
@@ -248,14 +305,22 @@ func (tct TorrentCreatorTask) MarshalJSON() ([]byte, error) {
 	type mask TorrentCreatorTask
 	tmp := struct {
 		mask
-		PieceSize    int64  `json:"pieceSize"`
-		TimeAdded    int64  `json:"timeAdded"`
-		TimeStarted  *int64 `json:"timeStarted,omitempty"`
-		TimeFinished *int64 `json:"timeFinished,omitempty"`
+		PieceSize    int64    `json:"pieceSize"`
+		Trackers     []string `json:"trackers,omitempty"` // flat list, an empty entry starts the next tier
+		TimeAdded    int64    `json:"timeAdded"`
+		TimeStarted  *int64   `json:"timeStarted,omitempty"`
+		TimeFinished *int64   `json:"timeFinished,omitempty"`
 	}{
 		mask:      mask(tct),
 		PieceSize: bitsToBytes(tct.PieceSize),
 		TimeAdded: timeToUnix(tct.TimeAdded, timeNeverWireValue),
+	}
+	// the tiers were checked when decoded or built by the caller: an invalid URL is written as is
+	for tier, urls := range tct.Trackers {
+		if tier > 0 {
+			tmp.Trackers = append(tmp.Trackers, "")
+		}
+		tmp.Trackers = append(tmp.Trackers, urls...)
 	}
 	if !tct.TimeStarted.IsZero() {
 		tmp.TimeStarted = Int64(tct.TimeStarted.Unix())

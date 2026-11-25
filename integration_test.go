@@ -1,6 +1,7 @@
 package qbtapi
 
 import (
+	"fmt"
 	"net/url"
 	"os"
 	"testing"
@@ -40,4 +41,15 @@ func newTestClientWithAuth(t *testing.T, auth Auth) *Client {
 		t.Fatalf("creating client: %v", err)
 	}
 	return c
+}
+
+// versionGateMarker starts the message of a skip caused by a feature the server version lacks:
+// scripts/test-matrix.sh lists the skips of each version and, with --strict, fails on any skip without it.
+const versionGateMarker = "[version gate]"
+
+// skipVersionGate skips the test because the server version lacks the feature it covers (the message names
+// the test, after versionGateMarker). Only for that: a missing optional fixture is a plain t.Skip.
+func skipVersionGate(t *testing.T, format string, args ...any) {
+	t.Helper()
+	t.Skipf("%s %s: %s", versionGateMarker, t.Name(), fmt.Sprintf(format, args...))
 }

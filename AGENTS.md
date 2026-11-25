@@ -66,8 +66,14 @@ It exposes a stateful `Client` object, safe for concurrent use, that authenticat
 
 - **Package name**: `qbtapi`.
 - **API domain constant** (private): `<domain>APIName` (e.g. `torrentsAPIName = "torrents"`).
-- **Public methods** on `*Client`: use descriptive action names matching the API operation, e.g. `GetTorrentList`, `SetApplicationPreferences`, `DeleteTorrents`.
+- **Public methods** on `*Client`: use descriptive action names matching the API operation, e.g. `GetTorrentList`, `SetApplicationPreferences`, `DeleteTorrents`. The rules below apply to every exported name; when a name departs from the server action, the godoc names the action (e.g. `DeleteCategories` says "(torrents/removeCategories)") and the README checklist gives the method next to the wiki title.
+  - **Domain infix**: a method acting on torrents (taking `hash` or `hashes`) carries `Torrent` (`AddTorrentTrackers`, `SetTorrentForceStart`, `RenameTorrentFile`, `ToggleTorrentSequentialDownload`); an RSS method carries `RSS` (`GetRSSArticlesMatchingRule`); a search one `Search` (`SetSearchPluginsEnabled`). Types follow their method (`TorrentTrackerEdit` for `EditTorrentTracker`, `AddTorrentPeersResult` for `AddTorrentPeers`, `TorrentListFilters` for `GetTorrentList`).
+  - **Getters**: `Get<Plural>` for a collection, never `GetAll<Plural>` (`GetCategories`, `GetTags`, `GetRSSItems`); the plural follows the slice argument or the returned collection (`InstallSearchPlugins(sources []string)`, `GetTorrentDownloadLimits` returning a map). A getter is named after what it returns: `GetMainDataDelta` returns a `MainDataDelta`; when a server action serves one item or all of them, provide one method each (`GetSearchStatus(id)`, `GetSearchStatuses()`).
+  - **Verbs**: `Delete` destroys a server object (`DeleteCategories`, `DeleteRSSItem`, `DeleteTags`), `Remove` detaches something from a torrent (`RemoveTorrentTags`, `RemoveTorrentTrackers`, `RemoveTorrentWebSeeds`). A boolean parameter is named after what it sets (`enabled`, `deleteFiles`), never `value` or `enable` (`SetSearchPluginsEnabled(ctx, names, enabled)`, `SetTorrentForceStart(ctx, hashes, enabled)`).
+  - **No abbreviation** in exported names (`FirstLastPiecePriority`, not `Prio`; `ConnectionsCount`, not `NbConnections`; `DescriptionURL`, not `DescrLink`), and Go initialisms in upper case (`WebUI`, `SSL`, `CSRF`, `UTP`, `TMM`, `UPnP`, `IO`, `BitTorrent`). Exception: the `ApplicationPreferences` fields keep the abbreviations of their wire keys (`DlLimit`, `MaxConnec`, `MaxRatioAct`), only with Go initialism casing.
+  - **Types**: singular nouns for one object (`TorrentInfo`, `TorrentInfoDelta`); enum constants are prefixed by their type name, or by the type name without a trailing `Mode` / `Type` / `Status` / `Option` (`DynDNSServiceNoIP`, `EncryptionPreferred`, `TorrentTrackerWorking`).
 - **Context first**: every public method that performs an HTTP call must take `ctx context.Context` as its first argument.
+- **Parameter styles**: no pointer-to-primitive argument. An optional scalar takes its zero value as "not sent / server default" and the godoc says so (`GetRSSItems(ctx, withData bool)`, `MarkRSSItemAsRead(ctx, itemPath, articleID string)` with `""` for the whole item, `GetSearchResults(ctx, id, limit, offset int)` with `0` for the server default). Several optional inputs go in a `*XxxOptions` (or `*XxxFilters`) struct argument, `nil` meaning "server defaults" (`AddNewTorrentsOptions`, `CategoryOptions`, `AddRSSFeedOptions`, `TorrentListFilters`); a required settings struct is passed by value and its zero value must be safe (`ShareLimits{}` means "global limits", never "limits of 0").
 
 ## Go Style, Idioms, and Error Handling
 
@@ -167,6 +173,8 @@ const (
 
 func (tts TorrentTrackerStatus) String() string { ... }
 ```
+
+Every numeric enum `String()` renders a value without a known meaning with `unknownEnumString` (`"Unknown (7)"`), the same for every enum.
 
 Every enum-like type must also implement a `Ptr()` method with a **value receiver**, so it can be used in optional struct fields (see [Optional Fields](#optional-fields)). Do not make this conditional — always provide it:
 
@@ -351,7 +359,7 @@ func (t *MyStruct) UnmarshalJSON(data []byte) (err error) {
         return
     }
     t.TotalSize = bitsFromBytes(tmp.TotalSize)    // negative -> 0
-    t.SpeedLimit = speedFromLimit(tmp.SpeedLimit) // 0 or -1 -> UnlimitedSpeedLimit
+    t.SpeedLimit = speedFromLimit(tmp.SpeedLimit) // 0 or -1 -> UnlimitedSpeedLimit()
     t.Speed = speedFromRate(tmp.Speed)            // negative -> 0 (a rate is never "unlimited")
     return
 }
@@ -381,9 +389,11 @@ The server encodes "never", "unknown" and "unlimited" with magic numbers that di
 |------------|----------|---------|
 | Timestamp `-1` / `0` ("never", "unknown") | zero `time.Time` (`IsZero()`) | `timeFromUnix` / `timeToUnix(t, neverWireValue)` |
 | Size `-1` (metadata missing) | `0` | `bitsFromBytes` / `bitsToBytes` |
-| Speed limit `0` or `-1` | `UnlimitedSpeedLimit` | `speedFromLimit` / `speedToLimit(s, unlimitedWireValue)` |
+| Speed limit `0` or `-1` | `UnlimitedSpeedLimit()` | `speedFromLimit` / `speedToLimit(s, unlimitedWireValue)`; setters: `speedLimitParameter` |
 | Speed (rate) `-1` (not computable yet) | `0` | `speedFromRate` / `speedToRate` |
 | Share limits `-1` / `-2` (minutes or ratio) | `NoSeedingTimeLimit` / `GlobalSeedingTimeLimit`, `NoRatioLimit` / `GlobalRatioLimit` | `minutesToDuration` / `durationToMinutes` |
+
+Every method **setting** a speed limit encodes it with `speedLimitParameter`: "no limit" (`UnlimitedSpeedLimit()` or a zero `Speed`) is sent as `-1`, the value every endpoint of every v5 server reads as no limit (`torrents/set*Limit` and `transfer/set*Limit` turn `0` into `-1`, `transfer/setSpeedLimits` stores any value ≤ 0 as no limit, `-1` is the unset default of `torrents/add` and of the RSS rule torrent parameters), and a limit above `math.MaxInt32` bytes/s is refused (the server stores limits in 32 bits ints). A getter omits the entries the server marks as unknown rather than decoding them as a limit (`GetTorrentDownloadLimits` drops the `-1` of an unknown hash).
 
 Counts that use `-1` for "unknown" (e.g. `pieces_num`, tracker `num_peers`) stay plain `int` and keep `-1`; say so in the field comment.
 
@@ -433,10 +443,10 @@ func (t MyStruct) MarshalJSON() ([]byte, error) {
 
 The sync endpoints (`sync/maindata`, `sync/torrentPeers`) send complete objects in a full update, then **only the changed keys** (`rid` > 0). Decoding such a partial object into a full struct would turn every absent key into a zero value (and some zero values into sentinels: an absent `dl_limit` would read as "unlimited"). Use this pattern for any endpoint that sends partial objects:
 
-- **Delta type** (`TorrentInfosDelta`, `CategoryDelta`, `ServerStateDelta`, `TorrentPeerDelta`): the same fields as the full type, each one a pointer to the full field type (`nil` = key absent from this update, the [Optional Fields](#optional-fields) convention). Slices are pointers too (`*[]string`) because an empty list (e.g. every tag removed) must be told from an absent key; fields that are already pointers (`*url.URL`) keep their type. When `null` and "absent" mean different things (category `download_path`), decode through `optionalJSONValue` and expose a dedicated pointer type (`*CategoryDownloadPath`).
+- **Delta type** (`TorrentInfoDelta`, `CategoryDelta`, `ServerStateDelta`, `TorrentPeerDelta`): the same fields as the full type, each one a pointer to the full field type (`nil` = key absent from this update, the [Optional Fields](#optional-fields) convention). Slices are pointers too (`*[]string`) because an empty list (e.g. every tag removed) must be told from an absent key; fields that are already pointers (`*url.URL`) keep their type. When `null` and "absent" mean different things (category `download_path`), decode through `optionalJSONValue` and expose a dedicated pointer type (`*CategoryDownloadPath`).
 - **Shared decoding**: the delta `UnmarshalJSON` / `MarshalJSON` pair is the **only** place where the wire values of the object are converted (units, sentinels, separators), through the `optional*` helpers of `helpers.go`. The full type decodes through its delta (`json.Unmarshal` into the delta, reset the receiver, `ApplyTo`) and encodes through it (a private `delta()` method returning a delta with every field set). Never duplicate a conversion between the full and the delta type.
 - **`ApplyTo(*Full)`** (value receiver) copies the non nil fields. Write the copies explicitly (`if d.X != nil { full.X = *d.X }`), no generic helper; the offline test `delta_fields_complete` checks that every full field has a delta counterpart and that `ApplyTo(full.delta())` reproduces the full value.
-- **State type** (`MainData`, `TorrentPeers`) with an `Apply(delta)` method (pointer receiver): reset on `full_update`, merge the changed items (start a new item from the zero value, or from the decoding defaults such as `newCategory()`), drop the `*_removed` lists, fill the identifiers the server only sends as map keys (`TorrentInfos.Hash`, `Category.Name`) and store the `rid`. The zero value must be usable for the first call. Provide a client method that fetches with the state `rid` and applies (`SyncMainData`, `SyncTorrentPeers`), returning the delta too.
+- **State type** (`MainData`, `TorrentPeers`) with an `Apply(delta)` method (pointer receiver): reset on `full_update`, merge the changed items (start a new item from the zero value, or from the decoding defaults such as `newCategory()`), drop the `*_removed` lists, fill the identifiers the server only sends as map keys (`TorrentInfo.Hash`, `Category.Name`) and store the `rid`. The zero value must be usable for the first call. Provide a client method that fetches with the state `rid` and applies (`SyncMainData`, `SyncTorrentPeers`), returning the delta too.
 - **Tests**: feed captured real delta sequences through `Apply` offline and compare with a reference merge of the raw JSON maps (`rawMainData` in `api_sync_test.go`); the integration test does the same live and also compares the merged objects with fresh full objects (excluding an explicit list of volatile fields).
 
 ## Implementing a New Endpoint
@@ -501,7 +511,7 @@ Follow this exact flow when adding a public API method:
    }
    ```
 
-4. **Parameters / filters**: if the endpoint accepts query parameters or form data, build a `map[string]string`. For complex filters, define a struct with a private `getLowLevelRepr() map[string]string` method that translates typed fields into the flat string map (see `ListFilters` in `api_torrents.go`).
+4. **Parameters / filters**: if the endpoint accepts query parameters or form data, build a `map[string]string`. For complex filters, define a struct with a private `getLowLevelRepr() map[string]string` method that translates typed fields into the flat string map (see `TorrentListFilters` in `api_torrents.go`).
    - When an endpoint accepts multiple values in a single field, extract the separator as a named constant from the wiki documentation (e.g. `hashListSeparator = "|"`). Do not reuse separators across unrelated endpoints unless the wiki explicitly confirms they are the same.
    - If a JSON field also uses the same separator encoding (e.g. comma-separated tags), use the same named constant in both `getLowLevelRepr()` and custom `MarshalJSON` / `UnmarshalJSON` methods so split and join stay perfectly symmetric.
 
@@ -527,7 +537,7 @@ Follow this exact flow when adding a public API method:
   - Every parameter is URL-encoded through `url.Values`, including JSON payloads such as `parameters["json"]` (set preferences) and `parameters["cookies"]` (set cookies): the server decodes form bodies normally (`+` → space, `%XX` decoded), so sending JSON unencoded would corrupt it. There is no special raw encoding.
   - When `parameters` are encoded as a POST body (i.e. method is `POST` and no explicit `body` was provided), `requestBuild` automatically sets `Content-Type: application/x-www-form-urlencoded` and `Content-Length` on the returned request.
   - For multipart uploads (e.g. file upload), build the payload locally into a `bytes.Buffer`, obtain the `Content-Type` from the multipart writer, pass the buffer as `body` to `requestBuild` with `nil` parameters, then manually set `req.Header.Set(contentTypeHeader, contentType)` before calling `requestExecute`.
-- `requestExecute(req, output, autoAuth)` — executes the request through `requestSend`, which sends a **clone** of the request per attempt carrying the credentials of the auth mode (`Authorization: Bearer` with the current API key, or Basic credentials): the `http.Client` adds the jar cookies to the request it is given, so a retry must never reuse a mutated request. `200 OK` and `202 Accepted` (asynchronous operations on qBittorrent ≥ 5.2, WebAPI 2.14.0) are both treated as success and their body is extracted; `204 No Content` is success with no body. `output` can be `nil` when the caller does not need to read the response body. If `autoAuth` is `true`, the client uses `PasswordAuth` and a `403` is received, it closes the response body, logs in again through `renewLogin` (skipped when another goroutine logged in since the request was sent), resets the request body via `request.GetBody()`, and retries once with `autoAuth = false`. The other auth modes never log in: their `403` / `401` surface as `HTTPError`. Use `autoAuth = true` for all endpoints except auth-lifecycle methods (e.g. `Logout`) that must not trigger a recursive login.
+- `requestExecute(req, output, autoAuth)` — executes the request through `requestSend`, which sends a **clone** of the request per attempt carrying the credentials of the auth mode (`Authorization: Bearer` with the current API key, or Basic credentials): the `http.Client` adds the jar cookies to the request it is given, so a retry must never reuse a mutated request. `200 OK` and `202 Accepted` (asynchronous operations on qBittorrent ≥ 5.2, WebAPI 2.14.0) are both treated as success and their body is extracted; `204 No Content` is success with no body. `output` can be `nil` when the caller does not need to read the response body. If `autoAuth` is `true`, the client uses `PasswordAuth` and the response is the `403` of a missing or expired session (body exactly `Forbidden`, see `HTTPError.isMissingSession`), it closes the response body, logs in again through `renewLogin` (skipped when another goroutine logged in since the request was sent), resets the request body via `request.GetBody()`, and retries once with `autoAuth = false`. Any other `403` (an `AccessDenied` API error such as `Cannot write to directory`, a banned client IP) is returned as `HTTPError` without login nor replay. The other auth modes never log in: their `403` / `401` surface as `HTTPError`. Use `autoAuth = true` for all endpoints except auth-lifecycle methods (e.g. `Logout`) that must not trigger a recursive login.
 - `requestExtract(response, output)` — unmarshals the body based on `Content-Type`:
   - `text/plain` → `*string`
   - `application/json` → struct pointer, slice pointer, or `*string` (some endpoints return a JSON-encoded string such as `"Ok."`)

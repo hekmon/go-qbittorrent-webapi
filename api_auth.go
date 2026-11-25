@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 )
 
 /*
@@ -68,11 +70,7 @@ func (c *Client) loginLocked(ctx context.Context) (err error) {
 		return
 	}
 	// Add custom header for login
-	origin := fmt.Sprintf("%s://%s", c.url.Scheme, c.url.Hostname())
-	if c.url.Port() != "" {
-		origin += ":" + c.url.Port()
-	}
-	req.Header.Set(originHeader, origin)
+	req.Header.Set(originHeader, loginOrigin(c.url))
 	// execute auth request
 	var output string
 	if err = c.requestExecute(req, &output, false); err != nil {
@@ -85,6 +83,21 @@ func (c *Client) loginLocked(ctx context.Context) (err error) {
 	}
 	c.loginCount.Add(1)
 	return
+}
+
+// loginOrigin returns the Origin header of the login request, which the CSRF protection of the server compares
+// (host and port) with the Host header: the scheme and the host of the endpoint exactly as the Host header
+// carries it (an IPv6 literal keeps its brackets, its zone is dropped as the Go HTTP client drops it).
+func loginOrigin(endpoint *url.URL) string {
+	host := endpoint.Host
+	if strings.HasPrefix(host, "[") {
+		if end := strings.LastIndex(host, "]"); end > 0 {
+			if zone := strings.LastIndex(host[:end], "%"); zone > 0 {
+				host = host[:zone] + host[end:]
+			}
+		}
+	}
+	return endpoint.Scheme + "://" + host
 }
 
 // Logout ends the cookie session of the client on the server (auth/logout).

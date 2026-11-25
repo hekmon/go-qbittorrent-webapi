@@ -114,7 +114,7 @@ func checkMainData(t *testing.T, label string, md MainData, ref rawMainData) (ok
 		ok = false
 	}
 	for hash, raw := range ref.torrents {
-		var want TorrentInfos
+		var want TorrentInfo
 		decodeRaw(t, raw, &want)
 		want.Hash = hash
 		if got := md.Torrents[hash]; !reflect.DeepEqual(got, want) {
@@ -176,6 +176,12 @@ func (rtp *rawTorrentPeers) apply(t *testing.T, body []byte) {
 		rtp.showFlags = showFlags
 	}
 	rawMergeItems(rtp.peers, delta["peers"], delta["peers_removed"])
+	if !rtp.showFlags { // no country while the countries are not resolved (TorrentPeers.Apply)
+		for _, peer := range rtp.peers {
+			delete(peer, "country")
+			delete(peer, "country_code")
+		}
+	}
 }
 
 func checkTorrentPeers(t *testing.T, label string, tp TorrentPeers, ref rawTorrentPeers) {
@@ -230,19 +236,19 @@ func (sr *syncRecorder) last(t *testing.T, endpoint string) []byte {
 	return sr.bodies[endpoint][len(sr.bodies[endpoint])-1]
 }
 
-// volatileTorrentFields are the TorrentInfos fields that can change between a sync/maindata poll and the
+// volatileTorrentFields are the TorrentInfo fields that can change between a sync/maindata poll and the
 // torrent list request that follows it (transfer counters, swarm and activity data, state).
 var volatileTorrentFields = []string{
 	"AmountLeft", "Availability", "Completed", "CompletionOn", "ConnectionsCount", "DownloadSpeed", "Downloaded",
-	"DownloadedSession", "ETA", "LastActivity", "NumComplete", "NumIncomplete", "NumLeechs", "NumSeeds",
+	"DownloadedSession", "ETA", "LastActivity", "NumComplete", "NumIncomplete", "NumLeeches", "NumSeeds",
 	"PiecesHave", "Popularity", "Progress", "Ratio", "Reannounce", "SeedingTime", "SeenComplete", "State",
 	"TimeActive", "TotalWasted", "Tracker", "Uploaded", "UploadedSession", "UploadSpeed",
 	// only sent by sync/maindata
 	"HasTrackerWarning", "HasTrackerError", "HasOtherAnnounceError",
 }
 
-// diffTorrentInfos returns the non volatile fields that differ between two TorrentInfos.
-func diffTorrentInfos(got, want TorrentInfos) (diffs []string) {
+// diffTorrentInfos returns the non volatile fields that differ between two TorrentInfo.
+func diffTorrentInfos(got, want TorrentInfo) (diffs []string) {
 	gotValue, wantValue := reflect.ValueOf(got), reflect.ValueOf(want)
 	for i := 0; i < gotValue.NumField(); i++ {
 		name := gotValue.Type().Field(i).Name
@@ -282,12 +288,12 @@ func TestSyncDomain(t *testing.T) {
 	defer func() { c.client.Transport = recorder.transport }()
 
 	// ── get main data (full update) ─────────────────────────
-	full, err := c.GetMainData(ctx, 0)
+	full, err := c.GetMainDataDelta(ctx, 0)
 	if err != nil {
-		t.Fatalf("GetMainData: %v", err)
+		t.Fatalf("GetMainDataDelta: %v", err)
 	}
 	if !full.FullUpdate || full.ServerState == nil || full.ServerState.ConnectionStatus == nil || *full.ServerState.ConnectionStatus == "" {
-		t.Fatalf("GetMainData full update: unexpected %+v", full)
+		t.Fatalf("GetMainDataDelta full update: unexpected %+v", full)
 	}
 	t.Logf("main data: rid=%d torrents=%d categories=%d tags=%d", full.RID, len(full.Torrents), len(full.Categories), len(full.Tags))
 	if raw := recorder.last(t, "maindata"); !bytes.Contains(raw, []byte(`"free_space_on_disk"`)) {
@@ -295,9 +301,9 @@ func TestSyncDomain(t *testing.T) {
 	}
 
 	// ── incremental main data ───────────────────────────────
-	incremental, err := c.GetMainData(ctx, full.RID)
+	incremental, err := c.GetMainDataDelta(ctx, full.RID)
 	if err != nil {
-		t.Fatalf("GetMainData (incremental): %v", err)
+		t.Fatalf("GetMainDataDelta (incremental): %v", err)
 	}
 	if incremental.FullUpdate || incremental.RID == full.RID {
 		t.Errorf("incremental main data: full_update=%v rid=%d (previous %d)", incremental.FullUpdate, incremental.RID, full.RID)
@@ -313,7 +319,7 @@ func TestSyncDomain(t *testing.T) {
 		torrentFile := downloadTestTorrentFile(t)
 		// cleanup leftovers, then add the torrent (started)
 		_ = c.DeleteTorrents(ctx, []string{hash}, true)
-		_ = c.RemoveCategories(ctx, []string{category})
+		_ = c.DeleteCategories(ctx, []string{category})
 		_ = c.DeleteTags(ctx, []string{tag})
 		if _, err := c.AddNewTorrents(ctx, map[string][]byte{"sintel.torrent": torrentFile}, nil, &AddNewTorrentsOptions{
 			SavePath:        String(serverScratchDir),
@@ -323,7 +329,7 @@ func TestSyncDomain(t *testing.T) {
 		}
 		defer func() {
 			_ = c.DeleteTorrents(ctx, []string{hash}, true)
-			_ = c.RemoveCategories(ctx, []string{category})
+			_ = c.DeleteCategories(ctx, []string{category})
 			_ = c.DeleteTags(ctx, []string{tag})
 		}()
 		if _, found := waitTorrent(t, c, ctx, hash, nil, torrentStateTimeout); !found {
@@ -360,12 +366,12 @@ func TestSyncDomain(t *testing.T) {
 		}
 		// converge polls until the merged torrent matches a fresh torrent list entry (the server publishes
 		// the changes at its refresh interval, so the first poll after an action may still lag behind)
-		converge := func(label string, accept func(TorrentInfos) bool) {
+		converge := func(label string, accept func(TorrentInfo) bool) {
 			t.Helper()
 			deadline := time.Now().Add(10 * time.Second)
 			for {
 				poll(label)
-				list, err := c.GetTorrentList(ctx, &ListFilters{Hashes: []string{hash}})
+				list, err := c.GetTorrentList(ctx, &TorrentListFilters{Hashes: []string{hash}})
 				if err != nil {
 					t.Fatalf("%s: GetTorrentList: %v", label, err)
 				}
@@ -392,18 +398,18 @@ func TestSyncDomain(t *testing.T) {
 			time.Sleep(2 * time.Second)
 			converge("running", nil)
 		}
-		limit := GetSpeedFromBytes(1048576)
+		limit := SpeedFromBytes(1048576)
 		if err := c.SetTorrentDownloadLimit(ctx, []string{hash}, limit); err != nil {
 			t.Fatalf("SetTorrentDownloadLimit: %v", err)
 		}
-		converge("download limit", func(ti TorrentInfos) bool { return ti.DownloadSpeedLimit == limit })
+		converge("download limit", func(ti TorrentInfo) bool { return ti.DownloadSpeedLimit == limit })
 		if err := c.CreateTags(ctx, []string{tag}); err != nil {
 			t.Fatalf("CreateTags: %v", err)
 		}
 		if err := c.AddTorrentTags(ctx, []string{hash}, []string{tag}); err != nil {
 			t.Fatalf("AddTorrentTags: %v", err)
 		}
-		converge("tag", func(ti TorrentInfos) bool { return slices.Contains(ti.Tags, tag) })
+		converge("tag", func(ti TorrentInfo) bool { return slices.Contains(ti.Tags, tag) })
 		if !slices.Contains(state.Tags, tag) {
 			t.Errorf("tag %q not in the merged tags %v", tag, state.Tags)
 		}
@@ -413,26 +419,26 @@ func TestSyncDomain(t *testing.T) {
 		if err := c.SetTorrentCategory(ctx, []string{hash}, category); err != nil {
 			t.Fatalf("SetTorrentCategory: %v", err)
 		}
-		converge("category", func(ti TorrentInfos) bool { return ti.Category == category })
+		converge("category", func(ti TorrentInfo) bool { return ti.Category == category })
 		if cat, found := state.Categories[category]; !found || cat.Name != category || cat.SavePath != "/downloads/sync" {
 			t.Errorf("category %q not merged: %+v", category, state.Categories[category])
 		}
 		if err := c.EditCategory(ctx, category, &CategoryOptions{SavePath: String("/downloads/sync2")}); err != nil {
 			t.Fatalf("EditCategory: %v", err)
 		}
-		converge("category edit", func(TorrentInfos) bool { return state.Categories[category].SavePath == "/downloads/sync2" })
+		converge("category edit", func(TorrentInfo) bool { return state.Categories[category].SavePath == "/downloads/sync2" })
 		if err := c.StopTorrents(ctx, []string{hash}); err != nil {
 			t.Fatalf("StopTorrents: %v", err)
 		}
-		converge("stopped", func(ti TorrentInfos) bool { return isTorrentStopped(ti.State) })
+		converge("stopped", func(ti TorrentInfo) bool { return isTorrentStopped(ti.State) })
 		if err := c.StartTorrents(ctx, []string{hash}); err != nil {
 			t.Fatalf("StartTorrents: %v", err)
 		}
-		converge("started", func(ti TorrentInfos) bool { return !isTorrentStopped(ti.State) })
-		if err := c.SetTorrentDownloadLimit(ctx, []string{hash}, UnlimitedSpeedLimit); err != nil {
+		converge("started", func(ti TorrentInfo) bool { return !isTorrentStopped(ti.State) })
+		if err := c.SetTorrentDownloadLimit(ctx, []string{hash}, UnlimitedSpeedLimit()); err != nil {
 			t.Fatalf("SetTorrentDownloadLimit (unlimited): %v", err)
 		}
-		converge("unlimited", func(ti TorrentInfos) bool { return ti.DownloadSpeedLimit.Unlimited() })
+		converge("unlimited", func(ti TorrentInfo) bool { return ti.DownloadSpeedLimit.IsUnlimited() })
 
 		// ── torrent peers state (while the torrent runs) ─────
 		peers := TorrentPeers{Hash: hash}
@@ -453,6 +459,58 @@ func TestSyncDomain(t *testing.T) {
 			time.Sleep(time.Second)
 		}
 		t.Logf("torrent peers: rid=%d peers=%d show_flags=%v", peers.RID, len(peers.Peers), peers.ShowFlags)
+		// country resolution turned off: the merged peers lose their countries (qBittorrent ≥ 5.2 sends null
+		// countries, older servers stop sending them: TorrentPeers.Apply clears them while ShowFlags is false)
+		prefs, err := c.GetApplicationPreferences(ctx)
+		if err != nil || prefs.ResolvePeerCountries == nil {
+			t.Fatalf("GetApplicationPreferences (resolve_peer_countries): %v", err)
+		}
+		if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{ResolvePeerCountries: Bool(true)}); err != nil {
+			t.Fatalf("SetApplicationPreferences (resolve_peer_countries on): %v", err)
+		}
+		withCountry := 0
+		for deadline := time.Now().Add(15 * time.Second); withCountry == 0 && time.Now().Before(deadline); time.Sleep(time.Second) {
+			if _, err = c.SyncTorrentPeers(ctx, &peers); err != nil {
+				t.Fatalf("SyncTorrentPeers (countries on): %v", err)
+			}
+			peersReference.apply(t, recorder.last(t, "torrentPeers"))
+			for _, peer := range peers.Peers {
+				if peer.CountryCode != "" {
+					withCountry++
+				}
+			}
+		}
+		checkTorrentPeers(t, "peers (countries on)", peers, peersReference)
+		if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{ResolvePeerCountries: Bool(false)}); err != nil {
+			t.Fatalf("SetApplicationPreferences (resolve_peer_countries off): %v", err)
+		}
+		for i := 0; i < 3; i++ {
+			delta, err := c.SyncTorrentPeers(ctx, &peers)
+			if err != nil {
+				t.Fatalf("SyncTorrentPeers (countries off): %v", err)
+			}
+			raw := recorder.last(t, "torrentPeers")
+			var sent map[string]any
+			if err = json.Unmarshal(raw, &sent); err != nil {
+				t.Fatalf("decoding raw torrent peers: %v", err)
+			}
+			compareWireMaps(t, "peers (countries off)", encodedKeys(t, delta), sent)
+			peersReference.apply(t, raw)
+			checkTorrentPeers(t, "peers (countries off)", peers, peersReference)
+			time.Sleep(time.Second)
+		}
+		if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{ResolvePeerCountries: prefs.ResolvePeerCountries}); err != nil {
+			t.Fatalf("restoring resolve_peer_countries: %v", err)
+		}
+		if peers.ShowFlags {
+			t.Error("countries off: ShowFlags still true")
+		}
+		for address, peer := range peers.Peers {
+			if peer.Country != "" || peer.CountryCode != "" {
+				t.Errorf("countries off: peer %s still has the country %q (%q)", address, peer.Country, peer.CountryCode)
+			}
+		}
+		t.Logf("countries off: %d peers had a country before, %d peers now", withCountry, len(peers.Peers))
 
 		if err := c.RemoveTorrentTags(ctx, []string{hash}, []string{tag}); err != nil {
 			t.Fatalf("RemoveTorrentTags: %v", err)
@@ -460,7 +518,7 @@ func TestSyncDomain(t *testing.T) {
 		if err := c.DeleteTags(ctx, []string{tag}); err != nil {
 			t.Fatalf("DeleteTags: %v", err)
 		}
-		converge("untag", func(ti TorrentInfos) bool { return len(ti.Tags) == 0 && !slices.Contains(state.Tags, tag) })
+		converge("untag", func(ti TorrentInfo) bool { return len(ti.Tags) == 0 && !slices.Contains(state.Tags, tag) })
 		for polls < 10 || time.Since(start) < 20*time.Second {
 			time.Sleep(2 * time.Second)
 			converge("idle", nil)
@@ -470,8 +528,8 @@ func TestSyncDomain(t *testing.T) {
 		if err := c.DeleteTorrents(ctx, []string{hash}, true); err != nil {
 			t.Fatalf("DeleteTorrents: %v", err)
 		}
-		if err := c.RemoveCategories(ctx, []string{category}); err != nil {
-			t.Fatalf("RemoveCategories: %v", err)
+		if err := c.DeleteCategories(ctx, []string{category}); err != nil {
+			t.Fatalf("DeleteCategories: %v", err)
 		}
 		deadline := time.Now().Add(10 * time.Second)
 		for {
@@ -494,7 +552,7 @@ func TestSyncDomain(t *testing.T) {
 	})
 
 	// ── torrent peers of an unknown torrent ─────────────────
-	if _, err := c.GetTorrentPeersData(ctx, "0000000000000000000000000000000000000000", 0); !isHTTPStatus(err, http.StatusNotFound) {
-		t.Errorf("GetTorrentPeersData (unknown torrent): expected a 404 HTTPError, got %v", err)
+	if _, err := c.GetTorrentPeersDelta(ctx, "0000000000000000000000000000000000000000", 0); !isHTTPStatus(err, http.StatusNotFound) {
+		t.Errorf("GetTorrentPeersDelta (unknown torrent): expected a 404 HTTPError, got %v", err)
 	}
 }

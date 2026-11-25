@@ -46,8 +46,8 @@ type GlobalTransferInfo struct {
 	DownloadedSession  cunits.Bits      `json:"-"`                 // Data downloaded this session
 	UploadSpeed        Speed            `json:"-"`                 // Global upload rate
 	UploadedSession    cunits.Bits      `json:"-"`                 // Data uploaded this session
-	DownloadSpeedLimit Speed            `json:"-"`                 // Current download rate limit (alternative limit when enabled). UnlimitedSpeedLimit if unlimited (0 on the wire).
-	UploadSpeedLimit   Speed            `json:"-"`                 // Current upload rate limit (alternative limit when enabled). UnlimitedSpeedLimit if unlimited (0 on the wire).
+	DownloadSpeedLimit Speed            `json:"-"`                 // Current download rate limit (alternative limit when enabled). UnlimitedSpeedLimit() if unlimited (0 on the wire).
+	UploadSpeedLimit   Speed            `json:"-"`                 // Current upload rate limit (alternative limit when enabled). UnlimitedSpeedLimit() if unlimited (0 on the wire).
 	DHTNodes           int              `json:"dht_nodes"`         // DHT nodes connected to
 	ConnectionStatus   ConnectionStatus `json:"connection_status"` // Connection status
 	// undocumented
@@ -161,7 +161,7 @@ func (c *Client) ToggleAlternativeSpeedLimits(ctx context.Context) (err error) {
 */
 
 // GetGlobalDownloadLimit returns the current global download speed limit: the alternative limit when the
-// alternative speed limits are enabled, the regular one otherwise. UnlimitedSpeedLimit if no limit is applied.
+// alternative speed limits are enabled, the regular one otherwise. UnlimitedSpeedLimit() if no limit is applied.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-global-download-limit
 func (c *Client) GetGlobalDownloadLimit(ctx context.Context) (limit Speed, err error) {
 	if limit, err = c.getGlobalSpeedLimit(ctx, "downloadLimit"); err != nil {
@@ -171,9 +171,9 @@ func (c *Client) GetGlobalDownloadLimit(ctx context.Context) (limit Speed, err e
 }
 
 // SetGlobalDownloadLimit sets the current global download speed limit (the alternative limit when the
-// alternative speed limits are enabled, the regular one otherwise). UnlimitedSpeedLimit (or 0) removes the
-// limit. The server stores limits in whole KiB/s: the value is truncated to a multiple of 1024 bytes/s
-// (a value of 1024 bytes/s or less becomes 1024 bytes/s).
+// alternative speed limits are enabled, the regular one otherwise). UnlimitedSpeedLimit() (or a zero Speed)
+// removes the limit. The server stores limits in whole KiB/s: the value is truncated to a multiple of 1024
+// bytes/s (a value of 1024 bytes/s or less becomes 1024 bytes/s); a limit above 2147483647 bytes/s is refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-global-download-limit
 func (c *Client) SetGlobalDownloadLimit(ctx context.Context, limit Speed) (err error) {
 	if err = c.setGlobalSpeedLimit(ctx, "setDownloadLimit", limit); err != nil {
@@ -183,7 +183,7 @@ func (c *Client) SetGlobalDownloadLimit(ctx context.Context, limit Speed) (err e
 }
 
 // GetGlobalUploadLimit returns the current global upload speed limit: the alternative limit when the
-// alternative speed limits are enabled, the regular one otherwise. UnlimitedSpeedLimit if no limit is applied.
+// alternative speed limits are enabled, the regular one otherwise. UnlimitedSpeedLimit() if no limit is applied.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-global-upload-limit
 func (c *Client) GetGlobalUploadLimit(ctx context.Context) (limit Speed, err error) {
 	if limit, err = c.getGlobalSpeedLimit(ctx, "uploadLimit"); err != nil {
@@ -193,9 +193,9 @@ func (c *Client) GetGlobalUploadLimit(ctx context.Context) (limit Speed, err err
 }
 
 // SetGlobalUploadLimit sets the current global upload speed limit (the alternative limit when the
-// alternative speed limits are enabled, the regular one otherwise). UnlimitedSpeedLimit (or 0) removes the
-// limit. The server stores limits in whole KiB/s: the value is truncated to a multiple of 1024 bytes/s
-// (a value of 1024 bytes/s or less becomes 1024 bytes/s).
+// alternative speed limits are enabled, the regular one otherwise). UnlimitedSpeedLimit() (or a zero Speed)
+// removes the limit. The server stores limits in whole KiB/s: the value is truncated to a multiple of 1024
+// bytes/s (a value of 1024 bytes/s or less becomes 1024 bytes/s); a limit above 2147483647 bytes/s is refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-global-upload-limit
 func (c *Client) SetGlobalUploadLimit(ctx context.Context, limit Speed) (err error) {
 	if err = c.setGlobalSpeedLimit(ctx, "setUploadLimit", limit); err != nil {
@@ -225,10 +225,15 @@ func (c *Client) getGlobalSpeedLimit(ctx context.Context, methodName string) (li
 	return
 }
 
-// setGlobalSpeedLimit sends a limit in bytes/s (0, which the server turns into -1, for no limit).
+// setGlobalSpeedLimit sends a limit in bytes/s (speedLimitUnlimitedParameter for no limit).
 func (c *Client) setGlobalSpeedLimit(ctx context.Context, methodName string, limit Speed) (err error) {
+	limitParameter, err := speedLimitParameter(limit)
+	if err != nil {
+		err = fmt.Errorf("invalid limit: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", transferAPIName, methodName, map[string]string{
-		"limit": strconv.FormatInt(speedToLimit(limit, 0), 10),
+		"limit": limitParameter,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -292,7 +297,7 @@ func (c *Client) SetAlternativeSpeedLimitsState(ctx context.Context, enabled boo
 */
 
 // SpeedLimits contains the regular and the alternative global speed limits, whichever is currently applied
-// (not documented in the wiki, qBittorrent ≥ 5.3). UnlimitedSpeedLimit means no limit (0 on the wire).
+// (not documented in the wiki, qBittorrent ≥ 5.3). UnlimitedSpeedLimit() means no limit (0 on the wire).
 type SpeedLimits struct {
 	UploadLimit              Speed `json:"-"` // Regular global upload speed limit
 	DownloadLimit            Speed `json:"-"` // Regular global download speed limit
@@ -348,12 +353,21 @@ func (c *Client) GetSpeedLimits(ctx context.Context) (limits SpeedLimits, err er
 }
 
 // SetSpeedLimits sets the four global speed limits at once (the server requires all of them).
-// UnlimitedSpeedLimit (or 0) removes a limit. Older servers answer with a 404 HTTPError.
+// UnlimitedSpeedLimit() (or a zero Speed) removes a limit; a limit above 2147483647 bytes/s is refused (the
+// server stores limits in 32 bits ints). Older servers answer with a 404 HTTPError.
 // Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24134).
 func (c *Client) SetSpeedLimits(ctx context.Context, limits SpeedLimits) (err error) {
 	parameters := make(map[string]string, 4)
-	for key, value := range limits.wireValues() {
-		parameters[key] = strconv.FormatInt(value, 10)
+	for key, limit := range map[string]Speed{
+		"up_limit":     limits.UploadLimit,
+		"dl_limit":     limits.DownloadLimit,
+		"alt_up_limit": limits.AlternativeUploadLimit,
+		"alt_dl_limit": limits.AlternativeDownloadLimit,
+	} {
+		if parameters[key], err = speedLimitParameter(limit); err != nil {
+			err = fmt.Errorf("invalid %s: %w", key, err)
+			return
+		}
 	}
 	req, err := c.requestBuild(ctx, "POST", transferAPIName, "setSpeedLimits", parameters, nil)
 	if err != nil {

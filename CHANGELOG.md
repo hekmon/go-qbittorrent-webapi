@@ -34,6 +34,11 @@ signature but decode, encode or act differently. Where a v1 string or int field 
 comparison with an untyped constant (`job.Status == "Running"`) still compiles; an assignment to a `string` or
 `int` variable needs a conversion or the new constants.
 
+v2 also renames methods and types after consistent rules (the methods acting on torrents carry `Torrent`, the RSS
+ones `RSS`; `Get<Plural>` instead of `GetAll<Plural>`; `Delete` destroys a server object, `Remove` detaches something
+from a torrent; no abbreviation; Go initialisms in upper case) and takes no pointer-to-primitive argument. The godoc
+of a renamed method names the server action (e.g. `DeleteCategories` is `torrents/removeCategories`).
+
 #### Module, client and authentication
 
 | v1 | v2 | Why / how to migrate |
@@ -44,7 +49,8 @@ comparison with an untyped constant (`job.Status == "Running"`) still compiles; 
 | `APIReferenceVersion = "2.11.3"` | `MinSupportedQBittorrentVersion`, `MinSupportedWebAPIVersion`, `LatestTestedQBittorrentVersion`, `LatestTestedWebAPIVersion` | The old constant named a single wiki version; the library supports a range of servers. |
 | `Login` always logged in with the credentials | `Login` returns `ErrNoLoginSession` (no request) with `APIKeyAuth` and `NoAuth` | Behaviour. Only `PasswordAuth` needs `Login`; `BasicAuth` may call it to check the credentials. |
 | `Logout` always sent `auth/logout` | `Logout` returns `ErrNoLoginSession` (no request) with `APIKeyAuth` | Behaviour. The server refuses `auth/*` requests carrying an API key. |
-| Automatic login on any `403` | Automatic login on `403` only with `PasswordAuth`, serialized between goroutines | Behaviour. With the other modes a `403` / `401` is returned as `HTTPError`; concurrent requests on an expired session trigger a single login. |
+| Automatic login on any `403` | Automatic login only with `PasswordAuth` and only on the `403` of a missing or expired session (body `Forbidden`), serialized between goroutines | Behaviour. Any other `403` (e.g. `Cannot write to directory`, a banned IP) is returned as `HTTPError` without login nor replay of the request; with the other modes a `403` / `401` is returned as `HTTPError`; concurrent requests on an expired session trigger a single login. |
+| `New(endpoint, ..., WithHTTPClient(nil))` panicked | `New` returns an error | Behaviour. |
 | Default `User-Agent: github.com/hekmon/go-qbittorrent-webapi` | `github.com/hekmon/go-qbittorrent-webapi/v2` | Behaviour, follows the module path. `WithUserAgent` still overrides it. |
 | `202 Accepted` returned as `HTTPError(202)` | `202` is a success | Behaviour (qBittorrent ≥ 5.2 answers `202` to asynchronous operations, e.g. adding a torrent by URL). |
 
@@ -66,41 +72,57 @@ comparison with an untyped constant (`job.Status == "Running"`) still compiles; 
 | `AddNewTorrentsOptions.Paused` | `AddNewTorrentsOptions.Stopped` | v5 renamed the parameter to `stopped`: v1 sent `paused`, which v5 ignores. |
 | `AddNewTorrentsOptions.RootFolder` | `AddNewTorrentsOptions.ContentLayout` (`ContentLayoutOriginal`, `ContentLayoutSubfolder`, `ContentLayoutNoSubfolder`) | `root_folder` is ignored by v5; `true` ≈ `ContentLayoutSubfolder`, `false` ≈ `ContentLayoutNoSubfolder`. |
 | `AddNewTorrentsOptions.SkipChecking` sent `skip_checking` | Sent as both `skip_checking` and `seedMode` | Behaviour: qBittorrent ≥ 5.3 only reads `seedMode`. No code change. |
-| `AddPeers(...) (err error)` | `AddPeers(...) (results map[string]AddPeersResult, err error)` | The server reports, per torrent hash, how many peers were added or failed. |
-| `AddTrackers(ctx, hash string, urls []string)` | `AddTrackers(ctx, hashes []string, tiers [][]string)` | Several torrents (qBittorrent ≥ 5.2) and explicit tiers: `AddTrackers(ctx, []string{hash}, [][]string{urls})` sends the v1 request. |
-| `RemoveTrackers(ctx, hash string, urls []string)` | `RemoveTrackers(ctx, hashes []string, urls []string)` | Several torrents (qBittorrent ≥ 5.2): wrap the hash in a slice. |
-| `EditTracker(ctx, hash, origUrl, newUrl string)` | `EditTracker(ctx, hash, trackerURL string, edit TrackerEdit)` | Also changes the tier (qBittorrent ≥ 5.2): `EditTracker(ctx, hash, old, TrackerEdit{NewURL: qbtapi.String(new)})`. Sends both `origUrl` and `url`, so it works on ≥ 5.2 (v1 failed there). |
+| `AddPeers(ctx, hashes, peers) (err error)` | `AddTorrentPeers(ctx, hashes, peers) (results map[string]AddTorrentPeersResult, err error)` | Renamed; the server reports, per torrent hash, how many peers were added or failed. |
+| `AddTrackers(ctx, hash string, urls []string)` | `AddTorrentTrackers(ctx, hashes []string, tiers [][]string)` | Renamed. Several torrents (qBittorrent ≥ 5.2) and explicit tiers: `AddTorrentTrackers(ctx, []string{hash}, [][]string{urls})` sends the v1 request. |
+| `RemoveTrackers(ctx, hash string, urls []string)` | `RemoveTorrentTrackers(ctx, hashes []string, urls []string)` | Renamed. Several torrents (qBittorrent ≥ 5.2): wrap the hash in a slice. |
+| `EditTracker(ctx, hash, origUrl, newUrl string)` | `EditTorrentTracker(ctx, hash, trackerURL string, edit TorrentTrackerEdit)` | Renamed; also changes the tier (qBittorrent ≥ 5.2): `EditTorrentTracker(ctx, hash, old, TorrentTrackerEdit{NewURL: qbtapi.String(new)})`. Sends both `origUrl` and `url`, so it works on ≥ 5.2 (v1 failed there). |
+| `RenameFile`, `RenameFolder` | `RenameTorrentFile`, `RenameTorrentFolder` | Renamed, same arguments. |
+| `SetFilePriority(ctx, hash, ids, priority int)` | `SetTorrentFilePriority(ctx, hash, ids, priority FilePriority)` | Renamed. Use `FilePriorityIgnored` (0), `FilePriorityNormal` (1), `FilePriorityHigh` (6), `FilePriorityMaximum` (7). |
+| `SetAutoManagement`, `SetForceStart`, `SetSuperSeeding` `(ctx, hashes, value bool)` | `SetTorrentAutoManagement`, `SetTorrentForceStart`, `SetTorrentSuperSeeding` `(ctx, hashes, enabled bool)` | Renamed, same behaviour. |
+| `ToggleSequentialDownload`, `ToggleFirstLastPiecePrio` | `ToggleTorrentSequentialDownload`, `ToggleTorrentFirstLastPiecePriority` | Renamed, same arguments. |
+| `GetAllCategories`, `GetAllTags` | `GetCategories`, `GetTags` | Renamed, same results. |
+| `RemoveCategories` | `DeleteCategories` | Renamed (`torrents/removeCategories`): the categories are deleted from the server. |
 | `ReannounceTorrents(ctx, hashes)` | `ReannounceTorrents(ctx, hashes, trackerURLs []string)` | Optionally only some trackers (qBittorrent ≥ 5.2): pass `nil` for the v1 behaviour. |
-| `CreateCategory(ctx, category, savePath string)` | `CreateCategory(ctx, name string, options *CategoryOptions)` | Also the download path and, on qBittorrent ≥ 5.3, the share limits: `&CategoryOptions{SavePath: qbtapi.String(savePath)}`. |
-| `EditCategory(ctx, category, savePath string)` | `EditCategory(ctx, name string, options *CategoryOptions)` | Same; on qBittorrent ≥ 5.3 only the non nil options change, older servers still require `SavePath`. |
-| `SetTorrentShareLimits(ctx, hashes, ratioLimit float64, seedingTimeLimit, inactiveSeedingTimeLimit int)` | `SetTorrentShareLimits(ctx, hashes, limits ShareLimits)` | Durations instead of minute integers, plus the action (≥ 5.2) and mode (≥ 5.3) newer servers require (v1 failed there). Start from `qbtapi.GlobalShareLimits`: a zero `ShareLimits` means limits of 0. `-1` / `-2` are `NoRatioLimit` / `GlobalRatioLimit` and `NoSeedingTimeLimit` / `GlobalSeedingTimeLimit`. |
-| `GetTorrentDownloadLimit` / `GetTorrentUploadLimit` → `map[string]int` | → `map[string]Speed` | Typed speeds: `0` (no limit) and `-1` (unknown hash) are `UnlimitedSpeedLimit`. |
-| `SetFilePriority(ctx, hash, ids, priority int)` | `SetFilePriority(ctx, hash, ids, priority FilePriority)` | Use `FilePriorityIgnored` (0), `FilePriorityNormal` (1), `FilePriorityHigh` (6), `FilePriorityMaximum` (7). |
+| `CreateCategory(ctx, category, savePath string)` | `CreateCategory(ctx, name string, options *CategoryOptions)` | Also the download path (`CategoryDownloadPath`) and, on qBittorrent ≥ 5.3, the share limits: `&CategoryOptions{SavePath: qbtapi.String(savePath)}`. |
+| `EditCategory(ctx, category, savePath string)` | `EditCategory(ctx, name string, options *CategoryOptions)` | Same; on qBittorrent ≥ 5.3 only the non nil options change, older servers still require `SavePath`. `DownloadPath: &qbtapi.CategoryDownloadPath{}` resets a category to the global download path setting. |
+| `Category{Name, SavePath}` | Also `DownloadPath CategoryDownloadPath` and the share limits | `DownloadPath` holds the three states of the download path setting: zero value (follow the global setting), `Enabled` false (disabled), `Enabled` true with `Path`. |
+| `SetTorrentShareLimits(ctx, hashes, ratioLimit float64, seedingTimeLimit, inactiveSeedingTimeLimit int)` | `SetTorrentShareLimits(ctx, hashes, limits ShareLimits)` | Optional (pointer) durations instead of minute integers, plus the action (≥ 5.2) and mode (≥ 5.3) newer servers require (v1 failed there). Every `nil` field follows the global setting: `ShareLimits{}` resets the torrents to the global limits. `-1` / `-2` are `NoRatioLimit` / `GlobalRatioLimit` and `NoSeedingTimeLimit` / `GlobalSeedingTimeLimit`; `TorrentInfo.ShareLimits()` reads the limits of a torrent back in this form. |
+| `GetTorrentDownloadLimit` / `GetTorrentUploadLimit` → `map[string]int` | `GetTorrentDownloadLimits` / `GetTorrentUploadLimits` → `map[string]Speed` | Renamed (they return several limits), typed speeds: `0` (no limit) is `UnlimitedSpeedLimit()`; an unknown hash (`-1`) is left out of the map. |
+| `ListFilters` | `TorrentListFilters` | Renamed. |
+| `ListFilters{Hashes: []string{}}` sent an empty `hashes`, which the server reads as "no filter" (every torrent) | `GetTorrentList` returns an empty list without any request | Behaviour: an empty, non nil, hash list matches no torrent; `nil` still means no filter. |
+| `ReadTorrentsFiles` | `ReadTorrentFiles` | Renamed; it now returns an error when two files have the same base name (v1 kept one of them): the map is keyed by base name. |
+| Tracker and web seed URLs sent as given | Escaped for the second percent-decoding the server does (`RemoveTorrentTrackers`, `ReannounceTorrents`, the web seed methods) | Behaviour: a URL with `%2B`, `%20`, a non ASCII character or `\|` now reaches the server intact (see Fixed). No code change. |
+| `type TorrentInfos` | `type TorrentInfo` | Renamed (one torrent; `GetTorrentList` returns `[]TorrentInfo`). |
+| `TorrentInfos.FirstLastPiecePrio`, `TorrentInfos.NumLeechs` | `TorrentInfo.FirstLastPiecePriority`, `TorrentInfo.NumLeeches` | Renamed (no abbreviation, spelling of `TorrentTracker.NumLeeches`). |
+| `TorrentInfos.MagnetURI`, `TorrentWebSeed.URL`: an empty string decoded as an empty `*url.URL`; `TorrentInfos.Tags`: empty slice | `nil` | Behaviour: `nil` when the server sends none. |
+| `TorrentGenericProperties.NbConnections`, `NbConnectionsLimit` | `ConnectionsCount`, `ConnectionsLimit` | Renamed after the `TorrentInfo` fields. |
+| `GetTorrentPiecesStates(...) (states []int, err error)` | `(states []PieceState, err error)` | Typed: `PieceStateNotDownloaded` (0), `PieceStateDownloading` (1), `PieceStateDownloaded` (2). |
 | `TorrentContent.Priority int` | `TorrentContent.Priority FilePriority` | Same values, typed. |
 | `TorrentContent.Size int64` | `TorrentContent.Size cunits.Bits` | Typed size: use `.Bytes()` for the byte count. |
 | `TorrentTracker.URL *url.URL` | `TorrentTracker.URL string` | The DHT / PeX / LSD pseudo-entries are not URLs, and v1 re-encoded them (`%2A%2A%20%5BDHT%5D...`). Compare with `TorrentTrackerDHT`, `TorrentTrackerPeX`, `TorrentTrackerLSD`; `url.Parse` the others if needed. |
 | `TorrentStatePausedDownloading` (`pausedDL`), `TorrentStatePausedUploading` (`pausedUP`) | `TorrentStateStoppedDownloading` (`stoppedDL`), `TorrentStateStoppedUploading` (`stoppedUP`) | v5 renamed the states: v1 never matched a stopped torrent. |
 | `TorrentStateAllocating` | removed | No v5 server sends `allocating`. |
-| `TorrentInfos.MaxSeedingTime`, `TorrentInfos.SeedingTimeLimit` | Same fields, decoded as minutes | Behaviour: the server sends minutes, v1 read seconds (limits 60x too short). `-1` / `-2` are `NoSeedingTimeLimit` / `GlobalSeedingTimeLimit` (minutes). |
+| `TorrentInfos.MaxSeedingTime`, `TorrentInfos.SeedingTimeLimit` | `TorrentInfo` fields, decoded as minutes | Behaviour: the server sends minutes, v1 read seconds (limits 60x too short). `-1` / `-2` are `NoSeedingTimeLimit` / `GlobalSeedingTimeLimit` (minutes). |
 | Timestamps of `TorrentInfos` / `TorrentGenericProperties` decoded with `time.Unix` | `-1` / `0` ("never", "unknown") decode to the zero `time.Time` | Behaviour: test `IsZero()` instead of comparing with 1970 (e.g. `CompletionOn`, `SeenComplete`, `LastSeen`, `CompletionDate`, `CreationDate`). |
 | Sizes `-1` (metadata missing) decoded as is | `0` | Behaviour (`TotalSize`, `PieceSize`, ... while a magnet fetches its metadata). |
-| `TorrentInfos.DownloadSpeedLimit` / `UploadSpeedLimit`: `0` decoded as a 0 B/s `Speed` | `UnlimitedSpeedLimit` | Behaviour: the torrent list sends `0` for "no limit"; test `Unlimited()`. |
-| `TorrentGenericProperties.DownloadSpeedAvg` / `UploadSpeedAvg`: `-1` decoded as `UnlimitedSpeedLimit` | `0` | Behaviour: `-1` means "not computable yet", not "unlimited". Every other rate decodes `-1` to `0` too. |
+| `TorrentInfos.DownloadSpeedLimit` / `UploadSpeedLimit`: `0` decoded as a 0 B/s `Speed` | `UnlimitedSpeedLimit()` | Behaviour: the torrent list sends `0` for "no limit"; test `IsUnlimited()`. |
+| `TorrentGenericProperties.DownloadSpeedAvg` / `UploadSpeedAvg`: `-1` decoded as `UnlimitedSpeedLimit` | `DownloadSpeedAverage` / `UploadSpeedAverage`, `-1` decoded as `0` | Renamed (no abbreviation). Behaviour: `-1` means "not computable yet", not "unlimited". Every other rate decodes `-1` to `0` too. |
 | `TorrentInfos.Private`, `TorrentGenericProperties.Private` read `isPrivate` | Read `private` (falls back to `is_private` / `isPrivate`) | Behaviour: v5 does not send `isPrivate`, v1 always reported `false`. |
 
 #### Sync
 
 | v1 | v2 | Why / how to migrate |
 |---|---|---|
-| `GetMainData(ctx, rid) (SyncMainData, error)` | `GetMainData(ctx, rid) (MainDataDelta, error)` | v1 decoded the partial updates (`rid` > 0) into full structs: absent keys became zero values. A delta has pointer fields (`nil` = unchanged). To follow the server state, prefer `SyncMainData(ctx, &state)` with a `MainData` value, which merges the deltas. |
-| `GetTorrentPeersData(ctx, hash, rid) (SyncTorrentPeersData, error)` | `GetTorrentPeersData(ctx, hash, rid) (TorrentPeersDelta, error)` | Same; prefer `SyncTorrentPeers(ctx, &peers)` with a `TorrentPeers` value (set its `Hash`). |
-| `type SyncMainData` (`RID`, `FullUpdate`, `Torrents map[string]TorrentInfos`, `TorrentsRemoved`, `Categories map[string]Category`, `CategoriesRemoved`, `Tags`, `TagsRemoved`, `ServerState SyncServerState`) | `type MainDataDelta` (same keys, `Torrents map[string]TorrentInfosDelta`, `Categories map[string]CategoryDelta`, `ServerState *ServerStateDelta`, plus `Trackers`, `TrackersRemoved`) and the merged state `type MainData` | Read the merged objects from `MainData.Torrents` / `Categories` / `ServerState` (`Hash` and `Name` are filled from the map keys). |
+| `GetMainData(ctx, rid) (SyncMainData, error)` | `GetMainDataDelta(ctx, rid) (MainDataDelta, error)` | v1 decoded the partial updates (`rid` > 0) into full structs: absent keys became zero values. A delta has pointer fields (`nil` = unchanged). To follow the server state, prefer `SyncMainData(ctx, &state)` with a `MainData` value, which merges the deltas. |
+| `GetTorrentPeersData(ctx, hash, rid) (SyncTorrentPeersData, error)` | `GetTorrentPeersDelta(ctx, hash, rid) (TorrentPeersDelta, error)` | Same; prefer `SyncTorrentPeers(ctx, &peers)` with a `TorrentPeers` value (set its `Hash`). |
+| `type SyncMainData` (`RID`, `FullUpdate`, `Torrents map[string]TorrentInfos`, `TorrentsRemoved`, `Categories map[string]Category`, `CategoriesRemoved`, `Tags`, `TagsRemoved`, `ServerState SyncServerState`) | `type MainDataDelta` (same keys, `Torrents map[string]TorrentInfoDelta`, `Categories map[string]CategoryDelta`, `ServerState *ServerStateDelta`, plus `Trackers`, `TrackersRemoved`) and the merged state `type MainData` | Read the merged objects from `MainData.Torrents` / `Categories` / `ServerState` (`Hash` and `Name` are filled from the map keys). |
 | `type SyncServerState` (embedded `GlobalTransferInfo`, `Queueing`, `RefreshInterval int`, `UseAltSpeedLimits`) | `type ServerState` (flat fields, a superset of `GlobalTransferInfo`) and `type ServerStateDelta` | The transfer fields are renamed as in `GlobalTransferInfo` (see Transfer); `RefreshInterval` is a `time.Duration` (milliseconds on the wire). |
 | `type SyncTorrentPeersData` (`RID`, `FullUpdate`, `Peers map[string]TorrentPeerData`, `PeersRemoved`) | `type TorrentPeersDelta` (`Peers map[string]TorrentPeerDelta`, plus `ShowFlags`) and the merged state `type TorrentPeers` | As above. |
-| `type TorrentPeerData` | `type TorrentPeer` (and `TorrentPeerDelta`) | Renamed. `Client`, `Connection`, `Country`, `CountryCode`, `Flags`, `FlagsDesc`, `IP`, `Port`, `Progress` and `Relevance` keep their name and type; the others are typed, see the next rows. |
+| `type TorrentPeerData` | `type TorrentPeer` (and `TorrentPeerDelta`) | Renamed. `Client`, `Connection`, `Country`, `CountryCode`, `Flags`, `IP`, `Port`, `Progress` and `Relevance` keep their name and type; `FlagsDesc` is `FlagsDescription`; the others are typed, see the next rows. |
 | `TorrentPeerData.DlSpeed int`, `UpSpeed int` | `TorrentPeer.DownloadSpeed Speed`, `UploadSpeed Speed` | Typed speeds. |
 | `TorrentPeerData.Downloaded int`, `Uploaded int` | `TorrentPeer.Downloaded cunits.Bits`, `Uploaded cunits.Bits` | Typed sizes. |
-| `TorrentPeerData.Files string` | `TorrentPeer.Files []string` | The server sends a newline-separated list. |
+| `TorrentPeerData.Files string` | `TorrentPeer.Files []string` | The server sends a newline-separated list; `nil` when empty. |
+| Peer countries kept once the country resolution is turned off | `TorrentPeerDelta.Country` / `CountryCode` decode a `null` as an empty string (cleared, `nil` stays "unchanged") and `TorrentPeers.Apply` clears the countries while `ShowFlags` is false | Behaviour: qBittorrent ≥ 5.2 sends `null` countries, older servers stop sending them. |
 
 #### Application and preferences
 
@@ -108,8 +130,13 @@ comparison with an untyped constant (`job.Status == "Running"`) still compiles; 
 |---|---|---|
 | `type ProxyType int8` with `ProxyDisabled`, `ProxyHTTPNoAuth`, `ProxyHTTPAuth`, `ProxySOCKS5NoAuth`, `ProxySOCKS5Auth`, `ProxySOCKS4NoAuth` | `type ProxyType string` with `ProxyTypeNone`, `ProxyTypeHTTP`, `ProxyTypeSOCKS5`, `ProxyTypeSOCKS4` | Every v5 server sends and accepts the type name; authentication is the separate `ProxyAuthEnabled` preference: `ProxyHTTPAuth` → `ProxyTypeHTTP` + `ProxyAuthEnabled: qbtapi.Bool(true)`. |
 | `ProxyType.String`, `ProxyType.MarshalJSON`, `ProxyType.UnmarshalJSON` | removed | The string value is its own representation. |
-| `MaxRatioActPauseTorrent`, `MaxRatioActRemoveTorrent` | `MaxRatioActStop`, `MaxRatioActRemove` (plus `MaxRatioActEnableSuperSeeding`, `MaxRatioActRemoveWithContent`) | Renamed after the v5 actions, same values (0, 1). |
-| `type DynDNSService uint8` | `type DynDNSService int8` | The server uses `-1` (`DynDNSNone`) for an invalid configuration. |
+| `type MaxRatioAct`, `MaxRatioActPauseTorrent`, `MaxRatioActRemoveTorrent` | `type MaxRatioAction`, `MaxRatioActionStop`, `MaxRatioActionRemove` (plus `MaxRatioActionEnableSuperSeeding`, `MaxRatioActionRemoveWithContent`) | Renamed after the v5 actions, same values (0, 1); the preference field stays `MaxRatioAct`. |
+| `type DynDNSService uint8` with `DynDNS`, `NoIP` | `type DynDNSService int8` with `DynDNSServiceDynDNS`, `DynDNSServiceNoIP` (and `DynDNSServiceNone`) | Prefixed by the type name; the server uses `-1` (`DynDNSServiceNone`) for an invalid configuration. |
+| `EncryptionPrefered` | `EncryptionPreferred` | Spelling. |
+| `BuildInfo.QT` | `BuildInfo.Qt` | Spelling of the product name, as `LibTorrent`, `OpenSSL`, `Boost`. |
+| `type BittorrentProtocol`, `BittorrentProtocolTCPAndUTP`, `BittorrentProtocolTCP`, `BittorrentProtocolUTP`, `ApplicationPreferences.BittorrentProtocol` | `BitTorrentProtocol`, `BitTorrentProtocolTCPAndUTP`, `BitTorrentProtocolTCP`, `BitTorrentProtocolUTP`, `ApplicationPreferences.BitTorrentProtocol` | Spelling (`BitTorrent`, as everywhere else). |
+| `ApplicationPreferences.AlternativeWebuiEnabled`, `AlternativeWebuiPath`, `AsyncIoThreads`, `CategoryChangedTmmEnabled`, `SavePathChangedTmmEnabled`, `TorrentChangedTmmEnabled`, `LimitUtpRate`, `MailNotificationSslEnabled`, `WebUICsrfProtectionEnabled`, `WebUIUpnp` | `AlternativeWebUIEnabled`, `AlternativeWebUIPath`, `AsyncIOThreads`, `CategoryChangedTMMEnabled`, `SavePathChangedTMMEnabled`, `TorrentChangedTMMEnabled`, `LimitUTPRate`, `MailNotificationSSLEnabled`, `WebUICSRFProtectionEnabled`, `WebUIUPnP` | Go initialisms in upper case; same JSON keys. |
+| Numeric enums `String()` of an unknown value: `"Unknown"` | `"Unknown (7)"` | Behaviour: every numeric enum renders an unknown value the same way, with its number. |
 | `ApplicationPreferences.AutoDeleteMode *int` | `*TorrentFileAutoDeleteMode` | Typed: `TorrentFileAutoDeleteNever`, `TorrentFileAutoDeleteIfAdded`, `TorrentFileAutoDeleteAlways` (same values 0, 1, 2). |
 | `ApplicationPreferences.ScanDirs map[string]any` | `*map[string]any` | `omitempty` dropped an empty map: a pointer to an empty map now removes every watched folder, `nil` leaves them unchanged. |
 | `ApplicationPreferences.CreateSubfolderEnabled` | `TorrentContentLayout *ContentLayout` | Key removed from v5 (`create_subfolder_enabled`). |
@@ -117,6 +144,7 @@ comparison with an untyped constant (`job.Status == "Running"`) still compiles; 
 | `ApplicationPreferences.EnableOSCache` | `DiskIOReadMode *DiskIOReadMode`, `DiskIOWriteMode *DiskIOWriteMode` | Key removed from v5 (`enable_os_cache`). |
 | `ApplicationPreferences.ProxyTorrentsOnly` | `ProxyBittorrent`, `ProxyPeerConnections`, `ProxyRSS`, `ProxyMisc` | Key removed from v5 (`proxy_torrents_only`). |
 | `Cookie.ExpirationDate`: `-1` decoded as 1969-12-31 | Zero `time.Time` for a session cookie; a zero date is not sent | Behaviour: the server read v1's `-1` back as a 1969 (expired) date. |
+| `ApplicationPreferences.String` / `GoString` printed every value | The credentials (`WebUIPassword`, `WebUIAPIKey`, `ProxyPassword`, `MailNotificationPassword`, `DynDNSPassword`) print as `[redacted]` | Behaviour: printing the preferences no longer leaks secrets; the JSON encoding is unchanged. |
 
 The numeric preferences keep their raw types; their comments now give the unit read in the server sources (e.g.
 `DlLimit`, `UpLimit`, `AltDlLimit`, `AltUpLimit` are bytes/s and `0` means no limit, not KiB/s and `-1` as v1 said).
@@ -127,10 +155,10 @@ The numeric preferences keep their raw types; their comments now give the unit r
 |---|---|---|
 | `GlobalTransferInfo.DlInfoSpeed int`, `UpInfoSpeed int` | `DownloadSpeed Speed`, `UploadSpeed Speed` | Typed speeds (`-1` decodes to `0`). |
 | `GlobalTransferInfo.DlInfoData int`, `UpInfoData int` | `DownloadedSession cunits.Bits`, `UploadedSession cunits.Bits` | Typed sizes. |
-| `GlobalTransferInfo.DlRateLimit int`, `UpRateLimit int` | `DownloadSpeedLimit Speed`, `UploadSpeedLimit Speed` | Typed limits: `0` (no limit) is `UnlimitedSpeedLimit`. |
+| `GlobalTransferInfo.DlRateLimit int`, `UpRateLimit int` | `DownloadSpeedLimit Speed`, `UploadSpeedLimit Speed` | Typed limits: `0` (no limit) is `UnlimitedSpeedLimit()`. |
 | `GlobalTransferInfo.ConnectionStatus string` | `ConnectionStatus ConnectionStatus` | `ConnectionStatusConnected`, `ConnectionStatusFirewalled`, `ConnectionStatusDisconnected`. |
-| `GetGlobalDownloadLimit` / `GetGlobalUploadLimit` → `int` (0 if unlimited) | → `Speed` | `UnlimitedSpeedLimit` when no limit is applied. |
-| `SetGlobalDownloadLimit` / `SetGlobalUploadLimit(ctx, limit int)` | `(ctx, limit Speed)` | `qbtapi.GetSpeedFromBytes(n)` converts a byte count; `UnlimitedSpeedLimit` (or 0) removes the limit. |
+| `GetGlobalDownloadLimit` / `GetGlobalUploadLimit` → `int` (0 if unlimited) | → `Speed` | `UnlimitedSpeedLimit()` when no limit is applied. |
+| `SetGlobalDownloadLimit` / `SetGlobalUploadLimit(ctx, limit int)` | `(ctx, limit Speed)` | `qbtapi.SpeedFromBytes(n)` converts a byte count; `UnlimitedSpeedLimit()` (or a zero `Speed`) removes the limit; a limit above 2147483647 bytes/s (the server maximum) is refused. |
 
 #### Log
 
@@ -141,7 +169,10 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
 
 | v1 | v2 | Why / how to migrate |
 |---|---|---|
-| `type RSSItems map[string]interface{}` and `GetAllRSSItems(ctx, withData) (RSSItems, error)` | `type RSSFolder map[string]RSSItem` and `GetAllRSSItems(ctx, withData) (RSSFolder, error)` | A typed tree: each `RSSItem` is a feed (`Feed *RSSFeed`, test `IsFeed()`) or a folder (`Folder RSSFolder`). |
+| `type RSSItems map[string]interface{}` and `GetAllRSSItems(ctx, withData *bool) (RSSItems, error)` | `type RSSFolder map[string]RSSItem` and `GetRSSItems(ctx, withData bool) (RSSFolder, error)` | Renamed, `false` for the v1 `nil`. A typed tree: each `RSSItem` is a feed (`Feed *RSSFeed`, test `IsFeed()`) or a folder (`Folder RSSFolder`). |
+| `MarkRSSItemAsRead(ctx, itemPath string, articleID *string)` | `MarkRSSItemAsRead(ctx, itemPath, articleID string)` | `""` (the v1 `nil`) marks the whole item. |
+| `RemoveRSSItem`, `RemoveRSSAutoDownloadingRule` | `DeleteRSSItem`, `DeleteRSSAutoDownloadingRule` | Renamed (`rss/removeItem`, `rss/removeRule`), same arguments. |
+| `GetAllRSSAutoDownloadingRules`, `GetAllArticlesMatchingRule` | `GetRSSAutoDownloadingRules`, `GetRSSArticlesMatchingRule` | Renamed, same arguments and results. |
 | `AddRSSFeed(ctx, url string, path *string)` | `AddRSSFeed(ctx, url string, options *AddRSSFeedOptions)` | `&AddRSSFeedOptions{Path: path}`; also `RefreshInterval` (qBittorrent ≥ 5.2). |
 | `RSSAutoDownloadingRule.AddPaused bool` | `*bool` | `nil` means "use the global setting" (v1 always sent `false`). |
 | `RSSAutoDownloadingRule.LastMatch string` | `time.Time` | Parsed from RFC 2822, zero if never matched. |
@@ -154,10 +185,22 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
 | `StartSearch(ctx, pattern, plugins, category string)` | `StartSearch(ctx, pattern string, plugins []string, category string)` | A list of plugin names, or `[]string{qbtapi.SearchPluginsAll}` / `SearchPluginsEnabled`; `SearchCategoryAll` for every category. |
 | `SearchJob.Status string`, `SearchResults.Status string` | `SearchJobStatus` | `SearchJobStatusRunning`, `SearchJobStatusStopped`. |
 | `SearchResult.FileSize int64` | `cunits.Bits` | Typed size; `-1` (unknown) decodes to `0`. |
+| `SearchResult.DescrLink`, `NbLeechers`, `NbSeeders` | `DescriptionURL`, `NumLeechers`, `NumSeeders` | Renamed (no abbreviation). |
+| `GetSearchStatus(ctx, id *int) ([]SearchJob, error)` | `GetSearchStatus(ctx, id int) (SearchJob, error)` and `GetSearchStatuses(ctx) ([]SearchJob, error)` | One method per case: `GetSearchStatuses` for the v1 `nil`; `GetSearchStatus` refuses an `id` ≤ 0 (the server reads 0 as every job). |
+| `GetSearchResults(ctx, id int, limit, offset *int)` | `GetSearchResults(ctx, id, limit, offset int)` | `0` for the v1 `nil` (no limit, from the first result); a negative offset counts from the end. |
+| `EnableSearchPlugin(ctx, names, enable bool)` | `SetSearchPluginsEnabled(ctx, names, enabled bool)` | Renamed, same behaviour. |
+| `InstallSearchPlugin`, `UninstallSearchPlugin` | `InstallSearchPlugins`, `UninstallSearchPlugins` | Renamed (they take a list), same arguments. |
 
 #### Helpers
 
-No breaking change: `String`, `Int`, `Bool`, `Speed`, `UnlimitedSpeedLimit` and `GetSpeedFromBytes` are unchanged.
+| v1 | v2 | Why / how to migrate |
+|---|---|---|
+| `var UnlimitedSpeedLimit` | `func UnlimitedSpeedLimit() Speed` | A package variable could be overwritten: call it (`qbtapi.UnlimitedSpeedLimit()`). |
+| `Speed.Unlimited()` | `Speed.IsUnlimited()` | Renamed. |
+| `Speed.ToBytes() int` | `Speed.ToBytes() int64` | 64 bits on every platform (still `-1` for `UnlimitedSpeedLimit()`). |
+| `GetSpeedFromBytes(bytes int)` | `SpeedFromBytes(bytes int64)` | Renamed; every negative value (not only `-1`) gives `UnlimitedSpeedLimit()`, `0` a zero `Speed`. As a limit, a zero `Speed` also means "no limit" (the server reads `0` so): the setters send it as no limit and the getters report `UnlimitedSpeedLimit()`. |
+
+`String`, `Int` and `Bool` are unchanged.
 
 ### Added
 
@@ -179,24 +222,25 @@ No breaking change: `String`, `Int`, `Bool`, `Speed`, `UnlimitedSpeedLimit` and 
   - Sync: `SyncMainData` and `SyncTorrentPeers` (fetch and merge into a `MainData` / `TorrentPeers` state).
   - RSS: `SetRSSFeedURL` (5.0), `SetRSSFeedRefreshInterval` (5.2), `CloneRSSAutoDownloadingRule`,
     `ExportRSSAutoDownloadingRules`, `ImportRSSAutoDownloadingRules` (5.3).
-  - Search: `DownloadSearchResult` (5.0).
+  - Search: `DownloadSearchResult` (5.0); `GetSearchStatuses` (every job, split from `GetSearchStatus`).
   - Torrent creator domain (5.0): `AddTorrentCreatorTask`, `GetTorrentCreatorTasks`, `GetTorrentCreatorTask`,
     `GetTorrentCreatorTaskFile`, `DeleteTorrentCreatorTask`.
   - Client data domain (5.2): `LoadClientData`, `StoreClientData`.
-- **Types and options**: `AddNewTorrentsResult`, `AddPeersResult`, `AddRSSFeedOptions`, `CategoryOptions`,
-  `TrackerEdit`, `ShareLimits` and `GlobalShareLimits`; the sync deltas (`MainDataDelta`, `TorrentInfosDelta`,
-  `CategoryDelta`, `CategoryDownloadPath`, `ServerStateDelta`, `TorrentPeersDelta`, `TorrentPeerDelta`, each with
+- **Types and options**: `AddNewTorrentsResult`, `AddTorrentPeersResult`, `AddRSSFeedOptions`, `CategoryOptions`,
+  `CategoryDownloadPath`, `TorrentTrackerEdit`, `ShareLimits` (with `TorrentInfo.ShareLimits()`); the sync deltas
+  (`MainDataDelta`, `TorrentInfoDelta`,
+  `CategoryDelta`, `ServerStateDelta`, `TorrentPeersDelta`, `TorrentPeerDelta`, each with
   `ApplyTo`) and states (`MainData`, `TorrentPeers`, with `Apply`); `ServerState`, `SpeedLimits`, `ProcessInfo`,
   `NetworkInterface`, `DirectoryEntry`, `TorrentMetadata` (+ `MagnetURI()`), `TorrentMetadataInfo`,
   `TorrentMetadataFile`, `TorrentMetadataTracker`, `TorrentSSLParameters`, `TorrentTrackerEndpoint`,
   `RSSFolder` / `RSSItem` / `RSSFeed` / `RSSArticle` / `RSSTorrentParams`, `TorrentCreatorTask`,
   `TorrentCreatorTaskOptions`.
-- **Enums** (each with `Ptr()`, numeric ones with `String()`): `ConnectionStatus`, `ContentLayout`,
+- **Enums** (each with `Ptr()`, numeric ones with `String()`): `PieceState`, `ConnectionStatus`, `ContentLayout`,
   `DirectoryContentMode`, `DirectoryEntryType`, `DiskIOType`, `DiskIOReadMode`, `DiskIOWriteMode`, `FilePriority`,
   `ResumeDataStorageType`, `SMTPEncryptionType`, `SearchJobStatus`, `ShareLimitAction`, `ShareLimitsMode`,
   `StopCondition`, `TorrentContentRemoveOption`, `TorrentCreatorTaskStatus`, `TorrentFileAutoDeleteMode`,
   `TorrentFormat`, `TorrentOperatingMode`; new values `TorrentStateForcedMetadataDownloading`,
-  `TorrentTrackerError`, `TorrentTrackerUnreachable`, `FilterStateChecking`, `FilterStateMoving`, `DynDNSNone`;
+  `TorrentTrackerError`, `TorrentTrackerUnreachable`, `FilterStateChecking`, `FilterStateMoving`, `DynDNSServiceNone`;
   `Ptr()` on `TorrentState` and `TorrentTrackerStatus`; `String()` and `Ptr()` on `LogMessageType`.
 - **Constants**: the supported-version constants, `AllTorrents` (every torrent), `InfiniteETA`, the share limit
   sentinels (`NoRatioLimit`, `GlobalRatioLimit`, `NoSeedingTimeLimit`, `GlobalSeedingTimeLimit`), the tracker
@@ -206,8 +250,8 @@ No breaking change: `String`, `Int`, `Bool`, `Speed`, `UnlimitedSpeedLimit` and 
 - **Fields**: every preference key sent by qBittorrent 5.0 to 5.3 (106 new `ApplicationPreferences` fields, with
   their version notes); new `AddNewTorrentsOptions` (`DownloadPath`, `UseDownloadPath`, `Stopped`, `AddToTopOfQueue`,
   `StopCondition`, `ContentLayout`, `InactiveSeedingTimeLimit`, `ShareLimitAction`, `ShareLimitsMode`, `Forced`,
-  `FilePriorities`, `Downloader`, `SSLParameters`), `ListFilters` (`Private`, `IncludeFiles`, `IncludeTrackers`),
-  `Category` (download path and share limits), `TorrentInfos`, `TorrentGenericProperties`, `TorrentTracker`,
+  `FilePriorities`, `Downloader`, `SSLParameters`), `TorrentListFilters` (`Private`, `IncludeFiles`, `IncludeTrackers`),
+  `Category` (download path and share limits), `TorrentInfo`, `TorrentGenericProperties`, `TorrentTracker`,
   `GlobalTransferInfo`, `SearchJob`, `SearchResult` and `RSSAutoDownloadingRule` fields sent by v5 servers.
 - Package documentation (`doc.go`), compiled README examples (`example_test.go`), offline regression tests of
   captured payloads, and the Docker test matrix (`scripts/test-matrix.sh`, `testdata/`).
@@ -224,21 +268,53 @@ No breaking change: `String`, `Int`, `Bool`, `Speed`, `UnlimitedSpeedLimit` and 
   committed after v1.0.0 was never released).
 - Torrent states: the v5 `stoppedDL`, `stoppedUP` and `forcedMetaDL` states had no constant, while the
   `pausedDL` / `pausedUP` / `allocating` constants never matched.
-- `TorrentInfos.MaxSeedingTime` and `SeedingTimeLimit` were 60 times too short (minutes read as seconds).
-- `EditTracker` failed on qBittorrent ≥ 5.2 (`url` parameter) and `SetTorrentShareLimits` on ≥ 5.2 / 5.3
+- `TorrentInfo.MaxSeedingTime` and `SeedingTimeLimit` were 60 times too short (minutes read as seconds).
+- `EditTorrentTracker` failed on qBittorrent ≥ 5.2 (`url` parameter) and `SetTorrentShareLimits` on ≥ 5.2 / 5.3
   (required `shareLimitAction` / `shareLimitsMode`).
 - Sentinel values: "never" timestamps decoded as 1969/1970 dates, sizes as `-1` bytes, "not computable" average
   speeds as unlimited, "no limit" limits (`0`) as 0 B/s, session cookies as expired.
 - `TorrentTracker` URLs were re-encoded by `url.Parse` (the DHT / PeX / LSD pseudo-entries became
   `%2A%2A%20%5BDHT%5D...`).
-- Marshaling: `json.Marshal` of a zero `TorrentInfos` / `TorrentTracker` / `TorrentWebSeed` panicked on the nil
-  URL, and values (not pointers) of `TorrentInfos`, `TorrentGenericProperties`, `TorrentTracker` and
+- Marshaling: `json.Marshal` of a zero `TorrentInfo` / `TorrentTracker` / `TorrentWebSeed` panicked on the nil
+  URL, and values (not pointers) of `TorrentInfo`, `TorrentGenericProperties`, `TorrentTracker` and
   `TorrentWebSeed` skipped the custom `MarshalJSON` (pointer receivers): every `MarshalJSON` now has a value
   receiver and handles zero values.
 - Sync partial updates (`rid` > 0) were decoded into full structs, so absent keys looked like zero values.
 - Concurrent requests on an expired session each triggered their own login.
 - Preference comments gave wrong units (e.g. speed limits in KiB/s instead of bytes/s); obsolete v4 keys were
   mapped and many v5 keys missing.
+- URLs decoded twice by the server: `RemoveTorrentTrackers` (qBittorrent ≥ 5.0.4), `ReannounceTorrents` with tracker
+  URLs (≥ 5.2) and the web seed methods (≥ 5.1) sent the URLs raw, but the server percent-decodes them once more
+  after the form decoding (and loses the non Latin-1 characters): a URL with `%2B`, `%20` or `%2F` was not matched
+  (tracker not removed or reannounced) or stored decoded (`a%2Bb` as `a+b`, `my%20file` refused with a 400), and
+  non ASCII characters were mangled. The library now escapes them so that the server gets the exact URL; a `|`
+  inside a tracker URL works too. `RemoveTorrentTrackers` also removes them on qBittorrent 5.0.0 to 5.0.3, which do not
+  decode (for a single torrent, the URLs still there are sent again as is).
+- `AddTorrentCreatorTask` (trackers, URL seeds) and `FetchTorrentMetadata` / `SaveTorrentMetadata` (`source`) are
+  decoded twice by some server versions only (creator ≥ 5.2, metadata 5.2.0 to 5.3.0): the library escapes the
+  characters a URI cannot contain (non ASCII characters were mangled, a `|` was refused), which gives the same
+  URL on every version; see their godoc for the escapes those versions still decode.
+- The read endpoints taking free text (`GetTorrentList` category and tag filters, `GetFreeSpaceAtPath`,
+  `GetDirectoryContent*`, `GetNetworkInterfaceAddresses`, `LoadClientData`, `GetRSSArticlesMatchingRule`,
+  `SaveTorrentMetadata`) are sent as POST: qBittorrent ≤ 5.2 turns the `+` of a query string into a space (a
+  category `c++` matched nothing).
+- `Login` (`PasswordAuth`) always failed with a `401` on an IPv6 literal endpoint (`http://[::1]:8080`): the
+  `Origin` header dropped the brackets.
+- Any `403`, including the `Cannot write to directory` of `SetTorrentSavePath` / `SetTorrentDownloadPath`,
+  triggered a login and replayed the request: only the `403` of a missing session does now.
+- Concurrent `RotateAPIKey` calls with `APIKeyAuth` could leave the client with a key the server no longer
+  accepts (keys swapped in response order) or fail with a `403`: rotations are serialized.
+- `ReadTorrentFiles` (v1 `ReadTorrentsFiles`) silently dropped a file whose base name was already read; `New`
+  panicked on a nil `WithHTTPClient`; `TorrentListFilters{Hashes: []string{}}` listed every torrent.
+- A speed limit above 2147483647 bytes/s was silently truncated by the server (it stores limits in 32 bits ints):
+  the limit setters refuse it.
+- Sync: the peer countries stayed in the merged `TorrentPeers` once the country resolution was turned off.
+- Go → wire → Go was not the identity for zero values (empty magnet URI, tags, web seed URL and peer files came
+  back as empty non nil values); the web seed URLs the server sends "pretty decoded" (a raw space next to `%2B`)
+  lost their escapes.
+- `ApplicationPreferences.String` / `GoString` printed the credentials; the README example printed the
+  preferences and deleted every torrent of the server (now only the ones it added).
+- `GetCookies` / `SetCookies` need qBittorrent ≥ 5.1 (404 on 5.0): documented.
 
 ### Removed
 
@@ -254,6 +330,8 @@ No breaking change: `String`, `Int`, `Bool`, `Speed`, `UnlimitedSpeedLimit` and 
 - `SyncMainData`, `SyncServerState`, `SyncTorrentPeersData`, `TorrentPeerData` (replaced by the delta and state
   types).
 - `RSSItems` (replaced by `RSSFolder`).
+- The v1 names renamed after the v2 naming rules (methods, types, fields, constants: see the migration guide), and
+  the `UnlimitedSpeedLimit` variable (now a function).
 
 ## [1.0.0] - 2026-06-05
 

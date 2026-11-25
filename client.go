@@ -64,6 +64,11 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 	for _, opt := range opts {
 		opt(c)
 	}
+	if c.client == nil {
+		c = nil
+		err = errors.New("the HTTP client can't be nil (WithHTTPClient)")
+		return
+	}
 	// create the cookie jar if needed
 	if c.client.Jar == nil {
 		if c.client.Jar, err = cookiejar.New(&cookiejar.Options{
@@ -79,7 +84,7 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 // ClientOption configures a Client.
 type ClientOption func(*Client)
 
-// WithHTTPClient replaces the default HTTP client with a custom one.
+// WithHTTPClient replaces the default HTTP client with a custom one (New returns an error for a nil one).
 // If the provided client does not have a cookie jar, one will be created automatically.
 func WithHTTPClient(httpClient *http.Client) ClientOption {
 	return func(c *Client) {
@@ -106,6 +111,9 @@ type Client struct {
 	// API key in use (APIKeyAuth): replaced by RotateAPIKey
 	apiKeyLock sync.RWMutex
 	apiKey     string
+	// rotationLock serializes RotateAPIKey (request and key swap): the client ends up with the key of the
+	// last rotation the server performed, and each rotation authenticates with the key of the previous one
+	rotationLock sync.Mutex
 	// cookie logins (PasswordAuth): loginLock serializes them, loginCount counts the successful ones (read
 	// without the lock, incremented with it) so that the goroutines hitting a 403 at the same time trigger a
 	// single login
@@ -159,8 +167,9 @@ type Auth struct {
 }
 
 // PasswordAuth authenticates with a cookie session opened by auth/login (every qBittorrent v5 version).
-// The client logs in automatically on the first request and again whenever the server answers 403
-// (session expired), then retries the request once.
+// The client logs in automatically on the first request and again whenever the server answers the 403 of a
+// missing or expired session (body "Forbidden"), then retries the request once. The other 403 of the server
+// (e.g. "Cannot write to directory") are returned as HTTPError without any login.
 func PasswordAuth(user, password string) Auth {
 	return Auth{mode: authModePassword, user: user, password: password}
 }

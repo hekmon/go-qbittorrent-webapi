@@ -114,9 +114,11 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 		}
 		return nil
 	case http.StatusForbidden:
-		// is this attempt allowed to log in automatically?
-		if !autoLogin {
-			err = newHTTPError(response)
+		// only a missing (or expired) session is fixed by a login: any other 403 (e.g. "Cannot write to
+		// directory", a banned IP) is returned as is, without opening a session nor replaying the request
+		forbidden := newHTTPError(response)
+		if !autoLogin || !forbidden.isMissingSession() {
+			err = forbidden
 			return
 		}
 		// try to login (unless another goroutine did it since this request was sent)
@@ -220,6 +222,14 @@ func newHTTPError(response *http.Response) (he HTTPError) {
 		he.Message = strings.TrimSpace(string(body))
 	}
 	return
+}
+
+// isMissingSession reports whether the error is the 403 the server answers to a request without a valid
+// session (a missing or expired cookie): its body is the bare status text "Forbidden" (WebApplication throws
+// ForbiddenHTTPError() without message, every qBittorrent v5 version). The other 403 of the server carry a
+// message: an AccessDenied API error (e.g. "Cannot write to directory") or a banned client IP.
+func (he HTTPError) isMissingSession() bool {
+	return he.StatusCode == http.StatusForbidden && he.Message == http.StatusText(http.StatusForbidden)
 }
 
 // Error returns the status code, its text and the server message (e.g. "409 Conflict: Incorrect torrent name").
