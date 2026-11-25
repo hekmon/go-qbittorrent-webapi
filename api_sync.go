@@ -50,6 +50,12 @@ func (c *Client) GetMainDataDelta(ctx context.Context, rid int) (delta MainDataD
 // SyncMainData fetches the changes since the last response applied to state (a full update for the zero
 // value) and applies them: one call per poll keeps state up to date. The delta is returned as well,
 // to know what changed. state is left untouched on error.
+//
+// The server keeps a single maindata sync state per session: poll it with one MainData state per session (per
+// Client, and per API key for the Clients using APIKeyAuth). Several states polled alternately get a full
+// update at each poll, and can miss removals (torrents, categories, tags, trackers) after a failed poll: when
+// the server sent a response the client did not get, a poll of another state in between makes the next delta
+// of the first one carry every current item but none of the removals.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-main-data
 func (c *Client) SyncMainData(ctx context.Context, state *MainData) (delta MainDataDelta, err error) {
 	if state == nil {
@@ -84,7 +90,8 @@ type MainDataDelta struct {
 }
 
 // MainData is the state maintained from successive sync/maindata responses (see SyncMainData).
-// Its zero value is ready to use: the first call gets a full update.
+// Its zero value is ready to use: the first call gets a full update. Use one state per server session (see
+// SyncMainData).
 type MainData struct {
 	RID         int                    // ID of the last response applied
 	Torrents    map[string]TorrentInfo // Torrents by hash (TorrentInfo.Hash is filled from the key)
@@ -1270,8 +1277,23 @@ func (cat Category) delta() CategoryDelta {
 // (0 requests a full update). With rid > 0 only what changed is sent: absent keys are nil in the
 // returned delta. Use a TorrentPeers value and SyncTorrentPeers (or TorrentPeers.Apply) to maintain
 // the merged state.
+//
+// The server keeps a single sync/torrentPeers state per session, not one per torrent: a delta is computed
+// against the last response of the session, whatever its torrent (and rid 0 restarts the response IDs). A
+// rid > 0 only gives a correct delta when no other torrent, and no other state of the same torrent, was polled
+// on the session since the response it identifies. SyncTorrentPeers takes care of it; a GetTorrentPeersDelta
+// call makes the next SyncTorrentPeers of the Client a full update.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
 func (c *Client) GetTorrentPeersDelta(ctx context.Context, hash string, rid int) (delta TorrentPeersDelta, err error) {
+	c.peersLock.Lock()
+	defer c.peersLock.Unlock()
+	c.peersHash = "" // no TorrentPeers state applies this response
+	delta, err = c.torrentPeersDeltaLocked(ctx, hash, rid)
+	return
+}
+
+// torrentPeersDeltaLocked sends a sync/torrentPeers request, peersLock must be held.
+func (c *Client) torrentPeersDeltaLocked(ctx context.Context, hash string, rid int) (delta TorrentPeersDelta, err error) {
 	req, err := c.requestBuild(ctx, "GET", syncAPIName, "torrentPeers", map[string]string{
 		"hash": hash,
 		"rid":  strconv.Itoa(rid),
@@ -1289,6 +1311,13 @@ func (c *Client) GetTorrentPeersDelta(ctx context.Context, hash string, rid int)
 // SyncTorrentPeers fetches the peers changes of the torrent state.Hash since the last response applied
 // to state and applies them (one call per poll). The delta is returned as well. state is left untouched
 // on error.
+//
+// The server keeps a single peers sync state per session, shared by every torrent (see GetTorrentPeersDelta):
+// SyncTorrentPeers asks for the changes since state.RID only when the previous sync/torrentPeers request of the
+// Client was a successful SyncTorrentPeers of the same torrent, and for a full update otherwise. Polling the
+// peers of several torrents (one TorrentPeers state each) therefore costs a full update on every switch from
+// one torrent to another. Keep a single TorrentPeers state per torrent and Client: two states of the same
+// torrent polled alternately would get each other's changes. The calls of a Client are serialized.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
 func (c *Client) SyncTorrentPeers(ctx context.Context, state *TorrentPeers) (delta TorrentPeersDelta, err error) {
 	if state == nil {
@@ -1299,10 +1328,18 @@ func (c *Client) SyncTorrentPeers(ctx context.Context, state *TorrentPeers) (del
 		err = errors.New("state hash can not be empty")
 		return
 	}
-	if delta, err = c.GetTorrentPeersDelta(ctx, state.Hash, state.RID); err != nil {
+	c.peersLock.Lock()
+	defer c.peersLock.Unlock()
+	rid := state.RID
+	if state.Hash != c.peersHash {
+		rid = 0 // the last response of the session is not one of this torrent: a full update
+	}
+	c.peersHash = "" // unknown until the response is applied
+	if delta, err = c.torrentPeersDeltaLocked(ctx, state.Hash, rid); err != nil {
 		err = fmt.Errorf("getting torrent peers data failed: %w", err)
 		return
 	}
+	c.peersHash = state.Hash
 	state.Apply(delta)
 	return
 }
@@ -1320,7 +1357,9 @@ type TorrentPeersDelta struct {
 }
 
 // TorrentPeers is the state maintained from successive sync/torrentPeers responses (see SyncTorrentPeers).
-// Set Hash; the rest of the zero value is ready to use (the first call gets a full update).
+// Set Hash; the rest of the zero value is ready to use (the first call gets a full update). Use one state per
+// torrent: the server keeps a single peers sync state per session, so switching between the states of several
+// torrents costs a full update at each switch (see SyncTorrentPeers).
 type TorrentPeers struct {
 	Hash      string                 // Hash of the torrent (set it before the first call)
 	RID       int                    // ID of the last response applied

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -512,6 +513,18 @@ func TestSyncDomain(t *testing.T) {
 		}
 		t.Logf("countries off: %d peers had a country before, %d peers now", withCountry, len(peers.Peers))
 
+		// ── torrent peers of two torrents polled alternately ─
+		// the server keeps a single peers sync state per session: each switch to the other torrent gets a full
+		// update. Here every peer of the running torrent leaves between its two polls, with a poll of a torrent
+		// without peers in between: a delta computed against the response of the other torrent would keep them
+		t.Run("torrent_peers_switch", func(t *testing.T) {
+			testTorrentPeersSwitch(t, c, ctx, hash)
+		})
+		if err := c.StartTorrents(ctx, []string{hash}); err != nil {
+			t.Fatalf("StartTorrents: %v", err)
+		}
+		converge("started (peers switch)", func(ti TorrentInfo) bool { return !isTorrentStopped(ti.State) })
+
 		if err := c.RemoveTorrentTags(ctx, []string{hash}, []string{tag}); err != nil {
 			t.Fatalf("RemoveTorrentTags: %v", err)
 		}
@@ -554,5 +567,81 @@ func TestSyncDomain(t *testing.T) {
 	// ── torrent peers of an unknown torrent ─────────────────
 	if _, err := c.GetTorrentPeersDelta(ctx, "0000000000000000000000000000000000000000", 0); !isHTTPStatus(err, http.StatusNotFound) {
 		t.Errorf("GetTorrentPeersDelta (unknown torrent): expected a 404 HTTPError, got %v", err)
+	}
+}
+
+// testTorrentPeersSwitch polls the peers of the running torrent hash (connected to its swarm) and of another
+// torrent without peers alternately, the running torrent being stopped (every peer leaves) between its two polls:
+// the switches get full updates, the merged states match fresh full updates, and a torrent polled again gets
+// deltas. It leaves the torrent hash stopped.
+func testTorrentPeersSwitch(t *testing.T, c *Client, ctx context.Context, hash string) {
+	t.Helper()
+	other, otherHash := generatedTorrentFile("qbtapi-sync-peers-other")
+	if _, err := c.AddNewTorrents(ctx, map[string][]byte{"other.torrent": other}, nil, &AddNewTorrentsOptions{
+		Stopped:         Bool(true),
+		SavePath:        String(serverScratchDir),
+		UseDownloadPath: Bool(false),
+	}); err != nil {
+		t.Fatalf("AddNewTorrents (peers switch): %v", err)
+	}
+	defer func() {
+		if err := c.DeleteTorrents(ctx, []string{otherHash}, true); err != nil {
+			t.Errorf("DeleteTorrents (peers switch): %v", err)
+		}
+	}()
+	if _, found := waitTorrent(t, c, ctx, otherHash, nil, torrentStateTimeout); !found {
+		t.Fatal("torrent without peers not listed")
+	}
+	poll := func(label string, state *TorrentPeers, wantFull bool) {
+		t.Helper()
+		delta, err := c.SyncTorrentPeers(ctx, state)
+		if err != nil {
+			t.Fatalf("%s: SyncTorrentPeers: %v", label, err)
+		}
+		if delta.FullUpdate != wantFull {
+			t.Errorf("%s: full update %v, want %v (rid %d, %d peers merged)", label, delta.FullUpdate, wantFull, state.RID, len(state.Peers))
+		}
+	}
+	// a fresh state of the running torrent, once it has peers: its only poll gets the rid 1
+	var running TorrentPeers
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Second) {
+		running = TorrentPeers{Hash: hash}
+		poll("running torrent", &running, true)
+		if len(running.Peers) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Skip("the running torrent never got a peer: no swarm connectivity to test the peers switch")
+		}
+	}
+	t.Logf("peers switch: %d peers on the running torrent (rid %d)", len(running.Peers), running.RID)
+	idle := TorrentPeers{Hash: otherHash}
+	poll("torrent without peers", &idle, true) // rid 0: restarts the response IDs of the session (rid 1 again)
+	// every peer of the running torrent leaves
+	if err := c.StopTorrents(ctx, []string{hash}); err != nil {
+		t.Fatalf("StopTorrents (peers switch): %v", err)
+	}
+	if _, stopped := waitTorrent(t, c, ctx, hash, func(ti TorrentInfo) bool {
+		return isTorrentStopped(ti.State) && ti.NumSeeds == 0 && ti.NumLeeches == 0
+	}, torrentStateTimeout); !stopped {
+		t.Fatal("stopped torrent still connected to peers")
+	}
+	time.Sleep(2 * time.Second)
+	poll("running torrent after the other one", &running, true)
+	poll("same torrent again", &running, false)
+	poll("torrent without peers after the other one", &idle, true)
+	// the merged states match fresh full updates (GetTorrentPeersDelta: the next SyncTorrentPeers of the client
+	// gets a full update, the states are not polled again)
+	for _, state := range []TorrentPeers{running, idle} {
+		fresh, err := c.GetTorrentPeersDelta(ctx, state.Hash, 0)
+		if err != nil {
+			t.Fatalf("GetTorrentPeersDelta (fresh %s): %v", state.Hash, err)
+		}
+		reference := TorrentPeers{Hash: state.Hash}
+		reference.Apply(fresh)
+		if !fresh.FullUpdate || !reflect.DeepEqual(state.Peers, reference.Peers) || state.ShowFlags != reference.ShowFlags {
+			t.Errorf("merged peers of %s differ from a fresh full update:\n merged %v\n  fresh %v", state.Hash,
+				slices.Sorted(maps.Keys(state.Peers)), slices.Sorted(maps.Keys(reference.Peers)))
+		}
 	}
 }

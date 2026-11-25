@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"strings"
 )
 
 /*
@@ -72,7 +70,12 @@ func (c *Client) loginsDone() uint64 {
 
 // loginLocked performs the login, loginLock must be held. It records a rejection of the credentials (a 401,
 // or the "Fails." answer of qBittorrent ≤ 5.1) in loginRejection and clears it on success; the other errors
-// (network, context, unexpected answers) are not recorded.
+// (network, context, unexpected answers) are not recorded. A login is never redirected (redirectPolicy): the
+// answer always comes from the URL the credentials were sent to.
+//
+// The request carries no Origin (nor Referer) header: the CSRF protection of every v5 server accepts a request
+// with neither, while an Origin must match the Host header the server receives, which a reverse proxy may
+// rewrite (e.g. nginx proxy_set_header Host $proxy_host): the server would answer 401 to valid credentials.
 func (c *Client) loginLocked(ctx context.Context) (err error) {
 	// Build request
 	req, err := c.requestBuild(ctx, "POST", authenticationAPIName, "login", map[string]string{
@@ -83,8 +86,6 @@ func (c *Client) loginLocked(ctx context.Context) (err error) {
 		err = fmt.Errorf("building request failed: %w", err)
 		return
 	}
-	// Add custom header for login
-	req.Header.Set(originHeader, loginOrigin(c.url))
 	// execute auth request
 	var output string
 	if err = c.requestExecute(req, &output, false); err != nil {
@@ -105,21 +106,6 @@ func (c *Client) loginLocked(ctx context.Context) (err error) {
 	c.loginRejection = nil
 	c.loginCount.Add(1)
 	return
-}
-
-// loginOrigin returns the Origin header of the login request, which the CSRF protection of the server compares
-// (host and port) with the Host header: the scheme and the host of the endpoint exactly as the Host header
-// carries it (an IPv6 literal keeps its brackets, its zone is dropped as the Go HTTP client drops it).
-func loginOrigin(endpoint *url.URL) string {
-	host := endpoint.Host
-	if strings.HasPrefix(host, "[") {
-		if end := strings.LastIndex(host, "]"); end > 0 {
-			if zone := strings.LastIndex(host[:end], "%"); zone > 0 {
-				host = host[:zone] + host[end:]
-			}
-		}
-	}
-	return endpoint.Scheme + "://" + host
 }
 
 // Logout ends the cookie session of the client on the server (auth/logout).

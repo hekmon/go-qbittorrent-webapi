@@ -2,13 +2,16 @@ package qbtapi
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
@@ -19,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1574,32 +1578,18 @@ func TestOffline(t *testing.T) {
 		}
 	})
 
-	t.Run("login_origin", func(t *testing.T) {
-		for raw, want := range map[string]string{
-			"http://127.0.0.1:8080":              "http://127.0.0.1:8080",
-			"http://[::1]:8080/qbt/":             "http://[::1]:8080",
-			"https://[2001:db8::1]":              "https://[2001:db8::1]",
-			"http://[fe80::1%25en0]:8080":        "http://[fe80::1]:8080",
-			"https://qbt.example.com/":           "https://qbt.example.com",
-			"http://user:secret@example.com:81/": "http://example.com:81",
-		} {
-			endpoint, err := url.Parse(raw)
-			if err != nil {
-				t.Fatalf("parsing %s: %v", raw, err)
-			}
-			if got := loginOrigin(endpoint); got != want {
-				t.Errorf("loginOrigin(%s) = %s, want %s", raw, got, want)
-			}
-		}
-		// the Origin the server compares with the Host header: an IPv6 endpoint logs in
+	t.Run("login_without_origin", func(t *testing.T) {
+		// the login carries neither Origin nor Referer (accepted by the CSRF protection of every v5 server, which
+		// compares an Origin with the Host header it receives): an IPv6 endpoint logs in
 		listener, err := net.Listen("tcp", "[::1]:0")
 		if err != nil {
 			t.Skipf("no IPv6 loopback on this host: %v", err)
 		}
 		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(r.URL.Path, "/auth/login") {
-				if origin, _ := url.Parse(r.Header.Get(originHeader)); origin == nil || origin.Host != r.Host {
-					w.WriteHeader(http.StatusUnauthorized) // what the CSRF protection answers
+				if r.Header.Get("Origin") != "" || r.Header.Get("Referer") != "" {
+					t.Errorf("login sent with Origin %q, Referer %q", r.Header.Get("Origin"), r.Header.Get("Referer"))
+					w.WriteHeader(http.StatusUnauthorized)
 					return
 				}
 				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "s", Path: "/"})
@@ -2047,10 +2037,12 @@ func TestOffline(t *testing.T) {
 				t.Errorf("JSON Content-Type %q: %+v (%v)", contentType, info, err)
 			}
 		}
-		for _, contentType := range []string{"text/html; charset=utf-8", "", "; charset=utf-8"} {
+		// a Content-Type the server never sends: not an answer of the API, a plain error (not an InternalError)
+		for _, contentType := range []string{"text/html; charset=utf-8", "", "; charset=utf-8", "application/xml"} {
 			var internal InternalError
-			if _, err := typed.GetBuildInfo(context.WithValue(ctx, headerTransport{}, contentType)); !errors.As(err, &internal) {
-				t.Errorf("unsupported Content-Type %q: expected an InternalError, got %v", contentType, err)
+			if _, err := typed.GetBuildInfo(context.WithValue(ctx, headerTransport{}, contentType)); err == nil || errors.As(err, &internal) ||
+				!strings.Contains(err.Error(), "not a qBittorrent API response") {
+				t.Errorf("unsupported Content-Type %q: expected a plain error, got %v", contentType, err)
 			}
 		}
 	})
@@ -2531,6 +2523,696 @@ func TestOffline(t *testing.T) {
 			t.Errorf("%d login requests after the network and context errors, want 3", sent)
 		}
 	})
+
+	t.Run("torrent_peers_session_state", func(t *testing.T) {
+		// a fake server keeping the single sync/torrentPeers state of a session (fakePeersSession)
+		const (
+			hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			hashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		)
+		peer := func(host string, port int, downloadSpeed float64) (address string, data map[string]any) {
+			address = net.JoinHostPort(host, strconv.Itoa(port))
+			data = map[string]any{"client": "qBittorrent/5.3.1", "ip": host, "port": float64(port), "dl_speed": downloadSpeed, "progress": 0.5}
+			return
+		}
+		session := &fakePeersSession{torrents: map[string]map[string]map[string]any{hashA: {}, hashB: {}}}
+		setPeer := func(hash, host string, port int, downloadSpeed float64) {
+			session.lock.Lock()
+			defer session.lock.Unlock()
+			address, data := peer(host, port, downloadSpeed)
+			session.torrents[hash][address] = data
+		}
+		removePeer := func(hash, host string, port int) {
+			session.lock.Lock()
+			defer session.lock.Unlock()
+			delete(session.torrents[hash], net.JoinHostPort(host, strconv.Itoa(port)))
+		}
+		server := httptest.NewServer(session)
+		defer server.Close()
+		serverURL, _ := url.Parse(server.URL)
+		c, err := New(serverURL, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		// checkState compares a merged state with the peers the server has
+		checkState := func(label string, state TorrentPeers) {
+			t.Helper()
+			session.lock.Lock()
+			defer session.lock.Unlock()
+			truth := session.torrents[state.Hash]
+			if len(state.Peers) != len(truth) {
+				t.Errorf("%s: %d peers merged %v, the server has %d", label, len(state.Peers), slices.Sorted(maps.Keys(state.Peers)), len(truth))
+			}
+			for address, want := range truth {
+				if got, found := state.Peers[address]; !found || got.IP != want["ip"] || float64(got.Port) != want["port"] ||
+					float64(got.DownloadSpeed.ToBytes()) != want["dl_speed"] || got.Client != want["client"] {
+					t.Errorf("%s: peer %s merged as %+v (found %v), the server has %v", label, address, got, found, want)
+				}
+			}
+		}
+		poll := func(label string, state *TorrentPeers, wantFull bool) {
+			t.Helper()
+			delta, err := c.SyncTorrentPeers(ctx, state)
+			if err != nil {
+				t.Fatalf("%s: SyncTorrentPeers: %v", label, err)
+			}
+			if delta.FullUpdate != wantFull {
+				t.Errorf("%s: full update %v, want %v", label, delta.FullUpdate, wantFull)
+			}
+			checkState(label, *state)
+		}
+
+		// A has two peers, B none; each state is polled once (rid 0 restarts the response IDs: both get rid 1)
+		setPeer(hashA, "198.51.100.1", 6881, 100)
+		setPeer(hashA, "198.51.100.2", 6881, 200)
+		stateA, stateB := TorrentPeers{Hash: hashA}, TorrentPeers{Hash: hashB}
+		poll("A", &stateA, true)
+		poll("B", &stateB, true)
+		// a peer leaves A: a delta computed against the last response of the session (the one of B, without
+		// peers) would keep it in the merged state of A
+		removePeer(hashA, "198.51.100.1", 6881)
+		poll("A after B", &stateA, true)
+		poll("B after A", &stateB, true)
+		// the same torrent polled again: deltas
+		poll("B again", &stateB, false)
+		setPeer(hashA, "198.51.100.2", 6881, 300)
+		setPeer(hashA, "198.51.100.3", 51413, 50)
+		poll("A after B again", &stateA, true)
+		removePeer(hashA, "198.51.100.3", 51413)
+		setPeer(hashA, "198.51.100.4", 6881, 10)
+		poll("A again", &stateA, false)
+		poll("A unchanged", &stateA, false)
+		// a GetTorrentPeersDelta call or a failed poll comes in between: a full update
+		if _, err = c.GetTorrentPeersDelta(ctx, hashA, stateA.RID); err != nil {
+			t.Fatalf("GetTorrentPeersDelta: %v", err)
+		}
+		poll("A after GetTorrentPeersDelta", &stateA, true)
+		unknown := TorrentPeers{Hash: "cccccccccccccccccccccccccccccccccccccccc"}
+		if _, err = c.SyncTorrentPeers(ctx, &unknown); !isHTTPStatus(err, http.StatusNotFound) || unknown.RID != 0 || unknown.Peers != nil {
+			t.Errorf("SyncTorrentPeers of an unknown torrent: %v (state %+v)", err, unknown)
+		}
+		poll("A after a failed poll", &stateA, true)
+		poll("A steady", &stateA, false)
+
+		// concurrent polls of several torrents (one state each, -race): the polls are serialized, every merged state
+		// matches the server after each poll (a request sent while another one was in flight could get a delta
+		// computed against the response of another torrent)
+		hashes := []string{hashA, hashB, "dddddddddddddddddddddddddddddddddddddddd", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+		states := make([]TorrentPeers, len(hashes))
+		for i, hash := range hashes {
+			states[i].Hash = hash
+		}
+		for round := range 20 {
+			// between the rounds (no poll in flight) a peer of each torrent leaves and another one joins
+			session.lock.Lock()
+			for i, hash := range hashes {
+				session.torrents[hash] = map[string]map[string]any{}
+				for port := 7000 + round; port < 7002+round; port++ {
+					address, data := peer(fmt.Sprintf("198.51.100.%d", 10+i), port, float64(10*round+i))
+					session.torrents[hash][address] = data
+				}
+			}
+			session.lock.Unlock()
+			var wg sync.WaitGroup
+			for i := range states {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for poll := range 3 {
+						if _, err := c.SyncTorrentPeers(ctx, &states[i]); err != nil {
+							t.Errorf("concurrent SyncTorrentPeers: %v", err)
+							return
+						}
+						checkState(fmt.Sprintf("round %d, torrent %d, poll %d", round, i, poll), states[i])
+					}
+				}()
+			}
+			wg.Wait()
+			for i := range states {
+				checkState(fmt.Sprintf("round %d, torrent %d", round, i), states[i])
+			}
+		}
+	})
+
+	t.Run("http_client_not_modified", func(t *testing.T) {
+		endpoint, _ := url.Parse("http://127.0.0.1:1")
+		// http.DefaultClient (no jar): the Clients get their own jar, the default client is left untouched
+		first, err := New(endpoint, NoAuth(), WithHTTPClient(http.DefaultClient))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		second, err := New(endpoint, NoAuth(), WithHTTPClient(http.DefaultClient))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if http.DefaultClient.Jar != nil || http.DefaultClient.CheckRedirect != nil {
+			t.Error("New modified http.DefaultClient")
+		}
+		if first.client == http.DefaultClient || first.client.Jar == nil || second.client.Jar == nil || first.client.Jar == second.client.Jar {
+			t.Errorf("Clients on a client without jar: jars %v and %v", first.client.Jar, second.client.Jar)
+		}
+		// the other settings are kept
+		custom := &http.Client{Timeout: time.Minute, Transport: http.DefaultTransport}
+		copied, err := New(endpoint, NoAuth(), WithHTTPClient(custom))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if custom.Jar != nil || copied.client.Timeout != time.Minute || copied.client.Transport != http.DefaultTransport || copied.client.CheckRedirect == nil {
+			t.Errorf("copy of a custom client: %+v (original %+v)", copied.client, custom)
+		}
+		// a jar set by the caller is used as is: the Clients share it
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			t.Fatalf("cookiejar.New: %v", err)
+		}
+		withJar := &http.Client{Jar: jar}
+		third, err := New(endpoint, NoAuth(), WithHTTPClient(withJar))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		fourth, err := New(endpoint, NoAuth(), WithHTTPClient(withJar))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if third.client.Jar != jar || fourth.client.Jar != jar || withJar.CheckRedirect != nil {
+			t.Error("a jar set by the caller is not used as is, or the client was modified")
+		}
+		// the default HTTP client of New: one jar per Client
+		fifth, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		sixth, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if fifth.client.Jar == nil || fifth.client.Jar == sixth.client.Jar {
+			t.Error("default HTTP clients sharing a jar")
+		}
+	})
+
+	t.Run("redirects_refused", func(t *testing.T) {
+		// target: where the redirects lead. It must receive no login: the credentials are never sent there
+		var (
+			lock           sync.Mutex
+			targetRequests []string
+			frontLogins    int
+		)
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			targetRequests = append(targetRequests, r.Method+" "+r.URL.Path)
+			lock.Unlock()
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			if strings.HasSuffix(r.URL.Path, "/auth/login") {
+				w.WriteHeader(http.StatusUnauthorized) // e.g. a CSRF refusal: no rejection of the credentials
+				return
+			}
+			_, _ = io.WriteString(w, "v5.3.1")
+		}))
+		defer target.Close()
+		// an http → https style redirect of every request
+		redirectAll := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+r.URL.RequestURI(), http.StatusMovedPermanently)
+		}))
+		defer redirectAll.Close()
+		// a server whose session expired and whose login is redirected (307: the Go HTTP client would send the
+		// credentials again to the target)
+		redirectLogin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/auth/login") {
+				lock.Lock()
+				frontLogins++
+				lock.Unlock()
+				http.Redirect(w, r, target.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+				return
+			}
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "Forbidden")
+		}))
+		defer redirectLogin.Close()
+		ctx := context.Background()
+		newClient := func(front *httptest.Server, auth Auth, opts ...ClientOption) *Client {
+			t.Helper()
+			endpoint, _ := url.Parse(front.URL)
+			c, err := New(endpoint, auth, opts...)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			return c
+		}
+		followAll := WithHTTPClient(&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }})
+
+		// refused, with an error naming the target
+		if _, err := newClient(redirectAll, NoAuth()).GetApplicationVersion(ctx); err == nil ||
+			!strings.Contains(err.Error(), "redirect to "+target.URL+"/api/v2/app/version refused") {
+			t.Errorf("redirected request: %v", err)
+		}
+		// a CheckRedirect of the caller applies to the requests other than the logins
+		if version, err := newClient(redirectAll, NoAuth(), followAll).GetApplicationVersion(ctx); err != nil || version != "v5.3.1" {
+			t.Errorf("redirected request with a CheckRedirect following it: %q, %v", version, err)
+		}
+		// a redirected login: refused, not taken for a rejection of the credentials (the next request logs in
+		// again), and the target never gets the credentials
+		for _, opts := range [][]ClientOption{nil, {followAll}} {
+			lock.Lock()
+			frontLogins = 0
+			lock.Unlock()
+			c := newClient(redirectLogin, PasswordAuth("admin", "secret"), opts...)
+			for range 2 {
+				if _, err := c.GetApplicationVersion(ctx); err == nil || !strings.Contains(err.Error(), "auto login failed") ||
+					!strings.Contains(err.Error(), "redirect to "+target.URL+"/api/v2/auth/login refused") || isHTTPStatus(err, http.StatusUnauthorized) {
+					t.Errorf("redirected login (%d options): %v", len(opts), err)
+				}
+			}
+			if err := c.Login(ctx); err == nil || isHTTPStatus(err, http.StatusUnauthorized) {
+				t.Errorf("redirected explicit Login (%d options): %v", len(opts), err)
+			}
+			lock.Lock()
+			if frontLogins != 3 {
+				t.Errorf("redirected login (%d options): %d login requests, want 3 (no recorded rejection)", len(opts), frontLogins)
+			}
+			lock.Unlock()
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if !slices.Equal(targetRequests, []string{"GET /api/v2/app/version"}) {
+			t.Errorf("requests received by the redirect target: %v, want only the one the caller CheckRedirect followed", targetRequests)
+		}
+	})
+
+	t.Run("proxy_error_pages", func(t *testing.T) {
+		// a reverse proxy replacing the error pages of the server by web pages (nginx error_page, a WAF)
+		var (
+			lock          sync.Mutex
+			logins        int
+			savePathCalls int
+			sessions      = map[string]bool{}
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			errorPage := func() {
+				w.Header().Set(contentTypeHeader, "text/html")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "<html><body><h1>403 Forbidden</h1></body></html>")
+			}
+			if strings.HasSuffix(r.URL.Path, "/auth/login") {
+				logins++
+				sid := fmt.Sprintf("sid%d", logins)
+				sessions[sid] = true
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: sid, Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+				return
+			}
+			if cookie, err := r.Cookie("SID"); err != nil || !sessions[cookie.Value] {
+				errorPage() // the "Forbidden" of a missing session, replaced
+				return
+			}
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/torrents/setSavePath"):
+				savePathCalls++
+				errorPage() // the "Cannot write to directory" of the server, replaced
+			case strings.HasSuffix(r.URL.Path, "/torrents/setDownloadPath"):
+				// the AccessDenied 403 of the server, not replaced
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "Cannot write to directory")
+			default:
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "v5.3.1")
+			}
+		}))
+		defer server.Close()
+		serverURL, _ := url.Parse(server.URL)
+		c, err := New(serverURL, PasswordAuth("admin", "secret"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		loginCount := func() int {
+			lock.Lock()
+			defer lock.Unlock()
+			return logins
+		}
+		// a 403 web page: taken for a missing session, the client logs in and retries
+		if version, err := c.GetApplicationVersion(ctx); err != nil || version != "v5.3.1" || loginCount() != 1 {
+			t.Errorf("first request: %q, %v (%d logins)", version, err, loginCount())
+		}
+		lock.Lock()
+		clear(sessions)
+		lock.Unlock()
+		if version, err := c.GetApplicationVersion(ctx); err != nil || version != "v5.3.1" || loginCount() != 2 {
+			t.Errorf("request on an expired session: %q, %v (%d logins)", version, err, loginCount())
+		}
+		// a replaced AccessDenied: one login and one replay, then the 403 is returned
+		var denied HTTPError
+		err = c.SetTorrentSavePath(ctx, []string{"0123456789abcdef0123456789abcdef01234567"}, "/")
+		if !errors.As(err, &denied) || denied.StatusCode != http.StatusForbidden || !strings.Contains(denied.Message, "<h1>403 Forbidden</h1>") {
+			t.Errorf("replaced AccessDenied: %v", err)
+		}
+		lock.Lock()
+		if logins != 3 || savePathCalls != 2 {
+			t.Errorf("replaced AccessDenied: %d logins (want 3) and %d setSavePath requests (want 2)", logins, savePathCalls)
+		}
+		lock.Unlock()
+		// the text/plain AccessDenied of the server: no login, no replay
+		err = c.SetTorrentDownloadPath(ctx, []string{"0123456789abcdef0123456789abcdef01234567"}, "/")
+		if !errors.As(err, &denied) || denied.StatusCode != http.StatusForbidden || denied.Message != "Cannot write to directory" || loginCount() != 3 {
+			t.Errorf("AccessDenied: %v (%d logins, want 3)", err, loginCount())
+		}
+	})
+
+	t.Run("web_page_answers", func(t *testing.T) {
+		// an SSO portal (or the WebUI of a wrong path) answering every request with a 200 web page
+		var (
+			lock sync.Mutex
+			page = "<html><body>Sign in</body></html>"
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			body := page
+			lock.Unlock()
+			w.Header().Set(contentTypeHeader, "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, body)
+		}))
+		defer server.Close()
+		serverURL, _ := url.Parse(server.URL)
+		c, err := New(serverURL, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		isWebPageError := func(err error) bool {
+			var internal InternalError
+			return err != nil && !errors.As(err, &internal) && strings.Contains(err.Error(), "web page")
+		}
+		// the calls without output used to succeed
+		if err = c.StopTorrents(ctx, []string{AllTorrents}); !isWebPageError(err) {
+			t.Errorf("StopTorrents: %v", err)
+		}
+		if err = c.DeleteTorrents(ctx, []string{"0123456789abcdef0123456789abcdef01234567"}, true); !isWebPageError(err) {
+			t.Errorf("DeleteTorrents: %v", err)
+		}
+		if err = c.CreateTags(ctx, []string{"tag"}); !isWebPageError(err) {
+			t.Errorf("CreateTags: %v", err)
+		}
+		// typed, text and raw outputs
+		if _, err = c.GetTags(ctx); !isWebPageError(err) {
+			t.Errorf("GetTags: %v", err)
+		}
+		if _, err = c.GetApplicationVersion(ctx); !isWebPageError(err) {
+			t.Errorf("GetApplicationVersion: %v", err)
+		}
+		if _, err = c.ExportTorrent(ctx, "0123456789abcdef0123456789abcdef01234567"); !isWebPageError(err) {
+			t.Errorf("ExportTorrent: %v", err)
+		}
+		// a streamed download is handed over whatever its type (the file of a torrent can be a web page)
+		content, err := c.DownloadTorrentFile(ctx, "0123456789abcdef0123456789abcdef01234567", 0)
+		if err != nil {
+			t.Fatalf("DownloadTorrentFile: %v", err)
+		}
+		data, err := io.ReadAll(content)
+		if closeErr := content.Close(); err != nil || closeErr != nil || string(data) != page {
+			t.Errorf("streamed web page: %q (%v, %v)", data, err, closeErr)
+		}
+		// an empty body is not refused by a call without output
+		lock.Lock()
+		page = ""
+		lock.Unlock()
+		if err = c.StopTorrents(ctx, []string{AllTorrents}); err != nil {
+			t.Errorf("StopTorrents (empty web page): %v", err)
+		}
+	})
+
+	t.Run("connection_reuse", func(t *testing.T) {
+		// bodies left unread (the end of a chunked body after json.Decoder, a body without output, the end of a
+		// long error) are read before closing: the connection is reused (Go 1.24 drops it otherwise)
+		var connections atomic.Int64
+		tags := `[` + strings.TrimSuffix(strings.Repeat(`"0123456789abcdef",`, 500), ",") + `]`
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// chunked: written in two flushed parts
+			chunked := func(contentType string, status int, body string, gzipped bool) {
+				w.Header().Set(contentTypeHeader, contentType)
+				var output io.Writer = w
+				var compressor *gzip.Writer
+				if gzipped {
+					w.Header().Set("Content-Encoding", "gzip")
+					compressor = gzip.NewWriter(w)
+					output = compressor
+				}
+				w.WriteHeader(status)
+				_, _ = io.WriteString(output, body[:len(body)/2])
+				if compressor != nil {
+					_ = compressor.Flush()
+				}
+				w.(http.Flusher).Flush()
+				_, _ = io.WriteString(output, body[len(body)/2:])
+				if compressor != nil {
+					_ = compressor.Close()
+				}
+			}
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/torrents/tags"):
+				chunked(contentTypeHeaderJSON, http.StatusOK, tags, false)
+			case strings.HasSuffix(r.URL.Path, "/torrents/categories"):
+				chunked(contentTypeHeaderJSON, http.StatusOK, `{"c":{"name":"c","savePath":"/c"}}`+"\n", true)
+			case strings.HasSuffix(r.URL.Path, "/torrents/createTags"):
+				chunked(contentTypeHeaderTextPlainUTF8, http.StatusOK, "Ok.", false)
+			case strings.HasSuffix(r.URL.Path, "/torrents/rename"):
+				chunked(contentTypeHeaderTextPlainUTF8, http.StatusConflict, strings.Repeat("x", httpErrorMessageMaxSize+1000), false)
+			default:
+				chunked(contentTypeHeaderTextPlainUTF8, http.StatusOK, "v5.3.1", false)
+			}
+		}))
+		server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				connections.Add(1)
+			}
+		}
+		server.Start()
+		defer server.Close()
+		serverURL, _ := url.Parse(server.URL)
+		c, err := New(serverURL, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		for range 10 {
+			if list, err := c.GetTags(ctx); err != nil || len(list) != 500 {
+				t.Fatalf("GetTags: %d tags, %v", len(list), err)
+			}
+			if categories, err := c.GetCategories(ctx); err != nil || categories["c"].SavePath != "/c" {
+				t.Fatalf("GetCategories (gzip): %v, %v", categories, err)
+			}
+			if err = c.CreateTags(ctx, []string{"tag"}); err != nil {
+				t.Fatalf("CreateTags: %v", err)
+			}
+			if err = c.RenameTorrent(ctx, "0123456789abcdef0123456789abcdef01234567", "name"); !isHTTPStatus(err, http.StatusConflict) {
+				t.Fatalf("RenameTorrent: %v", err)
+			}
+			if _, err = c.GetApplicationVersion(ctx); err != nil {
+				t.Fatalf("GetApplicationVersion: %v", err)
+			}
+		}
+		if count := connections.Load(); count != 1 {
+			t.Errorf("%d connections for 50 sequential requests, want 1", count)
+		}
+	})
+
+	t.Run("names_with_list_separators", func(t *testing.T) {
+		var requests atomic.Int64
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+		}))
+		defer server.Close()
+		serverURL, _ := url.Parse(server.URL)
+		c, err := New(serverURL, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		hashes := []string{"0123456789abcdef0123456789abcdef01234567"}
+		magnet, _ := url.Parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+		for name, call := range map[string]func() error{
+			// a category with a line break could never be deleted (removeCategories splits on "\n")
+			"CreateCategory (\\n)": func() error { return c.CreateCategory(ctx, "a\nb", nil) },
+			"CreateCategory (\\r)": func() error { return c.CreateCategory(ctx, "a\rb", nil) },
+			"EditCategory":         func() error { return c.EditCategory(ctx, "a\nb", &CategoryOptions{SavePath: String("/a")}) },
+			"DeleteCategories":     func() error { return c.DeleteCategories(ctx, []string{"a", "b\nc"}) },
+			// the server splits the tag lists on "," (a tag can not contain it)
+			"CreateTags":        func() error { return c.CreateTags(ctx, []string{"a", "b,c"}) },
+			"DeleteTags":        func() error { return c.DeleteTags(ctx, []string{"a", "b,c"}) },
+			"AddTorrentTags":    func() error { return c.AddTorrentTags(ctx, hashes, []string{"a", "b,c"}) },
+			"RemoveTorrentTags": func() error { return c.RemoveTorrentTags(ctx, hashes, []string{"a", "b,c"}) },
+			"SetTorrentTags":    func() error { return c.SetTorrentTags(ctx, hashes, []string{"a", "b,c"}) },
+			"AddNewTorrents": func() error {
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnet}, &AddNewTorrentsOptions{Tags: []string{"a", "b,c"}})
+				return err
+			},
+		} {
+			if err := call(); err == nil {
+				t.Errorf("%s: expected an error", name)
+			}
+		}
+		if count := requests.Load(); count != 0 {
+			t.Errorf("%d requests sent with names containing a list separator, want none", count)
+		}
+		// a carriage return does not split the list of removeCategories
+		if err = c.DeleteCategories(ctx, []string{"a\rb"}); err != nil || requests.Load() != 1 {
+			t.Errorf("DeleteCategories with a carriage return: %v (%d requests)", err, requests.Load())
+		}
+	})
+
+	t.Run("endpoint_query", func(t *testing.T) {
+		// the query of the endpoint (e.g. a token of a reverse proxy) is kept on every request, before the
+		// parameters sent in the query
+		var (
+			lock     sync.Mutex
+			requests []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			form := ""
+			if r.Header.Get(contentTypeHeader) == contentTypeHeaderFormURL {
+				data, _ := io.ReadAll(r.Body)
+				form = string(data)
+			}
+			lock.Lock()
+			requests = append(requests, r.Method+" "+r.URL.Path+"?"+r.URL.RawQuery+" "+form)
+			lock.Unlock()
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/auth/login"):
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "s", Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+			case strings.HasSuffix(r.URL.Path, "/sync/maindata"):
+				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+				_, _ = io.WriteString(w, `{"rid":1,"full_update":true}`)
+			default:
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+			}
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL + "/qbt/?token=a%2Bb")
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		magnet, _ := url.Parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+		if err = c.Login(ctx); err != nil {
+			t.Fatalf("Login: %v", err)
+		}
+		if _, err = c.GetApplicationVersion(ctx); err != nil {
+			t.Fatalf("GetApplicationVersion: %v", err)
+		}
+		if _, err = c.GetMainDataDelta(ctx, 0); err != nil {
+			t.Fatalf("GetMainDataDelta: %v", err)
+		}
+		if err = c.CreateTags(ctx, []string{"t"}); err != nil {
+			t.Fatalf("CreateTags: %v", err)
+		}
+		if _, err = c.AddNewTorrents(ctx, nil, []*url.URL{magnet}, nil); err != nil {
+			t.Fatalf("AddNewTorrents: %v", err)
+		}
+		want := []string{
+			"POST /qbt/api/v2/auth/login?token=a%2Bb password=pa55&username=admin",
+			"GET /qbt/api/v2/app/version?token=a%2Bb ",
+			"GET /qbt/api/v2/sync/maindata?token=a%2Bb&rid=0 ",
+			"POST /qbt/api/v2/torrents/createTags?token=a%2Bb tags=t",
+			"POST /qbt/api/v2/torrents/add?token=a%2Bb ",
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if !slices.Equal(requests, want) {
+			t.Errorf("requests:\n got %q\nwant %q", requests, want)
+		}
+	})
+}
+
+// fakePeersSession emulates the sync/torrentPeers state the server keeps per session, whatever the torrent
+// (synccontroller.cpp generateSyncData, qBittorrent 5.0 to 5.3): the last response and the last accepted one.
+type fakePeersSession struct {
+	lock         sync.Mutex
+	torrents     map[string]map[string]map[string]any // the peers (by address) of each torrent: the server truth
+	last         map[string]any                       // data of the last response, with its "rid"
+	lastAccepted map[string]any
+}
+
+func (fps *fakePeersSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	fps.lock.Lock()
+	defer fps.lock.Unlock()
+	torrentPeers, found := fps.torrents[r.FormValue("hash")]
+	if !found {
+		w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, "Not Found")
+		return
+	}
+	peers := make(map[string]map[string]any, len(torrentPeers))
+	for address, peer := range torrentPeers {
+		peers[address] = maps.Clone(peer)
+	}
+	accepted, _ := strconv.Atoi(r.FormValue("rid"))
+	lastID := 0
+	if accepted > 0 {
+		lastID, _ = fps.last["rid"].(int)
+	}
+	fullUpdate := true
+	if lastID > 0 {
+		if lastID == accepted {
+			fps.lastAccepted = fps.last
+		}
+		if acceptedID, _ := fps.lastAccepted["rid"].(int); acceptedID == accepted {
+			fullUpdate = false
+		}
+	}
+	response := map[string]any{}
+	if fullUpdate {
+		fps.lastAccepted = nil
+		response["full_update"] = true
+		response["show_flags"] = false
+		response["peers"] = peers
+	} else {
+		// processHash: compared with an empty list, the whole new list is sent (and nothing is removed)
+		previous, _ := fps.lastAccepted["peers"].(map[string]map[string]any)
+		changed := map[string]any{}
+		var removed []string
+		for address, peer := range peers {
+			before, known := previous[address]
+			if !known {
+				changed[address] = peer
+				continue
+			}
+			difference := map[string]any{}
+			for key, value := range peer {
+				if before[key] != value {
+					difference[key] = value
+				}
+			}
+			if len(difference) > 0 {
+				changed[address] = difference
+			}
+		}
+		for address := range previous {
+			if _, still := peers[address]; !still {
+				removed = append(removed, address)
+			}
+		}
+		if len(changed) > 0 {
+			response["peers"] = changed
+		}
+		if len(removed) > 0 {
+			response["peers_removed"] = removed
+		}
+	}
+	id := lastID%1000000 + 1
+	fps.last = map[string]any{"rid": id, "show_flags": false, "peers": peers}
+	response["rid"] = id
+	w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+	_ = json.NewEncoder(w).Encode(response)
 }
 
 // headerTransport sets the request header named header to the string value of the request context under the

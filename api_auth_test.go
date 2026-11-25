@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"net/netip"
 	"net/url"
 	"os"
@@ -211,7 +213,7 @@ func TestAuthenticationDomain(t *testing.T) {
 		}
 	})
 
-	// ── IPv6 literal endpoint (password auth: the login Origin keeps the brackets) ──
+	// ── IPv6 literal endpoint (password auth: the login carries no Origin, the Host header has the brackets) ──
 	t.Run("password_ipv6_endpoint", func(t *testing.T) {
 		if user == "" || pass == "" {
 			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
@@ -258,6 +260,36 @@ func TestAuthenticationDomain(t *testing.T) {
 		}
 		if err = client.Logout(ctx); err != nil {
 			t.Fatalf("Logout on %s: %v", ipv6, err)
+		}
+	})
+
+	// ── behind a reverse proxy rewriting the Host header ────
+	// (nginx proxy_set_header Host $proxy_host): the server receives the Host of its own address, which an
+	// Origin header naming the proxy would not match (CSRF protection: 401 to valid credentials). The login
+	// carries no Origin, accepted by every v5 server.
+	t.Run("password_host_rewriting_proxy", func(t *testing.T) {
+		if user == "" || pass == "" {
+			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
+		}
+		backend, err := url.Parse(os.Getenv("QBT_ADDR"))
+		if err != nil {
+			t.Fatalf("parsing QBT_ADDR: %v", err)
+		}
+		proxy := httptest.NewServer(&httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(backend) // the outgoing Host header is the one of the backend
+		}})
+		defer proxy.Close()
+		endpoint, _ := url.Parse(proxy.URL)
+		client, err := New(endpoint, PasswordAuth(user, pass))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err = client.Login(ctx); err != nil {
+			t.Fatalf("Login through a proxy rewriting the Host header: %v", err)
+		}
+		exerciseClient(t, ctx, client, "qbtapi-auth-proxy")
+		if err = client.Logout(ctx); err != nil {
+			t.Fatalf("Logout through the proxy: %v", err)
 		}
 	})
 

@@ -229,7 +229,7 @@ for range time.Tick(2 * time.Second) {
 }
 ```
 
-The peers of a torrent work the same way with `qbtapi.TorrentPeers` (set its `Hash`) and `SyncTorrentPeers`.
+The peers of a torrent work the same way with `qbtapi.TorrentPeers` (set its `Hash`) and `SyncTorrentPeers`. The server keeps a single sync state per session: use one `MainData` per client, and one `TorrentPeers` per torrent (polling several torrents costs a full update at each switch from one to another).
 
 ## Client options
 
@@ -247,12 +247,14 @@ if err != nil {
 fmt.Println(client)
 ```
 
+The client uses a copy of your `http.Client` (never modified), with its own cookie jar unless yours has one, and refuses the redirects unless yours sets `CheckRedirect` (a login is never redirected): use the URL the server redirects to as the endpoint. A `Timeout` also cuts the streamed downloads (`DownloadTorrentFile`): bound those calls with their context instead.
+
 ## Error handling
 
 The library returns wrapped errors. You can match two specific error types with `errors.As()`, and one sentinel with `errors.Is()`:
 
 - `qbtapi.HTTPError` — unexpected HTTP status code. `StatusCode` holds the code and `Message` the (trimmed) body returned by the server, which often explains the failure (e.g. `409 Conflict: Incorrect torrent name`).
-- `qbtapi.InternalError(string)` — states that should never happen (unsupported content type, invalid output pointer kind, etc.).
+- `qbtapi.InternalError(string)` — states that should never happen, i.e. a library bug (e.g. an invalid output pointer kind). An answer that does not come from the qBittorrent API (a web page of a reverse proxy or an SSO portal, an unexpected content type) is a plain error.
 - `qbtapi.ErrNoLoginSession` — `Login` or `Logout` called with an authentication mode that has no login session (see [Authentication](#authentication)).
 
 ```go

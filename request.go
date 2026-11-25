@@ -16,7 +16,6 @@ import (
 
 const (
 	apiPrefix                      = "api/v2"
-	originHeader                   = "Origin"
 	authorizationHeader            = "Authorization"
 	bearerAuthPrefix               = "Bearer "
 	userAgentHeader                = "User-Agent"
@@ -26,12 +25,14 @@ const (
 	contentTypeHeaderTextPlain     = "text/plain"
 	contentTypeHeaderTextPlainUTF8 = "text/plain; charset=UTF-8"
 	contentTypeHeaderJSON          = "application/json"
+	contentTypeHeaderHTML          = "text/html"
 	expectedSuccessResponse        = "Ok."
 	httpErrorMessageMaxSize        = 4096 // bytes of an error response body kept as HTTPError message
+	bodyDrainMaxSize               = 4096 // bytes of a response body left unread that are read before closing it
 )
 
 func (c *Client) requestBuild(ctx context.Context, method, APIName, APIMethodName string, parameters map[string]string, body io.Reader) (request *http.Request, err error) {
-	// build URL
+	// build URL (its query, the one of the endpoint, is kept: the parameters sent in the query follow it)
 	requestURL := *c.url
 	requestURL.Path = path.Join(requestURL.Path, apiPrefix, APIName, APIMethodName)
 	// prepare query parameters
@@ -54,14 +55,14 @@ func (c *Client) requestBuild(ctx context.Context, method, APIName, APIMethodNam
 				err = errors.New("cannot build request: body is not nil for GET request")
 				return
 			}
-			requestURL.RawQuery = encodedParameters
+			requestURL.RawQuery = joinQuery(requestURL.RawQuery, encodedParameters)
 		case "POST":
 			if body == nil {
 				// body is nil, pushing urlencoded parameters as body
 				body = strings.NewReader(encodedParameters)
 			} else {
 				// we already have a body to send, set the parameters as query
-				requestURL.RawQuery = encodedParameters
+				requestURL.RawQuery = joinQuery(requestURL.RawQuery, encodedParameters)
 			}
 		default:
 			err = fmt.Errorf("cannot build request: unsupported method %s", method)
@@ -99,10 +100,10 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 	}
 	// a *io.ReadCloser output takes the body over (streamed download): the caller closes it
 	stream, isStream := output.(*io.ReadCloser)
-	bodyHandedOver := false
+	bodyOpen := true
 	defer func() {
-		if !bodyHandedOver {
-			response.Body.Close()
+		if bodyOpen {
+			drainAndClose(response.Body)
 		}
 	}()
 	switch response.StatusCode {
@@ -118,12 +119,13 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 		// only a missing (or expired) session is fixed by a login: any other 403 (e.g. "Cannot write to
 		// directory", a banned IP) is returned as is, without opening a session nor replaying the request
 		forbidden := newHTTPError(response)
-		if !autoLogin || !forbidden.isMissingSession() {
+		if !autoLogin || !isMissingSessionResponse(response, forbidden) {
 			err = forbidden
 			return
 		}
 		// try to login (unless another goroutine did it since this request was sent)
-		response.Body.Close() // don't leave it hanging, early close
+		drainAndClose(response.Body) // don't leave it hanging, early close
+		bodyOpen = false
 		if err = c.renewLogin(request.Context(), loginsBefore); err != nil {
 			err = fmt.Errorf("auto login failed: %w", err)
 			return
@@ -143,10 +145,31 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 	// handle body
 	if isStream {
 		*stream = response.Body
-		bodyHandedOver = true
+		bodyOpen = false // handed over
 		return
 	}
 	return c.requestExtract(response, output)
+}
+
+// drainAndClose closes a response body after reading what is left of it (up to bodyDrainMaxSize bytes): the Go
+// HTTP client of older Go versions (go.mod allows Go 1.24) closes the connection of a body closed before its
+// end instead of reusing it, e.g. the end of a chunked body after json.Decoder, or a body nobody reads.
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, bodyDrainMaxSize))
+	_ = body.Close()
+}
+
+// joinQuery returns the query of a request: the one of the endpoint followed by the encoded parameters.
+func joinQuery(endpointQuery, encodedParameters string) (query string) {
+	switch {
+	case endpointQuery == "":
+		query = encodedParameters
+	case encodedParameters == "":
+		query = endpointQuery
+	default:
+		query = endpointQuery + "&" + encodedParameters
+	}
+	return
 }
 
 // requestSend sends one attempt of a request: a clone carrying the credentials of the auth mode (the
@@ -163,6 +186,16 @@ func (c *Client) requestSend(request *http.Request) (response *http.Response, er
 }
 
 func (c *Client) requestExtract(response *http.Response, output any) (err error) {
+	// Given the response body media type (parameters such as the charset ignored: the server sends UTF-8)
+	mediaType, _, mediaTypeErr := mime.ParseMediaType(response.Header.Get(contentTypeHeader))
+	// A web page is never an answer of the API (only the streamed downloads, not extracted, can be one): a
+	// reverse proxy login page, an SSO portal or the WebUI of a wrong path would make the call succeed silently
+	if mediaTypeErr == nil && mediaType == contentTypeHeaderHTML {
+		if read, _ := io.CopyN(io.Discard, response.Body, 1); read > 0 {
+			err = foreignResponseError(response)
+			return
+		}
+	}
 	// Pre checks
 	if output == nil {
 		// caller does not care about body
@@ -179,11 +212,9 @@ func (c *Client) requestExtract(response *http.Response, output any) (err error)
 		}
 		return
 	}
-	// Given the response body media type (parameters such as the charset ignored: the server sends UTF-8)
-	mediaType, _, err := mime.ParseMediaType(response.Header.Get(contentTypeHeader))
-	if err != nil {
-		return InternalError(fmt.Sprintf("%s value '%s' can not be parsed: %v",
-			contentTypeHeader, response.Header.Get(contentTypeHeader), err))
+	if mediaTypeErr != nil {
+		err = foreignResponseError(response)
+		return
 	}
 	switch mediaType {
 	// text-plain
@@ -207,9 +238,26 @@ func (c *Client) requestExtract(response *http.Response, output any) (err error)
 			return
 		}
 	default:
-		return InternalError(fmt.Sprintf("%s value '%s' is not supported",
-			contentTypeHeader, response.Header.Get(contentTypeHeader)))
+		err = foreignResponseError(response)
 	}
+	return
+}
+
+// foreignResponseError is the error of a successful response that is not an answer of the qBittorrent API (the
+// server answers text/plain or application/json): it comes from something in between, not from a library bug.
+func foreignResponseError(response *http.Response) (err error) {
+	contentType := response.Header.Get(contentTypeHeader)
+	request := "the request"
+	if response.Request != nil {
+		request = response.Request.URL.Path // not the whole URL: its query may carry a token
+	}
+	if mediaType, _, parseErr := mime.ParseMediaType(contentType); parseErr == nil && mediaType == contentTypeHeaderHTML {
+		err = fmt.Errorf("the answer to %s is a web page (%s %q), not a qBittorrent API response: the endpoint likely points to a reverse proxy login page, an SSO portal or a wrong path",
+			request, contentTypeHeader, contentType)
+		return
+	}
+	err = fmt.Errorf("the answer to %s has an unexpected %s %q, not a qBittorrent API response: check the endpoint (reverse proxy, path)",
+		request, contentTypeHeader, contentType)
 	return
 }
 
@@ -236,6 +284,19 @@ func newHTTPError(response *http.Response) (he HTTPError) {
 // message: an AccessDenied API error (e.g. "Cannot write to directory") or a banned client IP.
 func (he HTTPError) isMissingSession() bool {
 	return he.StatusCode == http.StatusForbidden && he.Message == http.StatusText(http.StatusForbidden)
+}
+
+// isMissingSessionResponse reports whether a 403 response (forbidden, its HTTPError) is fixed by a login: the
+// bare "Forbidden" of a missing session (HTTPError.isMissingSession), or a body that does not come from
+// qBittorrent, which sends every error as text/plain: a reverse proxy replacing the error pages (nginx
+// error_page, a WAF) hides the server message. The other text/plain 403 (an AccessDenied API error such as
+// "Cannot write to directory", a banned client IP) are not.
+func isMissingSessionResponse(response *http.Response, forbidden HTTPError) bool {
+	if forbidden.isMissingSession() {
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get(contentTypeHeader))
+	return err != nil || mediaType != contentTypeHeaderTextPlain
 }
 
 // Error returns the status code, its text and the server message (e.g. "409 Conflict: Incorrect torrent name").

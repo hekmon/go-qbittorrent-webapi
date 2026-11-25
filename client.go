@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,11 @@ const (
 // auth is required: build it with PasswordAuth, APIKeyAuth, BasicAuth or NoAuth.
 // Use opts to customize the client behavior, e.g. WithHTTPClient or WithUserAgent.
 // New sends no request: the first request authenticates (PasswordAuth logs in then).
+//
+// apiEndpoint is the URL the WebUI is served at (e.g. http://127.0.0.1:8080, or https://example.com/qbittorrent
+// behind a reverse proxy): the API paths are appended to its path, and its query string, if any (e.g. a token a
+// proxy requires), is sent with every request, before the API parameters. The client refuses the redirects
+// (see WithHTTPClient): a redirected POST loses its form, use the URL the server redirects to as apiEndpoint.
 func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err error) {
 	// handle url
 	if apiEndpoint == nil {
@@ -69,14 +75,36 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 		err = errors.New("the HTTP client can't be nil (WithHTTPClient)")
 		return
 	}
-	// create the cookie jar if needed
-	if c.client.Jar == nil {
-		if c.client.Jar, err = cookiejar.New(&cookiejar.Options{
+	// work on a shallow copy: the HTTP client of WithHTTPClient is never modified (e.g. http.DefaultClient)
+	httpClient := *c.client
+	if httpClient.Jar == nil {
+		if httpClient.Jar, err = cookiejar.New(&cookiejar.Options{
 			PublicSuffixList: publicsuffix.List,
 		}); err != nil {
+			c = nil
 			err = fmt.Errorf("creating cookie jar failed: %w", err)
 			return
 		}
+	}
+	httpClient.CheckRedirect = redirectPolicy(httpClient.CheckRedirect)
+	c.client = &httpClient
+	return
+}
+
+// redirectPolicy returns the CheckRedirect of the HTTP client of a Client: the redirects are refused, unless the
+// client given to WithHTTPClient has its own policy (userPolicy), which then applies to every request but the
+// logins. A login is never redirected: the Go HTTP client turns a redirected POST into a GET without its form
+// (a 301 or 302 answered by an http → https proxy) or sends the credentials again to the redirect target (307,
+// 308), and a refusal of that other request must not be taken for a rejection of the credentials.
+func redirectPolicy(userPolicy func(*http.Request, []*http.Request) error) (policy func(*http.Request, []*http.Request) error) {
+	loginPath := "/" + path.Join(apiPrefix, authenticationAPIName, "login")
+	policy = func(req *http.Request, via []*http.Request) error {
+		if userPolicy != nil && !strings.HasSuffix(via[0].URL.Path, loginPath) {
+			return userPolicy(req, via)
+		}
+		// the target without its query (it may carry a token)
+		target := url.URL{Scheme: req.URL.Scheme, Host: req.URL.Host, Path: req.URL.Path}
+		return fmt.Errorf("redirect to %s refused (use the URL the server redirects to as the API endpoint)", target.String())
 	}
 	return
 }
@@ -85,7 +113,15 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 type ClientOption func(*Client)
 
 // WithHTTPClient replaces the default HTTP client with a custom one (New returns an error for a nil one).
-// If the provided client does not have a cookie jar, one will be created automatically.
+// New keeps a shallow copy of httpClient (it is never modified, its later changes are not seen) and adapts it:
+//   - Cookie jar: when httpClient has none, the copy gets its own. A jar set on httpClient is used as is: the
+//     Clients sharing a jar share their server sessions (and with them the sync states of SyncMainData and
+//     SyncTorrentPeers, see their documentation).
+//   - Redirects: when httpClient has no CheckRedirect, the redirects are refused with an error naming the target.
+//     Its own CheckRedirect applies to every request but the logins, which are never redirected.
+//   - Timeout: an http.Client Timeout also bounds the reading of the body, which the streamed downloads
+//     (DownloadTorrentFile, DownloadTorrentFileByPath) leave to the caller: a download lasting longer is cut.
+//     Prefer bounding each call with its context.
 func WithHTTPClient(httpClient *http.Client) ClientOption {
 	return func(c *Client) {
 		c.client = httpClient
@@ -122,6 +158,12 @@ type Client struct {
 	// loginRejection (guarded by loginLock) is the error of the last login whose credentials the server
 	// rejected, nil once a login succeeds: while it is set, the automatic logins return it without a request
 	loginRejection error
+	// sync/torrentPeers: the server keeps a single peers sync state per session, whatever the torrent. peersLock
+	// serializes the requests; peersHash (guarded by it) is the torrent of the last one, when it was a successful
+	// SyncTorrentPeers ("" otherwise: none yet, failed, or a GetTorrentPeersDelta call): SyncTorrentPeers asks
+	// for a full update unless its torrent is peersHash
+	peersLock sync.Mutex
+	peersHash string
 }
 
 // String describes the client without revealing any secret.
@@ -172,7 +214,8 @@ type Auth struct {
 // PasswordAuth authenticates with a cookie session opened by auth/login (every qBittorrent v5 version).
 // The client logs in automatically on the first request and again whenever the server answers the 403 of a
 // missing or expired session (body "Forbidden"), then retries the request once. The other 403 of the server
-// (e.g. "Cannot write to directory") are returned as HTTPError without any login.
+// (e.g. "Cannot write to directory") are returned as HTTPError without any login. A 403 whose body does not come
+// from qBittorrent (not text/plain: a reverse proxy replacing the error pages) is taken for a missing session.
 //
 // Concurrent requests hitting the 403 trigger a single login and share its outcome. Once the server rejected
 // the credentials (a 401 HTTPError, or the "Fails." answer of qBittorrent ≤ 5.1), the automatic logins stop:
@@ -187,8 +230,9 @@ func PasswordAuth(user, password string) Auth {
 // APIKeyAuth authenticates every request with the WebUI API key (`Authorization: Bearer <key>`, qBittorrent ≥ 5.2).
 // There is no cookie login: a wrong or deleted key makes every request fail with a 403 HTTPError, and older
 // servers (which ignore the header) answer 403 too. The key is the one shown in the WebUI options or returned
-// by RotateAPIKey. The server keeps one session per key: clients sharing a key share the sync state of
-// SyncMainData / SyncTorrentPeers (interleaved polls get full updates).
+// by RotateAPIKey. The server keeps one session per key: the Clients sharing a key share its sync states, so
+// poll SyncMainData and SyncTorrentPeers from one of them only (the merged states of the others can miss
+// changes, see SyncMainData and SyncTorrentPeers).
 func APIKeyAuth(key string) Auth {
 	return Auth{mode: authModeAPIKey, apiKey: key}
 }

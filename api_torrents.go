@@ -32,6 +32,8 @@ const (
 	torrentsAPIName   = "torrents"
 	tagListSeparator  = ","
 	hashListSeparator = "|"
+	// categories of removeCategories (`categories`)
+	categoryListSeparator = "\n"
 	// tracker URLs of removeTrackers and reannounce (`urls`)
 	trackerURLListSeparator = "|"
 	// tracker URLs of addTrackers (`urls`): one tracker per line, each blank line moves to the next tier
@@ -900,7 +902,7 @@ type AddNewTorrentsOptions struct {
 	DownloadPath             *string           // Folder used while the torrent is incomplete (`downloadPath`)
 	UseDownloadPath          *bool             // Whether DownloadPath (or the default incomplete folder) should be used (`useDownloadPath`)
 	Category                 *string           // Category for the torrent
-	Tags                     []string          // Tags for the torrent
+	Tags                     []string          // Tags for the torrent (a tag containing "," is refused: the server splits the list on it)
 	SkipChecking             *bool             // Skip hash checking (sent as both `skip_checking`, read by qBittorrent < 5.3, and `seedMode`, read by qBittorrent ≥ 5.3)
 	Stopped                  *bool             // Add torrents in the stopped state (`stopped`)
 	AddToTopOfQueue          *bool             // Add torrents at the top of the queue (`addToTopOfQueue`)
@@ -2155,6 +2157,12 @@ func (c *Client) categoryRequest(ctx context.Context, methodName, name string, o
 		err = fmt.Errorf("category name cannot be empty")
 		return
 	}
+	// the server accepts them, but splits the list of removeCategories on "\n": such a category could never
+	// be deleted
+	if strings.ContainsAny(name, "\r\n") {
+		err = fmt.Errorf("category name %q cannot contain a line break", name)
+		return
+	}
 	params := map[string]string{}
 	if options != nil {
 		if err = options.validate(); err != nil {
@@ -2175,7 +2183,8 @@ func (c *Client) categoryRequest(ctx context.Context, methodName, name string, o
 	return
 }
 
-// CreateCategory creates a new category. options can be nil.
+// CreateCategory creates a new category. options can be nil. A name with a line break is refused (it could
+// not be deleted, see DeleteCategories).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-new-category
 func (c *Client) CreateCategory(ctx context.Context, name string, options *CategoryOptions) (err error) {
 	err = c.categoryRequest(ctx, "createCategory", name, options)
@@ -2189,7 +2198,8 @@ func (c *Client) CreateCategory(ctx context.Context, name string, options *Categ
 // EditCategory edits an existing category. On qBittorrent ≥ 5.3 only the non nil options are changed;
 // older servers require options.SavePath and reset the download path setting to the global one when
 // options.DownloadPath is nil (see CategoryOptions). options.DownloadPath = &CategoryDownloadPath{} makes the
-// category follow the global download path setting again, on every version.
+// category follow the global download path setting again, on every version. A name with a line break is
+// refused, as by CreateCategory.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#edit-category
 func (c *Client) EditCategory(ctx context.Context, name string, options *CategoryOptions) (err error) {
 	err = c.categoryRequest(ctx, "editCategory", name, options)
@@ -2201,11 +2211,18 @@ func (c *Client) EditCategory(ctx context.Context, name string, options *Categor
 */
 
 // DeleteCategories deletes one or more categories (torrents/removeCategories); their torrents are left
-// without category. Unknown names are ignored.
+// without category. Unknown names are ignored. A name containing "\n" is refused: the server splits the list
+// on it (it would delete the categories named after each line instead).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-categories
 func (c *Client) DeleteCategories(ctx context.Context, categories []string) (err error) {
+	for _, category := range categories {
+		if strings.Contains(category, categoryListSeparator) {
+			err = fmt.Errorf("category name %q cannot contain %q (the list separator)", category, categoryListSeparator)
+			return
+		}
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "removeCategories", map[string]string{
-		"categories": strings.Join(categories, "\n"),
+		"categories": strings.Join(categories, categoryListSeparator),
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -2239,9 +2256,25 @@ func (c *Client) GetTags(ctx context.Context) (tags []string, err error) {
 	create tags
 */
 
-// CreateTags creates new tags.
+// validateTags refuses a tag containing tagListSeparator: a tag can not contain it (Tag::isValid) and the
+// server splits every tag list on it, so "a,b" would silently act on the tags "a" and "b".
+func validateTags(tags []string) (err error) {
+	for _, tag := range tags {
+		if strings.Contains(tag, tagListSeparator) {
+			err = fmt.Errorf("tag %q cannot contain %q (the list separator)", tag, tagListSeparator)
+			return
+		}
+	}
+	return
+}
+
+// CreateTags creates new tags. A tag containing "," is refused (the server splits the list on it).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#create-tags
 func (c *Client) CreateTags(ctx context.Context, tags []string) (err error) {
+	if err = validateTags(tags); err != nil {
+		err = fmt.Errorf("invalid tags: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "createTags", map[string]string{
 		"tags": strings.Join(tags, tagListSeparator),
 	}, nil)
@@ -2259,9 +2292,13 @@ func (c *Client) CreateTags(ctx context.Context, tags []string) (err error) {
 	delete tags
 */
 
-// DeleteTags deletes one or more tags.
+// DeleteTags deletes one or more tags. A tag containing "," is refused (the server splits the list on it).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#delete-tags
 func (c *Client) DeleteTags(ctx context.Context, tags []string) (err error) {
+	if err = validateTags(tags); err != nil {
+		err = fmt.Errorf("invalid tags: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "deleteTags", map[string]string{
 		"tags": strings.Join(tags, tagListSeparator),
 	}, nil)
@@ -2279,9 +2316,14 @@ func (c *Client) DeleteTags(ctx context.Context, tags []string) (err error) {
 	add torrent tags
 */
 
-// AddTorrentTags adds tags to one or more torrents.
+// AddTorrentTags adds tags to one or more torrents. A tag containing "," is refused (the server splits the
+// list on it).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-torrent-tags
 func (c *Client) AddTorrentTags(ctx context.Context, hashes []string, tags []string) (err error) {
+	if err = validateTags(tags); err != nil {
+		err = fmt.Errorf("invalid tags: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "addTags", map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
 		"tags":   strings.Join(tags, tagListSeparator),
@@ -2300,9 +2342,14 @@ func (c *Client) AddTorrentTags(ctx context.Context, hashes []string, tags []str
 	remove torrent tags
 */
 
-// RemoveTorrentTags removes tags from one or more torrents.
+// RemoveTorrentTags removes tags from one or more torrents. A tag containing "," is refused (the server
+// splits the list on it).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-torrent-tags
 func (c *Client) RemoveTorrentTags(ctx context.Context, hashes []string, tags []string) (err error) {
+	if err = validateTags(tags); err != nil {
+		err = fmt.Errorf("invalid tags: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "removeTags", map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
 		"tags":   strings.Join(tags, tagListSeparator),
@@ -2465,9 +2512,14 @@ func (c *Client) ExportTorrent(ctx context.Context, hash string) (torrentFile []
 */
 
 // SetTorrentTags replaces the tags of one or more torrents by tags: the tags the torrents do not have yet
-// are added (and created if needed), the others are removed. An empty tags removes every tag.
+// are added (and created if needed), the others are removed. An empty tags removes every tag. A tag containing
+// "," is refused (the server splits the list on it).
 // Not documented in the wiki (qBittorrent ≥ 5.1).
 func (c *Client) SetTorrentTags(ctx context.Context, hashes []string, tags []string) (err error) {
+	if err = validateTags(tags); err != nil {
+		err = fmt.Errorf("invalid tags: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setTags", map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
 		"tags":   strings.Join(tags, tagListSeparator),
@@ -3067,9 +3119,10 @@ func (c *Client) GetTorrentPiecesAvailability(ctx context.Context, hash string) 
 */
 
 // DownloadTorrentFile streams the content of the file index (TorrentContent.Index) of a torrent. The caller
-// must close content; reading it stops when ctx is cancelled. The file must be complete (progress 1, a 409
-// HTTPError otherwise); an ignored file the server reports complete because it shares its pieces with
-// downloaded files is not on disk and gives a 500 HTTPError.
+// must close content; reading it stops when ctx is cancelled, and when the Timeout of an http.Client given to
+// WithHTTPClient expires (it also bounds the reading of the body: bound the download with ctx instead). The
+// file must be complete (progress 1, a 409 HTTPError otherwise); an ignored file the server reports complete
+// because it shares its pieces with downloaded files is not on disk and gives a 500 HTTPError.
 // Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24135).
 func (c *Client) DownloadTorrentFile(ctx context.Context, hash string, index int) (content io.ReadCloser, err error) {
 	if index < 0 {
@@ -3230,6 +3283,10 @@ func (options AddNewTorrentsOptions) validate() (err error) {
 	}
 	if options.Downloader != nil && *options.Downloader == "" {
 		err = fmt.Errorf("an empty Downloader is not valid (leave it nil to use the built-in downloader)")
+		return
+	}
+	if err = validateTags(options.Tags); err != nil {
+		err = fmt.Errorf("invalid Tags: %w", err)
 		return
 	}
 	if options.SSLParameters != nil {

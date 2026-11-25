@@ -49,8 +49,9 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `APIReferenceVersion = "2.11.3"` | `MinSupportedQBittorrentVersion`, `MinSupportedWebAPIVersion`, `LatestTestedQBittorrentVersion`, `LatestTestedWebAPIVersion` | The old constant named a single wiki version; the library supports a range of servers. |
 | `Login` always logged in with the credentials | `Login` returns `ErrNoLoginSession` (no request) with `APIKeyAuth` and `NoAuth` | Behaviour. Only `PasswordAuth` needs `Login`; `BasicAuth` may call it to check the credentials. |
 | `Logout` always sent `auth/logout` | `Logout` returns `ErrNoLoginSession` (no request) with `APIKeyAuth` | Behaviour. The server refuses `auth/*` requests carrying an API key. |
-| Automatic login on any `403` | Automatic login only with `PasswordAuth` and only on the `403` of a missing or expired session (body `Forbidden`), serialized between goroutines | Behaviour. Any other `403` (e.g. `Cannot write to directory`, a banned IP) is returned as `HTTPError` without login nor replay of the request; with the other modes a `403` / `401` is returned as `HTTPError`; concurrent requests on an expired session trigger a single login. |
+| Automatic login on any `403` | Automatic login only with `PasswordAuth` and only on the `403` of a missing or expired session (body `Forbidden`, or a body that is not `text/plain`: the error page of a reverse proxy), serialized between goroutines | Behaviour. Any other `403` (e.g. `Cannot write to directory`, a banned IP) is returned as `HTTPError` without login nor replay of the request; with the other modes a `403` / `401` is returned as `HTTPError`; concurrent requests on an expired session trigger a single login. |
 | `New(endpoint, ..., WithHTTPClient(nil))` panicked | `New` returns an error | Behaviour. |
+| `New` set its cookie jar on the `http.Client` of `WithHTTPClient`, and redirects were followed | `New` works on a shallow copy of it (never modified) and refuses the redirects unless it has its own `CheckRedirect` (a login is never redirected) | Behaviour. Use the URL the server redirects to as the endpoint. A jar set on the given client is used as is: the `Client`s sharing it share their server sessions. |
 | Default `User-Agent: github.com/hekmon/go-qbittorrent-webapi` | `github.com/hekmon/go-qbittorrent-webapi/v2` | Behaviour, follows the module path. `WithUserAgent` still overrides it. |
 | `202 Accepted` returned as `HTTPError(202)` | `202` is a success | Behaviour (qBittorrent ≥ 5.2 answers `202` to asynchronous operations, e.g. adding a torrent by URL). |
 
@@ -60,8 +61,9 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 |---|---|---|
 | `type HTTPError int` | `type HTTPError struct { StatusCode int; Message string }` | Carries the server message, which often explains the failure. Replace `int(httpErr)` / `httpErr == 409` with `httpErr.StatusCode`; keep `errors.As(err, &httpErr)` with a `HTTPError` value. |
 | `HTTPError.Error()`: `"409 Conflict"` | `"409 Conflict: Incorrect torrent name"` | Behaviour: the trimmed server body is appended when it says more than the status text. Do not parse the error string, read `StatusCode`. |
+| A `Content-Type` the library does not decode was an `InternalError`; a `200` web page succeeded for the calls without result | A plain error saying the answer is not a qBittorrent API response (a web page is refused for every call but the streamed downloads) | Behaviour: these answers come from a reverse proxy, an SSO portal or a wrong endpoint path, not from a library bug. |
 
-`InternalError` is unchanged. `ErrNoLoginSession` is new (see above).
+`InternalError` is otherwise unchanged (kept for library bugs). `ErrNoLoginSession` is new (see above).
 
 #### Torrent management
 
@@ -81,6 +83,7 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `SetAutoManagement`, `SetForceStart`, `SetSuperSeeding` `(ctx, hashes, value bool)` | `SetTorrentAutoManagement`, `SetTorrentForceStart`, `SetTorrentSuperSeeding` `(ctx, hashes, enabled bool)` | Renamed, same behaviour. |
 | `ToggleSequentialDownload`, `ToggleFirstLastPiecePrio` | `ToggleTorrentSequentialDownload`, `ToggleTorrentFirstLastPiecePriority` | Renamed, same arguments. |
 | `GetAllCategories`, `GetAllTags` | `GetCategories`, `GetTags` | Renamed, same results. |
+| A tag containing `,` was sent (the server split it: `"a,b"` acted on the tags `a` and `b`), a category name with a line break was created | Refused before any request (`CreateTags`, `DeleteTags`, `AddTorrentTags`, `RemoveTorrentTags`, `SetTorrentTags`, `AddNewTorrentsOptions.Tags`; `CreateCategory`, `EditCategory`, and `DeleteCategories` for a `\n`) | Behaviour: the server splits the tag lists on `,` (a tag can not contain one) and the category list of `DeleteCategories` on `\n` (such a category could never be deleted). |
 | `RemoveCategories` | `DeleteCategories` | Renamed (`torrents/removeCategories`): the categories are deleted from the server. |
 | `ReannounceTorrents(ctx, hashes)` | `ReannounceTorrents(ctx, hashes, trackerURLs []string)` | Optionally only some trackers (qBittorrent ≥ 5.2): pass `nil` for the v1 behaviour. |
 | `CreateCategory(ctx, category, savePath string)` | `CreateCategory(ctx, name string, options *CategoryOptions)` | Also the download path (`CategoryDownloadPath`) and, on qBittorrent ≥ 5.3, the share limits: `&CategoryOptions{SavePath: qbtapi.String(savePath)}`. |
@@ -311,10 +314,43 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
   `GetDirectoryContent*`, `GetNetworkInterfaceAddresses`, `LoadClientData`, `GetRSSArticlesMatchingRule`,
   `SaveTorrentMetadata`, `DownloadTorrentFileByPath`) are sent as POST: qBittorrent ≤ 5.3.0 turns the `+` of a
   query string into a space (a category `c++` matched nothing, a file name with a `+` was not found).
-- `Login` (`PasswordAuth`) always failed with a `401` on an IPv6 literal endpoint (`http://[::1]:8080`): the
-  `Origin` header dropped the brackets.
+- `Login` (`PasswordAuth`) always failed with a `401` on an IPv6 literal endpoint (`http://[::1]:8080`, the
+  `Origin` header dropped the brackets) and behind a reverse proxy rewriting the `Host` header (e.g. nginx
+  `proxy_set_header Host $proxy_host`, the `Origin` named the proxy): the login sends no `Origin` header any more,
+  which every v5 server accepts (its CSRF protection passes a request with neither `Origin` nor `Referer`).
 - Any `403`, including the `Cannot write to directory` of `SetTorrentSavePath` / `SetTorrentDownloadPath`,
-  triggered a login and replayed the request: only the `403` of a missing session does now.
+  triggered a login and replayed the request: only the `403` of a missing session does now. Behind a reverse
+  proxy replacing the error pages (nginx `error_page`, a WAF), the `403` of a missing session lost its `Forbidden`
+  body and the automatic login never happened: a `403` whose body is not `text/plain` (qBittorrent sends every
+  error as `text/plain`) is taken for a missing session too.
+- `SyncTorrentPeers` merged wrong deltas when the peers of several torrents were polled (one `TorrentPeers` per
+  torrent): the server keeps a single peers sync state per session, not per torrent, so a delta could be computed
+  against the last response of another torrent (the peers that left stayed in the merged state). The client now
+  asks for a full update whenever its previous `sync/torrentPeers` request was for another torrent, failed, or
+  was a `GetTorrentPeersDelta` call, and serializes these requests. The documentation of `SyncMainData`,
+  `SyncTorrentPeers` and `APIKeyAuth` tells that the sync states are per session (one state per session; the
+  `Client`s sharing an API key share them; several `MainData` states on a session can miss removals).
+- `New` set its cookie jar on the `http.Client` given to `WithHTTPClient` (`http.DefaultClient` got a
+  process-wide jar, two `Client`s on one `http.Client` shared their session): it works on a shallow copy, with its
+  own jar unless the given client has one (used as is: the `Client`s sharing it share their sessions). The
+  documentation of `WithHTTPClient` also tells that an `http.Client` `Timeout` cuts the streamed downloads.
+- Redirects were followed: behind an http → https redirect, the login `POST` was replayed as a `GET` without its
+  form (or, for a `307` / `308`, with the credentials to the redirect target) and the answer could be recorded as
+  a rejection of the credentials, which stopped the automatic logins. The client refuses the redirects with an
+  error naming the target, unless the `http.Client` of `WithHTTPClient` has its own `CheckRedirect` (applied to
+  every request but the logins, which are never redirected).
+- A `200` web page (a reverse proxy login page, an SSO portal, the WebUI of a wrong path) made the calls without
+  result (`StopTorrents`, `DeleteTorrents`, ...) succeed silently: a non-empty `text/html` answer is an error for
+  every call but the streamed downloads. A `Content-Type` the server never sends is a plain error saying the
+  answer is not a qBittorrent API response, instead of an `InternalError`.
+- A response body left partly unread (the end of a chunked JSON body after its decoding, a body the method does
+  not read, the end of a long error message) made the Go HTTP client open a new connection for the next request
+  (always with Go 1.24, sometimes with newer versions): the client reads up to 4 KiB of it before closing it.
+- A query string in the API endpoint (e.g. a token required by a reverse proxy) was replaced by the parameters of
+  the `GET` requests: it is sent with every request, before the API parameters.
+- Category names with a line break and tags with a `,` were sent as is: the server splits the tag lists on `,`
+  (`CreateTags(ctx, []string{"a,b"})` created the tags `a` and `b`, `DeleteTags` deleted them) and the list of
+  `DeleteCategories` on `\n` (such a category could never be deleted). They are refused before any request.
 - Concurrent `RotateAPIKey` calls with `APIKeyAuth` could leave the client with a key the server no longer
   accepts (keys swapped in response order) or fail with a `403`: rotations are serialized.
 - `ReadTorrentFiles` (v1 `ReadTorrentsFiles`) silently dropped a file whose base name was already read; `New`
