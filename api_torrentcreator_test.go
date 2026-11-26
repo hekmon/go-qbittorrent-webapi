@@ -1,16 +1,17 @@
 package qbtapi
 
 import (
-	"bytes"
 	"context"
 	"net/http"
 	"os"
 	"path"
 	"reflect"
 	"slices"
-	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/hekmon/cunits/v3"
 )
 
 func TestTorrentCreatorDomain(t *testing.T) {
@@ -105,8 +106,11 @@ func TestTorrentCreatorDomain(t *testing.T) {
 		if source == "" {
 			t.Skip("set QBT_TEST_CREATOR_SOURCE to a small file as seen by the server to create a torrent from it")
 		}
+		// a piece size other than the automatic one (16 KiB for this source): 32 KiB, sent in bytes
+		const pieceSize = 32768
 		options := TorrentCreatorTaskOptions{
 			SourcePath:   source,
+			PieceSize:    Bits(cunits.ImportInBytes(pieceSize)),
 			StartSeeding: Bool(false),
 			Private:      Bool(true),
 			Comment:      String("qbtapi comment"),
@@ -136,7 +140,7 @@ func TestTorrentCreatorDomain(t *testing.T) {
 		}()
 		task := waitTask(t, taskID)
 		if task.Status != TorrentCreatorTaskFinished || task.ID != taskID || task.SourcePath != source || !task.Private ||
-			task.Comment != "qbtapi comment" || task.PieceSize.Bytes() <= 0 || task.TimeFinished.Before(task.TimeAdded) ||
+			task.Comment != "qbtapi comment" || task.PieceSize.Bytes() != pieceSize || task.TimeFinished.Before(task.TimeAdded) ||
 			!reflect.DeepEqual(task.Trackers, storedTrackers) || !reflect.DeepEqual(task.URLSeeds, storedSeeds) {
 			t.Fatalf("finished task: %+v", task)
 		}
@@ -156,21 +160,48 @@ func TestTorrentCreatorDomain(t *testing.T) {
 		if !found {
 			t.Errorf("task %s not listed in %+v", taskID, tasks)
 		}
-		// the .torrent file holds the source file, the trackers, the web seed and the private flag
+		// the .torrent file holds the source file, the piece size, the source, the trackers, the web seeds and
+		// the private flag (decoded independently of the library)
 		torrentFile, err := c.GetTorrentCreatorTaskFile(ctx, taskID)
 		if err != nil {
 			t.Fatalf("GetTorrentCreatorTaskFile: %v", err)
 		}
-		name := path.Base(source)
-		wanted := []string{"d", "4:infod", strconv.Itoa(len(name)) + ":" + name, "7:privatei1e", "14:qbtapi comment",
-			"32:http://tracker1.example/announce", "24:http://seed.example/file", "12:piece lengthi" + strconv.FormatInt(int64(task.PieceSize.Bytes()), 10) + "e"}
-		for _, stored := range append(slices.Clone(storedTrackers[1][1:]), storedSeeds[1]) {
-			wanted = append(wanted, strconv.Itoa(len(stored))+":"+stored)
+		decoded, err := decodeBencode(torrentFile)
+		if err != nil {
+			t.Fatalf("decoding the created torrent: %v (%.300q)", err, torrentFile)
 		}
-		for _, want := range wanted {
-			if !bytes.Contains(torrentFile, []byte(want)) {
-				t.Errorf("created torrent without %q: %.300q", want, torrentFile)
+		metainfo, _ := decoded.(map[string]any)
+		info, _ := metainfo["info"].(map[string]any)
+		var announceList []string
+		tiers, _ := metainfo["announce-list"].([]any)
+		for _, tier := range tiers {
+			urls, _ := tier.([]any)
+			for _, item := range urls {
+				trackerURL, _ := item.(string)
+				announceList = append(announceList, trackerURL)
 			}
+		}
+		var webSeeds []string
+		urlList, _ := metainfo["url-list"].([]any)
+		for _, item := range urlList {
+			webSeed, _ := item.(string)
+			webSeeds = append(webSeeds, webSeed)
+		}
+		if info["name"] != path.Base(source) || info["piece length"] != int64(pieceSize) || info["length"] != int64(262144) ||
+			info["private"] != int64(1) || metainfo["comment"] != "qbtapi comment" {
+			t.Errorf("created torrent: name %v, piece length %v, length %v, private %v, comment %v", info["name"], info["piece length"],
+				info["length"], info["private"], metainfo["comment"])
+		}
+		if !slices.Equal(announceList, slices.Concat(storedTrackers...)) || !slices.Equal(webSeeds, storedSeeds) {
+			t.Errorf("created torrent: trackers %q, web seeds %q; want %q, %q", announceList, webSeeds, slices.Concat(storedTrackers...), storedSeeds)
+		}
+		// the source field (qBittorrent 5.0.0 to 5.0.2 write the comment in it instead)
+		wantSource := "qbtapi-source"
+		if !serverVersion(t, c, ctx).AtLeast("5.0.3") {
+			wantSource = "qbtapi comment"
+		}
+		if info["source"] != wantSource {
+			t.Errorf("created torrent: source %v, want %q", info["source"], wantSource)
 		}
 		// delete the task: it is gone
 		if err = c.DeleteTorrentCreatorTask(ctx, taskID); err != nil {
@@ -179,6 +210,69 @@ func TestTorrentCreatorDomain(t *testing.T) {
 		deleted = true
 		if _, err = c.GetTorrentCreatorTask(ctx, taskID); !isHTTPStatus(err, http.StatusNotFound) {
 			t.Errorf("GetTorrentCreatorTask after delete: expected a 404 HTTPError, got %v", err)
+		}
+	})
+
+	// ── the info hashes of created v1, v2 and hybrid torrents, computed locally, are the server ones ─
+	t.Run("created_torrent_info_hashes", func(t *testing.T) {
+		source := os.Getenv("QBT_TEST_CREATOR_SOURCE")
+		if source == "" {
+			t.Skip("set QBT_TEST_CREATOR_SOURCE to a small file as seen by the server to create a torrent from it")
+		}
+		build, err := c.GetBuildInfo(ctx)
+		if err != nil {
+			t.Fatalf("GetBuildInfo: %v", err)
+		}
+		// a server built with libtorrent 1.2 ignores the format and only creates v1 torrents
+		formats := []TorrentFormat{TorrentFormatV1}
+		if strings.HasPrefix(build.LibTorrent, "2.") {
+			formats = append(formats, TorrentFormatV2, TorrentFormatHybrid)
+		}
+		t.Logf("libtorrent %s: formats %v", build.LibTorrent, formats)
+		for _, format := range formats {
+			taskID, err := c.AddTorrentCreatorTask(ctx, TorrentCreatorTaskOptions{SourcePath: source, StartSeeding: Bool(false), Format: format.Ptr()})
+			if err != nil {
+				t.Fatalf("%s: AddTorrentCreatorTask: %v", format, err)
+			}
+			if task := waitTask(t, taskID); task.Status != TorrentCreatorTaskFinished {
+				t.Fatalf("%s: task not finished: %+v", format, task)
+			}
+			torrentFile, err := c.GetTorrentCreatorTaskFile(ctx, taskID)
+			if err != nil {
+				t.Fatalf("%s: GetTorrentCreatorTaskFile: %v", format, err)
+			}
+			if err = c.DeleteTorrentCreatorTask(ctx, taskID); err != nil {
+				t.Errorf("%s: DeleteTorrentCreatorTask: %v", format, err)
+			}
+			hashes, err := TorrentFileInfoHashes(torrentFile)
+			if err != nil {
+				t.Fatalf("%s: TorrentFileInfoHashes: %v", format, err)
+			}
+			if (hashes.V1 != "") != (format != TorrentFormatV2) || (hashes.V2 != "") != (format != TorrentFormatV1) {
+				t.Errorf("%s: info hashes %+v", format, hashes)
+			}
+			// add it (stopped, its data is not in the default save path) and compare with the server hashes
+			id := hashes.TorrentID()
+			_ = c.DeleteTorrents(ctx, []string{id}, false) // a leftover of an earlier run
+			result, err := c.AddNewTorrents(ctx, map[string][]byte{"qbtapi-" + string(format) + ".torrent": torrentFile}, nil, &AddNewTorrentsOptions{Stopped: Bool(true)})
+			if err != nil {
+				t.Fatalf("%s: AddNewTorrents: %v", format, err)
+			}
+			if atLeast52 && !slices.Equal(result.AddedTorrentIDs, []string{id}) {
+				t.Errorf("%s: added torrent IDs %v, want [%s]", format, result.AddedTorrentIDs, id)
+			}
+			torrent, found := waitTorrent(t, c, ctx, id, nil, torrentStateTimeout)
+			if !found || torrent.Hash != id || torrent.InfohashV1 != hashes.V1 || torrent.InfohashV2 != hashes.V2 {
+				t.Errorf("%s: the server identifies the torrent %+v as %+v", format, hashes, torrent)
+			} else if magnetHashes, err := MagnetURIInfoHashes(torrent.MagnetURI); err != nil || magnetHashes != hashes {
+				t.Errorf("%s: info hashes of the magnet URI %s: %+v (%v), want %+v", format, torrent.MagnetURI, magnetHashes, err, hashes)
+			}
+			if err = c.DeleteTorrents(ctx, []string{id}, false); err != nil {
+				t.Fatalf("%s: DeleteTorrents: %v", format, err)
+			}
+			if list, err := c.GetTorrentList(ctx, &TorrentListFilters{Hashes: []string{id}}); err != nil || len(list) != 0 {
+				t.Errorf("%s: torrent still listed after its deletion: %v (%v)", format, list, err)
+			}
 		}
 	})
 }

@@ -13,17 +13,25 @@ release: read the [migration guide](#migration-guide-v1--v2) below.
 
 ### Supported servers
 
-| | qBittorrent | WebAPI | Constant |
+| | qBittorrent | WebAPI | Constant (`Version`) |
 |---|---|---|---|
 | Minimum supported | 5.0.0 | 2.11.2 | `MinSupportedQBittorrentVersion`, `MinSupportedWebAPIVersion` |
 | Newest tested | 5.3.1 | 2.16.2 | `LatestTestedQBittorrentVersion`, `LatestTestedWebAPIVersion` |
 
+Compare them with the `Version` that `GetApplicationVersion` and `GetAPIVersion` return, through `Version.AtLeast` or
+`Version.Compare` (numeric comparison: `"2.9"` is older than `"2.11"`).
+
 - The test suite runs against **5.0.0, 5.1.2, 5.2.4 and 5.3.1** (one per v5 minor release) with
   [`scripts/test-matrix.sh`](scripts/test-matrix.sh): one official `qbittorrentofficial/qbittorrent-nox` Docker
-  container per version, provisioned with the fixtures of `testdata/`, then a per-version PASS/FAIL summary. Run
-  `scripts/test-matrix.sh 5.2.4` for a single version; see the README "Development and testing" section.
+  container per version, provisioned with the fixtures of `testdata/` (no test uses the internet: `--no-internet`
+  runs the suite on an internal Docker network), then a per-version PASS/FAIL summary. Run
+  `scripts/test-matrix.sh 5.2.4` for a single version, and `scripts/release-check.sh` for the offline release
+  checks; see the README "Development and testing" section.
 - Methods and fields added by a later release say so in their godoc ("qBittorrent ≥ 5.2"). The library never
-  gates a method on the server version: an older server answers with a `404`, returned as an `HTTPError`.
+  gates a method on the server version: an older server answers with a `404`, returned as an `HTTPError`. On
+  qBittorrent ≤ 5.1 it is the bare `Not Found` of an unknown torrent hash too: compare the server version with the
+  minimum version of the method to tell them apart (qBittorrent ≥ 5.2 answers `Endpoint does not exist`, in the
+  language of the server).
 - The endpoints and keys the wiki does not document were taken from the qBittorrent sources and their
   `WebAPI_Changelog.md`, which are authoritative where the wiki lags.
 
@@ -46,7 +54,12 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `import "github.com/hekmon/go-qbittorrent-webapi"` | `import qbtapi "github.com/hekmon/go-qbittorrent-webapi/v2"` | Go semantic import versioning: update every import path, then `go get github.com/hekmon/go-qbittorrent-webapi/v2`. |
 | `New(endpoint, user, password, opts...)` | `New(endpoint, auth, opts...)` | Pass `qbtapi.PasswordAuth(user, password)` for the v1 behaviour, or `APIKeyAuth`, `BasicAuth`, `NoAuth`. |
 | `New` accepted empty credentials | `PasswordAuth` / `BasicAuth` with an empty user or password make `New` fail | Behaviour. For a server that bypasses authentication (localhost or whitelisted subnet), use `qbtapi.NoAuth()`. |
-| `APIReferenceVersion = "2.11.3"` | `MinSupportedQBittorrentVersion`, `MinSupportedWebAPIVersion`, `LatestTestedQBittorrentVersion`, `LatestTestedWebAPIVersion` | The old constant named a single wiki version; the library supports a range of servers. |
+| `APIReferenceVersion = "2.11.3"` | `MinSupportedQBittorrentVersion`, `MinSupportedWebAPIVersion`, `LatestTestedQBittorrentVersion`, `LatestTestedWebAPIVersion` (`Version` constants) | The old constant named a single wiki version; the library supports a range of servers. Compare them with `Version.AtLeast` / `Version.Compare`. |
+| `GetApplicationVersion(ctx) (string, error)`: `"v5.3.1"` | `GetApplicationVersion(ctx) (Version, error)`: `"5.3.1"` | The `v` the server writes is dropped (`ParseVersion`), so that the result compares with the constants: `version.AtLeast("5.2")`. A `Version` converts to a `string` with `string(version)`. |
+| `GetAPIVersion(ctx) (string, error)` | `GetAPIVersion(ctx) (Version, error)` | Canonical form: at least three numbers (`"2.12"` is `"2.12.0"`). Compare with `AtLeast` / `Compare`, not as strings (`"2.9"` < `"2.11"`). |
+| `New` accepted any URL | `New` refuses an endpoint that is not `http` / `https`, has no host, carries user info (`http://user:pass@host`) or ends with `/api/v2` | Behaviour. User info was sent as Basic credentials with every request (each rejected attempt counts towards the server ban of the client IP): pass the credentials as the `Auth`. The endpoint is the WebUI URL, the client appends `/api/v2/...`. |
+| `Login` with a valid session answered without checking the credentials | `Login` always checks them (the login is sent without the session cookie) | Behaviour: a changed WebUI password is detected (`ErrCredentialsRejected`). A successful `Login` replaces the session of the client. |
+| No timeout by default | The default HTTP client waits at most 30 s for the response headers of each request | Behaviour: a frozen server fails the call instead of blocking it forever (uploads and streamed downloads are not cut). Use `WithHTTPClient` for other limits, and contexts with deadlines. |
 | `Login` always logged in with the credentials | `Login` returns `ErrNoLoginSession` (no request) with `APIKeyAuth` and `NoAuth` | Behaviour. Only `PasswordAuth` needs `Login`; `BasicAuth` may call it to check the credentials. |
 | `Logout` always sent `auth/logout` | `Logout` returns `ErrNoLoginSession` (no request) with `APIKeyAuth` | Behaviour. The server refuses `auth/*` requests carrying an API key. |
 | Automatic login on any `403` | Automatic login only with `PasswordAuth` and only on the `403` of a missing or expired session (body `Forbidden`, or a body that is not `text/plain`: the error page of a reverse proxy), serialized between goroutines | Behaviour. Any other `403` (e.g. `Cannot write to directory`, a banned IP) is returned as `HTTPError` without login nor replay of the request; with the other modes a `403` / `401` is returned as `HTTPError`; concurrent requests on an expired session trigger a single login. |
@@ -62,8 +75,12 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `type HTTPError int` | `type HTTPError struct { StatusCode int; Message string }` | Carries the server message, which often explains the failure. Replace `int(httpErr)` / `httpErr == 409` with `httpErr.StatusCode`; keep `errors.As(err, &httpErr)` with a `HTTPError` value. |
 | `HTTPError.Error()`: `"409 Conflict"` | `"409 Conflict: Incorrect torrent name"` | Behaviour: the trimmed server body is appended when it says more than the status text. Do not parse the error string, read `StatusCode`. |
 | A `Content-Type` the library does not decode was an `InternalError`; a `200` web page succeeded for the calls without result | A plain error saying the answer is not a qBittorrent API response (a web page is refused for every call but the streamed downloads) | Behaviour: these answers come from a reverse proxy, an SSO portal or a wrong endpoint path, not from a library bug. |
+| A rejected login: a `401` `HTTPError` (≥ 5.2) or a plain error reporting `"Fails."` (≤ 5.1) | `ErrCredentialsRejected` on every version, wrapping the `401` `HTTPError` when the server sent one | Match `errors.Is(err, qbtapi.ErrCredentialsRejected)` (also for the `401` of wrong `BasicAuth` credentials and the requests refused after a rejected automatic login); `errors.As` still finds the `HTTPError`. |
+| `AddNewTorrents` adding nothing: a `409` `HTTPError` (≥ 5.2) or a plain error reporting `"Fails."` (≤ 5.1) | `ErrTorrentsNotAdded` on every version, wrapping the `409` `HTTPError` when the server sent one | Match `errors.Is(err, qbtapi.ErrTorrentsNotAdded)`. |
+| Error messages: `executing request failed: 409 Conflict: ...`; transport errors carried the full URL | `executing request failed: torrents/rename: 409 Conflict: ...`; URLs without their query | Behaviour: every request error names the API method; the endpoint query (e.g. a proxy token) is never printed, nor in `Client.String`. Do not parse the error strings. |
 
-`InternalError` is otherwise unchanged (kept for library bugs). `ErrNoLoginSession` is new (see above).
+`InternalError` is otherwise unchanged (kept for library bugs). `ErrNoLoginSession`, `ErrCredentialsRejected` and
+`ErrTorrentsNotAdded` are new (see above).
 
 #### Torrent management
 
@@ -92,6 +109,8 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `SetTorrentShareLimits(ctx, hashes, ratioLimit float64, seedingTimeLimit, inactiveSeedingTimeLimit int)` | `SetTorrentShareLimits(ctx, hashes, limits ShareLimits)` | Optional (pointer) durations instead of minute integers, plus the action (≥ 5.2) and mode (≥ 5.3) newer servers require (v1 failed there). Every `nil` field follows the global setting: `ShareLimits{}` resets the torrents to the global limits. `-1` / `-2` are `NoRatioLimit` / `GlobalRatioLimit` and `NoSeedingTimeLimit` / `GlobalSeedingTimeLimit`; `TorrentInfo.ShareLimits()` reads the limits of a torrent back in this form. |
 | `GetTorrentDownloadLimit` / `GetTorrentUploadLimit` → `map[string]int` | `GetTorrentDownloadLimits` / `GetTorrentUploadLimits` → `map[string]Speed` | Renamed (they return several limits), typed speeds: `0` (no limit) is `UnlimitedSpeedLimit()`; an unknown hash (`-1`) is left out of the map. |
 | `ListFilters` | `TorrentListFilters` | Renamed. |
+| `ListFilters.Sort *string` | `TorrentListFilters.Sort *TorrentSortKey` | Typed: `qbtapi.TorrentSortKeyAddedOn.Ptr()`, one constant per key of the torrent objects (version notes on the keys of later releases); `qbtapi.TorrentSortKey("key").Ptr()` for any other key. |
+| `AddNewTorrents` sent the URLs as given | A URL holding a control character (a line break in a hand-built `RawQuery` or `Opaque`) is refused | Behaviour: the server reads one URL per line, a line break split the URL. Build magnet URIs of bare info hashes with `MagnetURIFromInfoHash`. |
 | `ListFilters{Hashes: []string{}}` sent an empty `hashes`, which the server reads as "no filter" (every torrent) | `GetTorrentList` returns an empty list without any request | Behaviour: an empty, non nil, hash list matches no torrent; `nil` still means no filter. |
 | `ReadTorrentsFiles` | `ReadTorrentFiles` | Renamed; it now returns an error when two files have the same base name (v1 kept one of them): the map is keyed by base name. |
 | Tracker and web seed URLs sent as given | Escaped for the second percent-decoding the server does (`RemoveTorrentTrackers`, `ReannounceTorrents`, the web seed methods) | Behaviour: a URL with `%2B`, `%20`, a non ASCII character or `\|` now reaches the server intact (see Fixed). No code change. |
@@ -147,7 +166,8 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `ApplicationPreferences.EnableOSCache` | `DiskIOReadMode *DiskIOReadMode`, `DiskIOWriteMode *DiskIOWriteMode` | Key removed from v5 (`enable_os_cache`). |
 | `ApplicationPreferences.ProxyTorrentsOnly` | `ProxyBittorrent`, `ProxyPeerConnections`, `ProxyRSS`, `ProxyMisc` | Key removed from v5 (`proxy_torrents_only`). |
 | `Cookie.ExpirationDate`: `-1` decoded as 1969-12-31 | Zero `time.Time` for a session cookie; a zero date is not sent | Behaviour: the server read v1's `-1` back as a 1969 (expired) date. |
-| `ApplicationPreferences.String` / `GoString` printed every value | The credentials (`WebUIPassword`, `WebUIAPIKey`, `ProxyPassword`, `MailNotificationPassword`, `DynDNSPassword`) print as `[redacted]` | Behaviour: printing the preferences no longer leaks secrets; the JSON encoding is unchanged. |
+| `ApplicationPreferences.String` / `GoString` printed every value | The credentials (`WebUIPassword`, `WebUIAPIKey`, `ProxyPassword`, `MailNotificationPassword`, `DynDNSPassword`) print as `[redacted]`, with every `fmt` verb; unencodable preferences (a `NaN` `MaxRatio`) print a placeholder instead of panicking | Behaviour: printing the preferences no longer leaks secrets; the JSON encoding is unchanged. |
+| `SetApplicationPreferences` sent any preferences | Refuses, before any request, a share limit enabled without its value (`MaxRatioEnabled: true` without `MaxRatio`, ...) and WebUI credentials the server refuses (`WebUIUsername` shorter than 3 characters or with `:`, `WebUIPassword` shorter than 6) | Behaviour: qBittorrent ≤ 5.1 read the absent limit as 0 (every seeding torrent stopped, or removed with `MaxRatioAct`); qBittorrent ≥ 5.2 refused the credentials in the middle of the update, the keys before them applied. Send the limit value with its `*Enabled` field. |
 
 The numeric preferences keep their raw types; their comments now give the unit read in the server sources (e.g.
 `DlLimit`, `UpLimit`, `AltDlLimit`, `AltUpLimit` are bytes/s and `0` means no limit, not KiB/s and `-1` as v1 said).
@@ -176,9 +196,9 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
 | `RemoveRSSItem`, `RemoveRSSAutoDownloadingRule` | `DeleteRSSItem`, `DeleteRSSAutoDownloadingRule` | Renamed (`rss/removeItem`, `rss/removeRule`), same arguments. |
 | `GetAllRSSAutoDownloadingRules`, `GetAllArticlesMatchingRule` | `GetRSSAutoDownloadingRules`, `GetRSSArticlesMatchingRule` | Renamed, same arguments and results. |
 | `AddRSSFeed(ctx, url string, path *string)` | `AddRSSFeed(ctx, url string, options *AddRSSFeedOptions)` | `&AddRSSFeedOptions{Path: path}`; also `RefreshInterval` (qBittorrent ≥ 5.2). |
-| `RSSAutoDownloadingRule.AddPaused bool` | `*bool` | `nil` means "use the global setting" (v1 always sent `false`). |
+| `RSSAutoDownloadingRule.SavePath`, `AssignedCategory`, `AddPaused` | removed: `RSSAutoDownloadingRule.TorrentParams` (`SavePath`, `Category`, `Stopped`, `ContentLayout`, ...) | Every v5 server reads the options of the added torrents from `torrentParams` and ignores the legacy keys whenever it is sent (the legacy fields were silently ignored). A rule payload without `torrentParams` (an old rules file) is decoded into `TorrentParams` as the server reads it; the encoding sends `torrentParams` only. |
 | `RSSAutoDownloadingRule.LastMatch string` | `time.Time` | Parsed from RFC 2822, zero if never matched. |
-| `SetRSSAutoDownloadingRule` sent the legacy rule fields only | Rules carry `TorrentParams` (every rule read from the server has it) | Behaviour: when `TorrentParams` is non nil the server ignores the legacy `SavePath`, `AssignedCategory`, `AddPaused` and `TorrentContentLayout`: edit `TorrentParams`, or set it to `nil`. |
+| `RSSArticle` decoding failed on an unexpected type | Lenient: `isRead` read as the server reads it (`"yes"` is true), a known key of another type kept as text in `Extra` | Behaviour: an item element named like a known key (`<isRead>yes</isRead>`) failed the whole `GetRSSItems(ctx, true)`. |
 
 #### Search
 
@@ -192,6 +212,7 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
 | `GetSearchResults(ctx, id int, limit, offset *int)` | `GetSearchResults(ctx, id, limit, offset int)` | `0` for the v1 `nil` (no limit, from the first result); a negative offset counts from the end. |
 | `EnableSearchPlugin(ctx, names, enable bool)` | `SetSearchPluginsEnabled(ctx, names, enabled bool)` | Renamed, same behaviour. |
 | `InstallSearchPlugin`, `UninstallSearchPlugin` | `InstallSearchPlugins`, `UninstallSearchPlugins` | Renamed (they take a list), same arguments. |
+| Plugin names and sources joined on `\|` as given | A plugin name or a plugin path containing `\|` is refused, a `\|` in a plugin URL is percent-encoded | Behaviour: the server splits these lists on `\|` (`StartSearch`, `InstallSearchPlugins`, `UninstallSearchPlugins`, `SetSearchPluginsEnabled`). |
 
 #### Helpers
 
@@ -202,14 +223,26 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
 | `Speed.ToBytes() int` | `Speed.ToBytes() int64` | 64 bits on every platform (still `-1` for `UnlimitedSpeedLimit()`). |
 | `GetSpeedFromBytes(bytes int)` | `SpeedFromBytes(bytes int64)` | Renamed; every negative value (not only `-1`) gives `UnlimitedSpeedLimit()`, `0` a zero `Speed`. As a limit, a zero `Speed` also means "no limit" (the server reads `0` so): the setters send it as no limit and the getters report `UnlimitedSpeedLimit()`. |
 
-`String`, `Int` and `Bool` are unchanged.
+`String`, `Int` and `Bool` are unchanged. `Bits` and `Speed.Ptr` are new pointer helpers.
 
 ### Added
 
 - **Authentication modes**: `PasswordAuth` (v1 behaviour), `APIKeyAuth` (WebUI API key, qBittorrent ≥ 5.2),
   `BasicAuth` (HTTP Basic, qBittorrent ≥ 5.2), `NoAuth` (server side bypass); `ErrNoLoginSession`. `Auth` and
-  `*Client` print without secrets (`String`, `GoString`). A `Client` is documented and tested as safe for
-  concurrent use.
+  `*Client` print without secrets (`String`, `GoString`, and `Format` for every `fmt` verb). A `Client` is
+  documented and tested as safe for concurrent use.
+- **Sentinel errors**: `ErrCredentialsRejected` (the server rejected the credentials: a refused login, the requests
+  refused after it, wrong `BasicAuth` credentials) and `ErrTorrentsNotAdded` (`AddNewTorrents` added nothing),
+  matchable with `errors.Is` on every v5 version, the `HTTPError` of the server staying reachable with `errors.As`.
+- **Versions**: `Version` (`Compare`, `AtLeast`, `Major`, `Minor`, `Patch`) and `ParseVersion`, returned by
+  `GetApplicationVersion` / `GetAPIVersion` and typing the supported-version constants.
+- **Info hashes** (computed locally, no request): `MagnetURIFromInfoHash` (the magnet URI the server builds from a
+  bare v1 or v2 info hash, hex or base32), `MagnetURIInfoHashes` (the hashes of a magnet URI),
+  `TorrentFileInfoHashes` (the hashes of a `.torrent` file: SHA-1 of the bencoded info dictionary for v1 and
+  hybrid torrents, SHA-256 for v2 and hybrid ones) and `InfoHashes` with `TorrentID` (the hash the server lists the
+  torrent under).
+- **Torrent list sort keys**: `TorrentSortKey` and one `TorrentSortKey...` constant per key of the torrent objects
+  (`TorrentListFilters.Sort`).
 - **Endpoints** (none of them in the wiki; minimum qBittorrent version in parentheses):
   - Application: `GetDirectoryContent` (5.0) and `GetDirectoryContentWithMetadata` (5.2), `GetNetworkInterfaces`,
     `GetNetworkInterfaceAddresses`, `SendTestEmail` (5.0), `GetProcessInfo`, `RotateAPIKey`, `DeleteAPIKey` (5.2),
@@ -248,7 +281,8 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
   sentinels (`NoRatioLimit`, `GlobalRatioLimit`, `NoSeedingTimeLimit`, `GlobalSeedingTimeLimit`), the tracker
   pseudo-entries (`TorrentTrackerDHT`, `TorrentTrackerPeX`, `TorrentTrackerLSD`), `SearchPluginsAll`,
   `SearchPluginsEnabled`, `SearchCategoryAll`.
-- **Helpers**: `Int64`, `Float64`, `Duration` (pointer helpers).
+- **Helpers**: `Int64`, `Float64`, `Duration`, `Bits` (pointer helpers), `Speed.Ptr`; redacting `String`,
+  `GoString` and `Format` on `Cookie` and `TorrentSSLParameters`, `Format` on `ApplicationPreferences`.
 - **Fields**: every preference key sent by qBittorrent 5.0 to 5.3 (106 new `ApplicationPreferences` fields, with
   their version notes); new `AddNewTorrentsOptions` (`DownloadPath`, `UseDownloadPath`, `Stopped`, `AddToTopOfQueue`,
   `StopCondition`, `ContentLayout`, `InactiveSeedingTimeLimit`, `ShareLimitAction`, `ShareLimitsMode`, `Forced`,
@@ -256,7 +290,8 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
   `Category` (download path and share limits), `TorrentInfo`, `TorrentGenericProperties`, `TorrentTracker`,
   `GlobalTransferInfo`, `SearchJob`, `SearchResult` and `RSSAutoDownloadingRule` fields sent by v5 servers.
 - Package documentation (`doc.go`), compiled README examples (`example_test.go`), offline regression tests of
-  captured payloads, and the Docker test matrix (`scripts/test-matrix.sh`, `testdata/`).
+  captured payloads, golden tables of the request parameters, fuzz tests of the parsers (`fuzz_test.go`), and the
+  Docker test matrix (`scripts/test-matrix.sh`, `testdata/`) with its release checks (`scripts/release-check.sh`).
 
 ### Fixed
 
@@ -364,6 +399,42 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
 - `ApplicationPreferences.String` / `GoString` printed the credentials; the README example printed the
   preferences and deleted every torrent of the server (now only the ones it added).
 - `GetCookies` / `SetCookies` need qBittorrent ≥ 5.1 (404 on 5.0): documented.
+- The endpoint query (e.g. a token of a reverse proxy) leaked in the transport errors (the URL of a `*url.Error`,
+  the `Location` of a refused redirect) and in `Client.String`: the URLs are printed without their query, user info
+  and fragment.
+- `fmt` verbs other than `%v`, `%s`, `%q` and `%x` (`%d`, `%t`, ...) printed the password, the API key and the
+  other secrets of `Auth`, `*Client`, `ApplicationPreferences`, `Cookie` and `TorrentSSLParameters` by reflection;
+  `Cookie` values and SSL private keys were printed in clear by every verb. They implement `fmt.Formatter` now.
+- `ApplicationPreferences.String` / `GoString` panicked on preferences the JSON encoding refuses (a `NaN` or
+  infinite `MaxRatio`, an unsupported `ScanDirs` value): they print a placeholder carrying the error.
+- `SetApplicationPreferences` with `MaxRatioEnabled` (or `MaxSeedingTimeEnabled`, `MaxInactiveSeedingTimeEnabled`)
+  true but no value made qBittorrent ≤ 5.1 set the global limit to 0: every seeding torrent reached it at once
+  (stopped, or removed with `MaxRatioAct`). It is refused before any request (qBittorrent ≥ 5.2 ignores it).
+- `SetApplicationPreferences` with a `WebUIUsername` shorter than 3 characters or containing `:`, or a
+  `WebUIPassword` shorter than 6, got a `400` from qBittorrent ≥ 5.2 after the keys before them were applied: they
+  are refused before any request (the rules of the server and of its WebUI, lengths in UTF-16 code units).
+- `Login` did not check the credentials while the session was valid (the server answers `"Ok."` to the login of a
+  valid session): a changed WebUI password went unnoticed. The login is sent without the session cookie.
+- `GetRSSItems(ctx, true)` failed on a feed whose items carry an element named like a known article key (e.g.
+  `<isRead>yes</isRead>`, kept by the server as text): the article keys are decoded leniently.
+- A `.torrent` file name with a line break could end the part header of the multipart upload and inject headers or
+  parts: `\r` and `\n` are percent-encoded (as the `mime/multipart` of newer Go versions does).
+- List separators inside values: a search plugin name or path with `|` was split by the server (refused), a `|` in
+  a plugin URL is percent-encoded; a hand-built `AddNewTorrents` URL with a line break was split into two URLs
+  (a control character is refused).
+- The default HTTP client had no timeout: a frozen server blocked every call forever (contexts without deadline).
+  It waits at most 30 s for the response headers now.
+- An endpoint with user info sent it as Basic credentials with every request (each rejected attempt counting
+  towards the server ban of the client IP), and an endpoint ending with `/api/v2` failed with obscure `404`s: both
+  are refused by `New`, as an endpoint that is not an http(s) URL.
+- The request errors did not name the API method: they start with it now (`torrents/add: 409 Conflict`).
+- `TorrentInfo.Hash` was documented as the v1 info hash for hybrid torrents: the server identifies them by their
+  truncated v2 info hash (libtorrent `info_hash_t::get_best`, servers built with libtorrent 2.0).
+- Documentation: the asynchronous `RenameTorrentFile` / `RenameTorrentFolder` (paths with the root folder) and
+  `SetTorrentLocation`, the errors and silent no-ops of the RSS and search methods, the whole KiB/s storage of the
+  preference speed limits, the server normalizations of `SetApplicationPreferences`, the source field of the
+  torrent creator on qBittorrent 5.0.0 to 5.0.2, the unsigned `cunits.Bits` sizes, and the `cunits` methods of
+  a `Speed` that do not know `UnlimitedSpeedLimit()` (check `IsUnlimited` first).
 
 ### Removed
 
@@ -379,6 +450,8 @@ No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero
 - `SyncMainData`, `SyncServerState`, `SyncTorrentPeersData`, `TorrentPeerData` (replaced by the delta and state
   types).
 - `RSSItems` (replaced by `RSSFolder`).
+- `RSSAutoDownloadingRule.SavePath`, `AssignedCategory`, `AddPaused` (legacy keys the servers ignore whenever
+  `torrentParams` is sent: use `TorrentParams`).
 - The v1 names renamed after the v2 naming rules (methods, types, fields, constants: see the migration guide), and
   the `UnlimitedSpeedLimit` variable (now a function).
 

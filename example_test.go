@@ -57,6 +57,9 @@ func Example() {
 	}
 	fmt.Printf("qBittorrent API version: %s (supported: %s and newer, tested up to %s)\n",
 		apiVersion, qbtapi.MinSupportedWebAPIVersion, qbtapi.LatestTestedWebAPIVersion)
+	if !appVersion.AtLeast(qbtapi.MinSupportedQBittorrentVersion) { // compares the numbers, not the strings
+		fmt.Println("this qBittorrent is older than the oldest supported release")
+	}
 	buildInfos, err := client.GetBuildInfo(context.TODO())
 	if err != nil {
 		panic(err)
@@ -183,15 +186,48 @@ func Example_shareLimits() {
 	}
 }
 
+// README: "Adding torrents".
+func Example_addingTorrents() {
+	ctx, client := exampleClient()
+
+	magnet, err := qbtapi.MagnetURIFromInfoHash("dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c")
+	if err != nil {
+		panic(err)
+	}
+	_, err = client.AddNewTorrents(ctx, nil, []*url.URL{magnet}, &qbtapi.AddNewTorrentsOptions{Stopped: qbtapi.Bool(true)})
+	switch {
+	case errors.Is(err, qbtapi.ErrTorrentsNotAdded):
+		fmt.Println("already there")
+	case err != nil:
+		panic(err)
+	}
+	hashes, err := qbtapi.MagnetURIInfoHashes(magnet)
+	if err != nil {
+		panic(err)
+	}
+	torrents, err := client.GetTorrentList(ctx, &qbtapi.TorrentListFilters{
+		Hashes: []string{hashes.TorrentID()},
+		Sort:   qbtapi.TorrentSortKeyAddedOn.Ptr(),
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(len(torrents), "torrent listed")
+}
+
 // README: "Incremental sync".
 func Example_incrementalSync() {
 	ctx, client := exampleClient()
 
 	var state qbtapi.MainData
 	for range time.Tick(2 * time.Second) {
-		delta, err := client.SyncMainData(ctx, &state)
+		pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second) // a frozen server fails the poll
+		delta, err := client.SyncMainData(pollCtx, &state)
+		cancel()
 		if err != nil {
-			panic(err)
+			fmt.Println("poll failed:", err) // e.g. the server restarts: the next poll asks for a full update
+			time.Sleep(5 * time.Second)      // back off a little
+			continue
 		}
 		for hash := range delta.Torrents {
 			torrent := state.Torrents[hash] // complete, merged TorrentInfo
@@ -232,7 +268,10 @@ func Example_errorHandling() {
 			fmt.Println("rename refused:", httpErr.Message)
 		}
 	}
-	if err := client.Login(ctx); errors.Is(err, qbtapi.ErrNoLoginSession) {
+	switch err := client.Login(ctx); {
+	case errors.Is(err, qbtapi.ErrCredentialsRejected):
+		fmt.Println("the server no longer accepts these credentials")
+	case errors.Is(err, qbtapi.ErrNoLoginSession):
 		fmt.Println("this authentication mode has no login session")
 	}
 }

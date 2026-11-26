@@ -3,6 +3,7 @@ package qbtapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -32,33 +33,27 @@ func getRawJSON(t *testing.T, c *Client, ctx context.Context, apiName, methodNam
 	return
 }
 
-// serverVersion returns the server application version as [major, minor, patch].
-func serverVersion(t *testing.T, c *Client, ctx context.Context) (version [3]int) {
+// getRawText fetches a text/plain endpoint (GET, no parameter) and returns its raw body.
+func getRawText(t *testing.T, c *Client, ctx context.Context, apiName, methodName string) (raw string) {
 	t.Helper()
-	raw, err := c.GetApplicationVersion(ctx)
+	req, err := c.requestBuild(ctx, "GET", apiName, methodName, nil, nil)
+	if err != nil {
+		t.Fatalf("building %s/%s request: %v", apiName, methodName, err)
+	}
+	if err = c.requestExecute(req, &raw, true); err != nil {
+		t.Fatalf("executing %s/%s request: %v", apiName, methodName, err)
+	}
+	return
+}
+
+// serverVersion returns the server application version.
+func serverVersion(t *testing.T, c *Client, ctx context.Context) (version Version) {
+	t.Helper()
+	version, err := c.GetApplicationVersion(ctx)
 	if err != nil {
 		t.Fatalf("GetApplicationVersion: %v", err)
 	}
-	if _, err = fmt.Sscanf(raw, "v%d.%d.%d", &version[0], &version[1], &version[2]); err != nil {
-		t.Fatalf("parsing application version %q: %v", raw, err)
-	}
 	return
-}
-
-// parseVersion parses a "major.minor.patch" version (empty gives the zero version).
-func parseVersion(t *testing.T, raw string) (version [3]int) {
-	t.Helper()
-	if raw == "" {
-		return
-	}
-	if _, err := fmt.Sscanf(raw, "%d.%d.%d", &version[0], &version[1], &version[2]); err != nil {
-		t.Fatalf("parsing version %q: %v", raw, err)
-	}
-	return
-}
-
-func versionLess(a, b [3]int) bool {
-	return slices.Compare(a[:], b[:]) < 0
 }
 
 // jsonTagNames returns the JSON keys declared by the struct tags of a type (fields tagged "-" excluded).
@@ -75,8 +70,13 @@ func jsonTagNames(structType reflect.Type) (names []string) {
 // versionGate is the range of server versions sending a key: since is inclusive, before is exclusive
 // (empty means unbounded).
 type versionGate struct {
-	since  string
-	before string
+	since  Version
+	before Version
+}
+
+// includes reports whether version is in the range of the gate.
+func (vg versionGate) includes(version Version) bool {
+	return version.AtLeast(vg.since) && (vg.before == "" || !version.AtLeast(vg.before))
 }
 
 // preferencesVersionGates lists the preferences not sent by every qBittorrent v5 server
@@ -149,13 +149,15 @@ func TestApplicationDomain(t *testing.T) {
 	c := newTestClient(t)
 	ctx := context.Background()
 
-	// ── version ─────────────────────────────────────────────
+	// ── version (the raw answer "v5.3.1" parsed, the "v" dropped) ─
 	ver, err := c.GetApplicationVersion(ctx)
 	if err != nil {
 		t.Fatalf("GetApplicationVersion: %v", err)
 	}
-	if ver == "" {
-		t.Fatal("GetApplicationVersion returned empty string")
+	rawVersion := getRawText(t, c, ctx, applicationAPIName, "version")
+	if canonical, err := ParseVersion(rawVersion); err != nil || ver != canonical || !strings.HasPrefix(rawVersion, "v") ||
+		strings.HasPrefix(string(ver), "v") || ver.Major() != 5 {
+		t.Fatalf("GetApplicationVersion: %q for the server answer %q (%v)", ver, rawVersion, err)
 	}
 	t.Logf("version: %s", ver)
 
@@ -164,29 +166,30 @@ func TestApplicationDomain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAPIVersion: %v", err)
 	}
-	if apiVer == "" {
-		t.Fatal("GetAPIVersion returned empty string")
+	rawAPIVersion := getRawText(t, c, ctx, applicationAPIName, "webapiVersion")
+	if canonical, err := ParseVersion(rawAPIVersion); err != nil || apiVer != canonical || apiVer.Major() != 2 {
+		t.Fatalf("GetAPIVersion: %q for the server answer %q (%v)", apiVer, rawAPIVersion, err)
 	}
 	t.Logf("api version: %s", apiVer)
 
 	// ── supported versions ──────────────────────────────────
-	// the servers of the test matrix are within the supported range declared by the library constants
-	appVersion := serverVersion(t, c, ctx)
-	if versionLess(appVersion, parseVersion(t, MinSupportedQBittorrentVersion)) {
+	// the servers of the test matrix are within the supported range declared by the library constants,
+	// compared numerically (the WebAPI 2.11 of qBittorrent 5.0 is older than its 2.16, unlike the strings "2.9"
+	// and "2.11")
+	if !ver.AtLeast(MinSupportedQBittorrentVersion) {
 		t.Errorf("server version %s is older than MinSupportedQBittorrentVersion %s", ver, MinSupportedQBittorrentVersion)
 	}
-	if versionLess(parseVersion(t, apiVer), parseVersion(t, MinSupportedWebAPIVersion)) {
+	if !apiVer.AtLeast(MinSupportedWebAPIVersion) {
 		t.Errorf("server WebAPI version %s is older than MinSupportedWebAPIVersion %s", apiVer, MinSupportedWebAPIVersion)
 	}
-	if versionLess(parseVersion(t, LatestTestedQBittorrentVersion), appVersion) ||
-		versionLess(parseVersion(t, LatestTestedWebAPIVersion), parseVersion(t, apiVer)) {
+	if ver.Compare(LatestTestedQBittorrentVersion) > 0 || apiVer.Compare(LatestTestedWebAPIVersion) > 0 {
 		t.Logf("server %s (WebAPI %s) is newer than the newest tested release %s (WebAPI %s)",
 			ver, apiVer, LatestTestedQBittorrentVersion, LatestTestedWebAPIVersion)
 	}
-	if appVersion == parseVersion(t, LatestTestedQBittorrentVersion) && apiVer != LatestTestedWebAPIVersion {
+	if ver == LatestTestedQBittorrentVersion && apiVer != LatestTestedWebAPIVersion {
 		t.Errorf("qBittorrent %s reports WebAPI %s, LatestTestedWebAPIVersion says %s", ver, apiVer, LatestTestedWebAPIVersion)
 	}
-	if appVersion == parseVersion(t, MinSupportedQBittorrentVersion) && apiVer != MinSupportedWebAPIVersion {
+	if ver == MinSupportedQBittorrentVersion && apiVer != MinSupportedWebAPIVersion {
 		t.Errorf("qBittorrent %s reports WebAPI %s, MinSupportedWebAPIVersion says %s", ver, apiVer, MinSupportedWebAPIVersion)
 	}
 
@@ -312,12 +315,12 @@ func TestApplicationDomain(t *testing.T) {
 			gate, gated := preferencesVersionGates[key]
 			if !gated {
 				t.Errorf("preference %q not sent by the server and not version gated", key)
-			} else if !versionLess(version, parseVersion(t, gate.since)) && (gate.before == "" || versionLess(version, parseVersion(t, gate.before))) {
+			} else if gate.includes(version) {
 				t.Errorf("preference %q should be sent by this server version (%v)", key, gate)
 			}
 		}
 		for key, gate := range preferencesVersionGates {
-			if _, sent := raw[key]; sent && (versionLess(version, parseVersion(t, gate.since)) || (gate.before != "" && !versionLess(version, parseVersion(t, gate.before)))) {
+			if _, sent := raw[key]; sent && !gate.includes(version) {
 				t.Errorf("preference %q sent although its version gate is %v", key, gate)
 			}
 		}
@@ -364,8 +367,8 @@ func TestApplicationDomain(t *testing.T) {
 	// ── preferences targeted changes ────────────────────────
 	t.Run("preferences_targeted", func(t *testing.T) {
 		version := serverVersion(t, c, ctx)
-		atLeast52 := !versionLess(version, [3]int{5, 2, 0})
-		atLeast53 := !versionLess(version, [3]int{5, 3, 0})
+		atLeast52 := version.AtLeast("5.2")
+		atLeast53 := version.AtLeast("5.3")
 		original, err := c.GetApplicationPreferences(ctx)
 		if err != nil {
 			t.Fatalf("GetApplicationPreferences: %v", err)
@@ -508,6 +511,65 @@ func TestApplicationDomain(t *testing.T) {
 		}
 		if cleared.ScanDirs == nil || len(*cleared.ScanDirs) != 0 {
 			t.Fatalf("scan_dirs after clear: %v", cleared.ScanDirs)
+		}
+	})
+
+	// ── preferences the server would apply wrongly, refused before any request ─
+	// a share limit enabled without its value (qBittorrent ≤ 5.1 reads the absent value as 0, every seeding
+	// torrent at its limit), WebUI credentials qBittorrent ≥ 5.2 refuses in the middle of the update (the keys it
+	// applies before them, such as max_active_downloads, staying applied): nothing changes on the server
+	t.Run("preferences_refused_client_side", func(t *testing.T) {
+		watched := []string{"max_ratio_enabled", "max_ratio", "max_seeding_time_enabled", "max_seeding_time",
+			"max_inactive_seeding_time_enabled", "max_inactive_seeding_time", "web_ui_username", "max_active_downloads"}
+		before, _ := getRawJSON(t, c, ctx, applicationAPIName, "preferences", nil).(map[string]any)
+		original, err := c.GetApplicationPreferences(ctx)
+		if err != nil {
+			t.Fatalf("GetApplicationPreferences: %v", err)
+		}
+		pass := os.Getenv("QBT_PASS")
+		defer func() {
+			// restore whatever an accepted update would have changed (the password only if it is known)
+			restore := ApplicationPreferences{MaxRatioEnabled: original.MaxRatioEnabled, MaxRatio: original.MaxRatio,
+				MaxSeedingTimeEnabled: original.MaxSeedingTimeEnabled, MaxSeedingTime: original.MaxSeedingTime,
+				MaxInactiveSeedingTimeEnabled: original.MaxInactiveSeedingTimeEnabled, MaxInactiveSeedingTime: original.MaxInactiveSeedingTime,
+				WebUIUsername: original.WebUIUsername, MaxActiveDownloads: original.MaxActiveDownloads}
+			if pass != "" {
+				restore.WebUIPassword = String(pass)
+			}
+			if err := c.SetApplicationPreferences(ctx, restore); err != nil {
+				t.Errorf("restoring the preferences: %v", err)
+			}
+		}()
+		changedDownloads := Int(*original.MaxActiveDownloads + 1)
+		refused := map[string]ApplicationPreferences{
+			"ratio limit without value":          {MaxRatioEnabled: Bool(true)},
+			"seeding time limit without value":   {MaxSeedingTimeEnabled: Bool(true)},
+			"inactive time limit without value":  {MaxInactiveSeedingTimeEnabled: Bool(true)},
+			"short username after another key":   {MaxActiveDownloads: changedDownloads, WebUIUsername: String("ab")},
+			"username with a colon":              {MaxActiveDownloads: changedDownloads, WebUIUsername: String("a:bc")},
+			"short password (2 UTF-16 units x2)": {MaxActiveDownloads: changedDownloads, WebUIPassword: String("\U0001F600\U0001F600")},
+		}
+		for name, prefs := range refused {
+			if prefs.WebUIPassword != nil && pass == "" {
+				continue // the password could not be restored
+			}
+			err := c.SetApplicationPreferences(ctx, prefs)
+			var httpErr HTTPError
+			if err == nil || errors.As(err, &httpErr) {
+				t.Errorf("%s: expected a client-side refusal, got %v", name, err)
+			}
+			after, _ := getRawJSON(t, c, ctx, applicationAPIName, "preferences", nil).(map[string]any)
+			for _, key := range watched {
+				if !reflect.DeepEqual(after[key], before[key]) {
+					t.Errorf("%s: preference %q changed: %v -> %v", name, key, before[key], after[key])
+				}
+			}
+		}
+		// the password is unchanged: a fresh login still works
+		if pass != "" {
+			if err := newTestClientWithAuth(t, PasswordAuth(os.Getenv("QBT_USER"), pass)).Login(ctx); err != nil {
+				t.Errorf("login after the refused password: %v", err)
+			}
 		}
 	})
 

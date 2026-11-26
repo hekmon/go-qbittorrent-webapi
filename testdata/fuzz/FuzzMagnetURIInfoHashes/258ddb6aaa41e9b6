@@ -1,0 +1,2 @@
+go test fuzz v1
+string("mAgnet:?Xt=urn:btih:2222222222222222222222222222222=")

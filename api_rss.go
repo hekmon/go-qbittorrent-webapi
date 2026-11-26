@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"mime/multipart"
-	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -25,7 +25,8 @@ const (
 	Add folder
 */
 
-// AddRSSFolder adds a new RSS folder at the given path.
+// AddRSSFolder adds a new RSS folder at the given path (`folder\sub-folder`). An existing path or a missing
+// parent folder gives a 409 HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-folder
 func (c *Client) AddRSSFolder(ctx context.Context, path string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "addFolder", map[string]string{
@@ -92,7 +93,8 @@ func (c *Client) AddRSSFeed(ctx context.Context, url string, options *AddRSSFeed
 	Remove item
 */
 
-// DeleteRSSItem deletes the folder or feed at the given path (rss/removeItem).
+// DeleteRSSItem deletes the folder or feed at the given path (rss/removeItem). An unknown path gives a 409
+// HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-item
 func (c *Client) DeleteRSSItem(ctx context.Context, path string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "removeItem", map[string]string{
@@ -112,7 +114,8 @@ func (c *Client) DeleteRSSItem(ctx context.Context, path string) (err error) {
 	Move item
 */
 
-// MoveRSSItem moves or renames a folder or feed.
+// MoveRSSItem moves or renames a folder or feed. An unknown item, an existing destination or a missing
+// destination folder gives a 409 HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#move-item
 func (c *Client) MoveRSSItem(ctx context.Context, itemPath, destPath string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "moveItem", map[string]string{
@@ -302,6 +305,12 @@ func (rf RSSFeed) MarshalJSON() ([]byte, error) {
 
 // RSSArticle is an article of a feed. Keys parsed from the feed that are not known by the server (any other
 // element of the item, e.g. "creator" for dc:creator) are kept in Extra.
+//
+// The server keeps every unknown element of an item under its local name, as text: an element named like a
+// known key (e.g. <isRead>yes</isRead>) replaces its value. The decoding is lenient: isRead is read as the
+// server reads it (a boolean, or a text that is true unless empty, "0" or "false", ignoring the case), and a
+// known key whose value has another type (or a date that does not parse) leaves its field zero and is kept as
+// text in Extra under its key; the encoding writes it back in place of the zero field.
 type RSSArticle struct {
 	// undocumented
 	ID string `json:"id"` // Article ID (guid of the item, or its torrent URL or title when absent): use it with MarkRSSItemAsRead
@@ -326,9 +335,6 @@ type RSSArticle struct {
 // rssDateLayouts are the RFC 2822 layouts the server writes (Qt::RFC2822Date, without then with the week day).
 var rssDateLayouts = []string{"02 Jan 2006 15:04:05 -0700", time.RFC1123Z}
 
-// rssArticleKnownKeys are the article keys mapped to the RSSArticle fields.
-var rssArticleKnownKeys = []string{"id", "date", "title", "author", "description", "torrentURL", "link", "isRead"}
-
 // parseRSSDate parses a date written by the server, an empty string is the zero time.Time.
 func parseRSSDate(value string) (date time.Time, err error) {
 	if value == "" {
@@ -351,46 +357,94 @@ func formatRSSDate(date time.Time) string {
 	return date.Format(rssDateLayouts[0])
 }
 
-// UnmarshalJSON decodes the server wire format into the Go types of RSSArticle (units, timestamps, sentinel values).
+// rssText returns the text of a value of an article decoded with json.Decoder.UseNumber: a string as is, a
+// null as empty, anything else as its JSON text.
+func rssText(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return typed
+	case nil:
+		return ""
+	}
+	text, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Sprint(value)
+	}
+	return string(text)
+}
+
+// rssBool reads a value as QVariant::toBool does (the way the server reads isRead): a boolean as is, a number
+// true unless zero, a text true unless empty, "0" or "false" (ignoring the case); ok is false for any other
+// type.
+func rssBool(value any) (boolean, ok bool) {
+	switch typed := value.(type) {
+	case bool:
+		return typed, true
+	case nil:
+		return false, true
+	case string:
+		lower := strings.ToLower(typed)
+		return lower != "" && lower != "0" && lower != "false", true
+	case json.Number:
+		number, err := typed.Float64()
+		return err == nil && number != 0, err == nil
+	}
+	return false, false
+}
+
+// UnmarshalJSON decodes the server wire format into the Go types of RSSArticle (units, timestamps, sentinel
+// values), leniently (see RSSArticle).
 func (ra *RSSArticle) UnmarshalJSON(data []byte) (err error) {
-	type mask RSSArticle
-	tmp := struct {
-		*mask
-		// Custom unmarshaling
-		Date string `json:"date"` // Publication date (RFC 2822)
-	}{
-		mask: (*mask)(ra),
-	}
-	if err = json.Unmarshal(data, &tmp); err != nil {
-		return
-	}
-	if ra.Date, err = parseRSSDate(tmp.Date); err != nil {
-		err = fmt.Errorf("parsing date failed: %w", err)
-		return
-	}
-	// keep the other elements of the item
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber() // numbers kept as written in Extra
 	var all map[string]any
-	if err = json.Unmarshal(data, &all); err != nil {
+	if err = decoder.Decode(&all); err != nil {
 		return
 	}
-	ra.Extra = nil
+	*ra = RSSArticle{}
+	keep := func(key string, value any) {
+		if ra.Extra == nil {
+			ra.Extra = make(map[string]string, len(all))
+		}
+		ra.Extra[key] = rssText(value)
+	}
+	textFields := map[string]*string{
+		"id": &ra.ID, "title": &ra.Title, "author": &ra.Author, "description": &ra.Description,
+		"torrentURL": &ra.TorrentURL, "link": &ra.Link,
+	}
 	for key, value := range all {
-		if slices.Contains(rssArticleKnownKeys, key) {
+		text, isText := value.(string)
+		isText = isText || value == nil
+		if field, isTextField := textFields[key]; isTextField {
+			if isText {
+				*field = text
+			} else {
+				keep(key, value)
+			}
 			continue
 		}
-		if ra.Extra == nil {
-			ra.Extra = make(map[string]string, len(all)-len(rssArticleKnownKeys))
-		}
-		if text, isString := value.(string); isString {
-			ra.Extra[key] = text
-		} else {
-			ra.Extra[key] = fmt.Sprint(value)
+		switch key {
+		case "date":
+			if date, dateErr := parseRSSDate(text); isText && dateErr == nil {
+				ra.Date = date
+			} else {
+				keep(key, value)
+			}
+		case "isRead":
+			if isRead, ok := rssBool(value); ok {
+				ra.IsRead = isRead
+			} else {
+				keep(key, value)
+			}
+		default: // the other elements of the item
+			keep(key, value)
 		}
 	}
 	return
 }
 
-// MarshalJSON encodes RSSArticle back into the server wire format (the reverse of UnmarshalJSON).
+// MarshalJSON encodes RSSArticle back into the server wire format (the reverse of UnmarshalJSON): Extra is
+// written for the keys the known fields leave empty.
 func (ra RSSArticle) MarshalJSON() ([]byte, error) {
 	type mask RSSArticle
 	tmp := struct {
@@ -414,7 +468,7 @@ func (ra RSSArticle) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	for key, value := range ra.Extra {
-		if _, exists := all[key]; !exists {
+		if current, exists := all[key]; !exists || current == "" {
 			all[key] = value
 		}
 	}
@@ -451,7 +505,7 @@ func (c *Client) MarkRSSItemAsRead(ctx context.Context, itemPath, articleID stri
 	Refresh item
 */
 
-// RefreshRSSItem refreshes a folder or feed.
+// RefreshRSSItem refreshes a folder or feed. An unknown item is silently ignored by the server.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#refresh-item
 func (c *Client) RefreshRSSItem(ctx context.Context, itemPath string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "refreshItem", map[string]string{
@@ -474,9 +528,11 @@ func (c *Client) RefreshRSSItem(ctx context.Context, itemPath string) (err error
 // RSSAutoDownloadingRule represents an auto-downloading rule for RSS feeds. A rule returned by
 // GetRSSAutoDownloadingRules can be passed back to SetRSSAutoDownloadingRule unchanged.
 //
-// When TorrentParams is non nil (every rule returned by the server has it), the server reads the options of
-// the added torrents from it and ignores the legacy SavePath, AssignedCategory, AddPaused and
-// TorrentContentLayout fields: edit TorrentParams, or set it to nil to use the legacy fields.
+// The options of the added torrents are TorrentParams (`torrentParams`), which every v5 server reads and
+// sends. The legacy keys the servers still send beside it (`savePath`, `assignedCategory`, `addPaused`,
+// `torrentContentLayout`) only repeat a part of it and are ignored by the servers whenever `torrentParams` is
+// sent: they are not mapped. A rule payload without `torrentParams` (an old rules file) is read as the server
+// reads it, its legacy keys decoded into TorrentParams; the encoding writes TorrentParams only.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-auto-downloading-rule
 type RSSAutoDownloadingRule struct {
 	Enabled bool `json:"enabled"` // Whether the rule is enabled
@@ -491,16 +547,57 @@ type RSSAutoDownloadingRule struct {
 	AffectedFeeds             []string  `json:"affectedFeeds"`             // The feed URLs the rule applied to
 	IgnoreDays                int       `json:"ignoreDays"`                // Ignore subsequent rule matches for this number of days (0 to never ignore)
 	LastMatch                 time.Time `json:"-"`                         // The rule last match time (RFC 2822 on the wire, zero if never)
-	AddPaused                 *bool     `json:"addPaused"`                 // Add matched torrent in paused (stopped) mode, nil to use the global setting (legacy: see TorrentParams)
 	// undocumented
-	TorrentContentLayout *ContentLayout `json:"torrentContentLayout"` // Content layout of the added torrents, nil to use the global setting (legacy: see TorrentParams)
-	AssignedCategory     string         `json:"assignedCategory"`     // Assign category to the torrent (legacy: see TorrentParams)
-	SavePath             string         `json:"savePath"`             // Save torrent to the given directory, empty for the default (legacy: see TorrentParams)
-	// undocumented
-	TorrentParams *RSSTorrentParams `json:"torrentParams,omitempty"` // Options of the added torrents (replaces the legacy fields when non nil)
+	TorrentParams *RSSTorrentParams `json:"torrentParams,omitempty"` // Options of the added torrents (save path, category, stopped, content layout, ...); nil: the server defaults
 }
 
-// UnmarshalJSON decodes the server wire format into the Go types of RSSAutoDownloadingRule (units, timestamps, sentinel values).
+// rssRuleLegacyKeys are the keys of the legacy torrent options of a rule, read by the servers when
+// `torrentParams` is absent (rss_autodownloadrule.cpp, AutoDownloadRule::fromJsonObject).
+type rssRuleLegacyKeys struct {
+	TorrentParams        optionalJSONValue `json:"torrentParams"`
+	SavePath             optionalJSONValue `json:"savePath"`
+	AssignedCategory     optionalJSONValue `json:"assignedCategory"`
+	AddPaused            optionalJSONValue `json:"addPaused"`
+	TorrentContentLayout optionalJSONValue `json:"torrentContentLayout"`
+	CreateSubfolder      optionalJSONValue `json:"createSubfolder"` // older than torrentContentLayout
+}
+
+// torrentParams returns the torrent options the server builds from the legacy keys of a rule without
+// `torrentParams`, nil when the rule has none of them (the server defaults).
+func (legacy rssRuleLegacyKeys) torrentParams() (params *RSSTorrentParams) {
+	var built RSSTorrentParams
+	set := false
+	if savePath, isString := legacy.SavePath.value.(string); isString {
+		built.SavePath, set = String(savePath), true
+		if savePath != "" { // a save path disables Automatic Torrent Management
+			built.UseAutoTMM = Bool(false)
+		}
+	}
+	if category, isString := legacy.AssignedCategory.value.(string); isString {
+		built.Category, set = String(category), true
+	}
+	if stopped, isBool := legacy.AddPaused.value.(bool); isBool {
+		built.Stopped, set = Bool(stopped), true
+	}
+	if legacy.TorrentContentLayout.present {
+		if layout, isString := legacy.TorrentContentLayout.value.(string); isString && layout != "" {
+			built.ContentLayout, set = ContentLayout(layout).Ptr(), true
+		}
+	} else if createSubfolder, isBool := legacy.CreateSubfolder.value.(bool); isBool {
+		built.ContentLayout, set = ContentLayoutNoSubfolder.Ptr(), true
+		if createSubfolder {
+			built.ContentLayout = ContentLayoutOriginal.Ptr()
+		}
+	}
+	if set {
+		params = &built
+	}
+	return
+}
+
+// UnmarshalJSON decodes the server wire format into the Go types of RSSAutoDownloadingRule (units, timestamps,
+// sentinel values). The legacy keys are read into TorrentParams when `torrentParams` is absent, as the server
+// does; a `torrentParams` null is read as empty (the server defaults), as the server does.
 func (rule *RSSAutoDownloadingRule) UnmarshalJSON(data []byte) (err error) {
 	type mask RSSAutoDownloadingRule
 	tmp := struct {
@@ -515,11 +612,25 @@ func (rule *RSSAutoDownloadingRule) UnmarshalJSON(data []byte) (err error) {
 	}
 	if rule.LastMatch, err = parseRSSDate(tmp.LastMatch); err != nil {
 		err = fmt.Errorf("parsing lastMatch failed: %w", err)
+		return
+	}
+	var legacy rssRuleLegacyKeys
+	if err = json.Unmarshal(data, &legacy); err != nil {
+		err = fmt.Errorf("decoding the legacy torrent options failed: %w", err)
+		return
+	}
+	switch {
+	case !legacy.TorrentParams.present:
+		rule.TorrentParams = legacy.torrentParams()
+	case rule.TorrentParams == nil: // null
+		rule.TorrentParams = &RSSTorrentParams{}
 	}
 	return
 }
 
-// MarshalJSON encodes RSSAutoDownloadingRule back into the server wire format (the reverse of UnmarshalJSON).
+// MarshalJSON encodes RSSAutoDownloadingRule back into the server wire format (the reverse of UnmarshalJSON:
+// TorrentParams only, without the legacy keys; a nil TorrentParams is not sent, the server then applies its
+// defaults).
 func (rule RSSAutoDownloadingRule) MarshalJSON() ([]byte, error) {
 	type mask RSSAutoDownloadingRule
 	tmp := struct {
@@ -618,7 +729,8 @@ func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
 	return json.Marshal(tmp)
 }
 
-// SetRSSAutoDownloadingRule creates or updates an auto-downloading rule.
+// SetRSSAutoDownloadingRule creates or updates an auto-downloading rule. Its torrent options are
+// rule.TorrentParams (nil: the server defaults).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-auto-downloading-rule
 func (c *Client) SetRSSAutoDownloadingRule(ctx context.Context, ruleName string, rule RSSAutoDownloadingRule) (err error) {
 	if rule.TorrentParams != nil {
@@ -655,7 +767,8 @@ func (c *Client) SetRSSAutoDownloadingRule(ctx context.Context, ruleName string,
 	Rename auto-downloading rule
 */
 
-// RenameRSSAutoDownloadingRule renames an existing auto-downloading rule.
+// RenameRSSAutoDownloadingRule renames an existing auto-downloading rule. The server reports no error: an
+// unknown rule or an existing new name is silently ignored (read the rules back to check).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#rename-auto-downloading-rule
 func (c *Client) RenameRSSAutoDownloadingRule(ctx context.Context, ruleName, newRuleName string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "renameRule", map[string]string{
@@ -676,7 +789,8 @@ func (c *Client) RenameRSSAutoDownloadingRule(ctx context.Context, ruleName, new
 	Remove auto-downloading rule
 */
 
-// DeleteRSSAutoDownloadingRule deletes an auto-downloading rule (rss/removeRule).
+// DeleteRSSAutoDownloadingRule deletes an auto-downloading rule (rss/removeRule). An unknown rule is silently
+// ignored by the server.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-auto-downloading-rule
 func (c *Client) DeleteRSSAutoDownloadingRule(ctx context.Context, ruleName string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "removeRule", map[string]string{

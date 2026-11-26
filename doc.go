@@ -29,31 +29,42 @@ safe for concurrent use by multiple goroutines.
 The second argument of New selects how the client authenticates:
 
   - PasswordAuth: cookie session opened by auth/login (every qBittorrent v5). The client logs in by itself on
-    the first request and again when the session expires.
+    the first request and again when the session expires. Login always checks the credentials.
   - APIKeyAuth: the WebUI API key, sent with every request (qBittorrent ≥ 5.2). No login.
   - BasicAuth: HTTP Basic credentials, sent with every request (qBittorrent ≥ 5.2). No login.
   - NoAuth: no credentials, for servers that bypass authentication for the client (localhost or whitelisted
     subnets).
 
-Printing an Auth or a Client never reveals the password or the key.
+Printing an Auth or a Client never reveals the password, the key or the query of the endpoint (with any fmt
+verb), and neither do the errors. Rejected credentials are ErrCredentialsRejected, on every server version.
 
 # Supported servers
 
 Every qBittorrent v5 release from MinSupportedQBittorrentVersion on is supported, and the test suite runs
 against every v5 minor release up to LatestTestedQBittorrentVersion. Methods and fields added by later releases
 say so in their documentation ("qBittorrent ≥ 5.2"): older servers answer those methods with a 404, returned as
-an HTTPError.
+an HTTPError (qBittorrent ≤ 5.1 answers it with the bare "Not Found" of an unknown torrent hash too).
+GetApplicationVersion and GetAPIVersion return a Version: compare it with Version.AtLeast, e.g.
+version.AtLeast("5.2"), not with the string operators.
 
 # Types and errors
 
-The API values are decoded into Go types: sizes are cunits.Bits, rates and limits are Speed (UnlimitedSpeedLimit()
-for "no limit"), timestamps are time.Time (the zero time for "never") and durations are time.Duration.
-Optional fields are pointers: build them with String, Int, Int64, Bool, Float64, Duration or the Ptr method of
-the enum types. ApplicationPreferences is the exception: it keeps the raw wire types, with the unit of every
-field in its documentation.
+The API values are decoded into Go types: sizes are cunits.Bits (unsigned: subtracting a larger size wraps
+around), rates and limits are Speed (UnlimitedSpeedLimit() for "no limit", which only the methods of Speed
+know), timestamps are time.Time (the zero time for "never") and durations are time.Duration. Optional fields are
+pointers: build them with String, Int, Int64, Bool, Float64, Duration, Bits or the Ptr method of the enum types
+and of Speed. ApplicationPreferences is the exception: it keeps the raw wire types, with the unit of every field
+in its documentation.
 
 An unexpected HTTP status code is returned as an HTTPError (match it with errors.As), which carries the server
-message. ErrNoLoginSession reports a Login or Logout that the authentication mode does not allow.
+message; the error messages name the API method ("torrents/add: 409 Conflict"). The sentinels, matched with
+errors.Is, report the same outcome on every server version: ErrCredentialsRejected (the server rejected the
+credentials), ErrTorrentsNotAdded (AddNewTorrents added nothing) and ErrNoLoginSession (a Login or Logout that
+the authentication mode does not allow).
+
+The default HTTP client waits at most 30 seconds for the response headers of a request (a frozen server fails
+the call); bound every call with a context deadline anyway. The answers are read whole into memory, except the
+streamed downloads.
 
 The endpoints follow the qBittorrent WebUI API documentation:
 https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0). The endpoints and keys it does

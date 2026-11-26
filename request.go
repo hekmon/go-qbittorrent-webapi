@@ -85,7 +85,30 @@ func (c *Client) requestBuild(ctx context.Context, method, APIName, APIMethodNam
 	return
 }
 
+// requestExecute sends a request built by requestBuild and extracts its answer into output (see
+// requestExtract). Every error it returns starts with the API method of the request ("torrents/add: 409
+// Conflict"), never with its URL: the endpoint query may carry a token.
 func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool) (err error) {
+	if err = c.requestAttempt(request, output, autoAuth); err != nil {
+		err = fmt.Errorf("%s: %w", apiMethod(request.URL), err)
+	}
+	return
+}
+
+// apiMethod returns the API method ("scope/action", e.g. "torrents/add") of a request URL built by
+// requestBuild: the last two segments of its path.
+func apiMethod(requestURL *url.URL) string {
+	return path.Join(path.Base(path.Dir(requestURL.Path)), path.Base(requestURL.Path))
+}
+
+// isLoginRequest reports whether a request URL is the one of auth/login.
+func isLoginRequest(requestURL *url.URL) bool {
+	return strings.HasSuffix(requestURL.Path, "/"+path.Join(apiPrefix, authenticationAPIName, "login"))
+}
+
+// requestAttempt is requestExecute without the API method prefix of the errors (the retry after an automatic
+// login calls it again).
+func (c *Client) requestAttempt(request *http.Request, output any, autoAuth bool) (err error) {
 	// only the cookie session of PasswordAuth can be renewed by a login
 	autoLogin := autoAuth && c.auth.mode == authModePassword
 	var loginsBefore uint64
@@ -95,6 +118,11 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 	// execute request
 	response, err := c.requestSend(request)
 	if err != nil {
+		// the URL of a transport error (or of a refused redirect, its Location) may carry the endpoint query
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			urlErr.URL = redactedURL(urlErr.URL)
+		}
 		err = fmt.Errorf("executing HTTP request failed: %w", err)
 		return
 	}
@@ -137,7 +165,14 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 				return
 			}
 		}
-		return c.requestExecute(request, output, false)
+		return c.requestAttempt(request, output, false)
+	case http.StatusUnauthorized:
+		// a refused login (qBittorrent ≥ 5.2), or the Basic credentials refused by the server (any request)
+		err = newHTTPError(response)
+		if c.auth.mode == authModeBasic || isLoginRequest(request.URL) {
+			err = fmt.Errorf("%w: %w", ErrCredentialsRejected, err)
+		}
+		return
 	default:
 		err = newHTTPError(response)
 		return
@@ -174,6 +209,10 @@ func joinQuery(endpointQuery, encodedParameters string) (query string) {
 
 // requestSend sends one attempt of a request: a clone carrying the credentials of the auth mode (the
 // http.Client adds the cookies of the jar to the request it is given, a retry must not carry the old ones).
+//
+// A login is sent without the cookies of the jar: the server answers "Ok." to the login of a valid session
+// without checking the credentials (every v5 version), so Login could not detect credentials the server no
+// longer accepts. The cookies the server sets in its answer are stored in the jar, as the http.Client does.
 func (c *Client) requestSend(request *http.Request) (response *http.Response, err error) {
 	attempt := request.Clone(request.Context())
 	switch c.auth.mode {
@@ -182,7 +221,16 @@ func (c *Client) requestSend(request *http.Request) (response *http.Response, er
 	case authModeBasic:
 		attempt.SetBasicAuth(c.auth.user, c.auth.password)
 	}
-	return c.client.Do(attempt)
+	if !isLoginRequest(attempt.URL) {
+		return c.client.Do(attempt)
+	}
+	if response, err = c.loginClient.Do(attempt); err != nil {
+		return
+	}
+	if cookies := response.Cookies(); len(cookies) > 0 {
+		c.client.Jar.SetCookies(attempt.URL, cookies)
+	}
+	return
 }
 
 func (c *Client) requestExtract(response *http.Response, output any) (err error) {
@@ -263,9 +311,21 @@ func foreignResponseError(response *http.Response) (err error) {
 
 // HTTPError is returned when the server answers with an unexpected HTTP status code.
 // Use errors.As() with a HTTPError value to inspect it.
+//
+// A 404 has two meanings: an unknown object (torrent hash, search job, task, ...) or an endpoint the server
+// does not have (a method needing a newer qBittorrent, see the "Supported servers" constants). qBittorrent ≤
+// 5.1 answers both with the bare status text (Message "Not Found"): compare the server version with the
+// minimum version of the method instead. qBittorrent ≥ 5.2 answers a missing endpoint with "Endpoint does
+// not exist", translated in the language of the server.
 type HTTPError struct {
 	StatusCode int    // HTTP status code returned by the server
 	Message    string // Body returned by the server (trimmed, possibly empty), e.g. "Missing required parameters: url"
+}
+
+// isHTTPStatus reports whether err wraps a HTTPError with the given status code.
+func isHTTPStatus(err error, statusCode int) bool {
+	var httpErr HTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == statusCode
 }
 
 // newHTTPError builds a HTTPError from a response, reading (a bounded part of) its body as the message.

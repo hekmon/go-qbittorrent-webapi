@@ -3,6 +3,7 @@ package qbtapi
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -47,6 +48,43 @@ func Duration(value time.Duration) *time.Duration {
 	return &value
 }
 
+// Bits returns a pointer to the cunits.Bits value passed in.
+// Useful for the *cunits.Bits fields in the API model (e.g. TorrentCreatorTaskOptions.PieceSize).
+func Bits(value cunits.Bits) *cunits.Bits {
+	return &value
+}
+
+// isASCIIControl reports whether r is an ASCII control character (a line break, a tab, NUL, DEL, ...).
+func isASCIIControl(r rune) bool {
+	return r < ' ' || r == 0x7f
+}
+
+/*
+	Printing values holding a secret
+*/
+
+// redactedValue replaces a non empty secret when a value holding one is printed.
+const redactedValue = "[redacted]"
+
+// redactSecret returns redactedValue for a non empty secret, the empty string as is.
+func redactSecret(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	return redactedValue
+}
+
+// formatRedacted implements fmt.Formatter for the types holding a secret: %#v prints goText (their GoString)
+// and every other verb prints text (their String, without the secrets) with the verb and its flags (%q quotes
+// it, %x hex-encodes it, %d reports a bad verb), so that no verb reaches the secrets by reflection.
+func formatRedacted(state fmt.State, verb rune, text, goText string) {
+	if verb == 'v' && state.Flag('#') {
+		_, _ = io.WriteString(state, goText)
+		return
+	}
+	_, _ = fmt.Fprintf(state, fmt.FormatString(state, verb), text)
+}
+
 // unlimitedSpeedBits is the value of the Speed meaning "no limit" (see UnlimitedSpeedLimit).
 const unlimitedSpeedBits = cunits.Bits(math.MaxUint64)
 
@@ -61,10 +99,16 @@ func UnlimitedSpeedLimit() Speed {
 }
 
 // Speed is a transfer rate or a speed limit. It wraps cunits.Speed (use its methods for the unit conversions)
-// and represents "no limit" with UnlimitedSpeedLimit(), printed as "unlimited".
+// and represents "no limit" with UnlimitedSpeedLimit(), printed as "unlimited". String prints the other
+// speeds in bits per second with a decimal prefix (e.g. "1.64 Mb/s"), as cunits does.
 //
 // As a limit, a zero Speed also means "no limit": the server reads a 0 limit as no limit, so the methods
 // setting a limit send a zero Speed as no limit, and the limits read back report UnlimitedSpeedLimit().
+//
+// Only the methods of Speed (IsUnlimited, ToBytes, String) know UnlimitedSpeedLimit(): it is the largest
+// cunits.Bits value (math.MaxUint64 bits per second), which the methods of the embedded cunits.Speed (Bytes,
+// GetHumanSizeRepresentation, ...) and any arithmetic on its bits treat as a huge speed. Check IsUnlimited
+// first.
 type Speed struct {
 	cunits.Speed // Speed value (bits per second, see cunits for the conversions)
 }
@@ -72,6 +116,12 @@ type Speed struct {
 // IsUnlimited reports whether the speed is UnlimitedSpeedLimit() ("no limit").
 func (s Speed) IsUnlimited() bool {
 	return s.Bits == unlimitedSpeedBits
+}
+
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model (e.g.
+// AddNewTorrentsOptions.UploadLimit).
+func (s Speed) Ptr() *Speed {
+	return &s
 }
 
 // ToBytes returns the speed in bytes per second (truncated), or -1 for UnlimitedSpeedLimit().

@@ -71,11 +71,11 @@ func (tcts TorrentCreatorTaskStatus) Ptr() *TorrentCreatorTaskStatus {
 type TorrentCreatorTaskOptions struct {
 	SourcePath          string         // File or folder to create the torrent from (absolute path on the server)
 	TorrentFilePath     *string        // Where the server saves the .torrent file; nil: a temporary file of the server (<temp dir>/.qBittorrent/file_.XXXXXX), only removed when the server exits
-	PieceSize           *cunits.Bits   // Piece size, nil or 0 for automatic
+	PieceSize           *cunits.Bits   // Piece size, nil or 0 for automatic (e.g. qbtapi.Bits(cunits.ImportInBytes(262144)))
 	Private             *bool          // True creates a private torrent (default false)
 	StartSeeding        *bool          // True adds the created torrent to the session (default true when TorrentFilePath is nil)
 	Comment             *string        // Torrent comment
-	Source              *string        // Torrent source field
+	Source              *string        // Torrent source field (ignored by qBittorrent 5.0.0 to 5.0.2, which write the comment in it instead; fixed in 5.0.3)
 	Trackers            [][]string     // Tracker URLs by tier, as for AddTorrentTrackers: the URLs of Trackers[i] get tier i (an empty Trackers[i] only skips tier i); see the URL encoding note above
 	URLSeeds            []string       // Web seed URLs, see the URL encoding note above
 	Format              *TorrentFormat // Torrent format (libtorrent ≥ 2.0, default hybrid)
@@ -236,7 +236,7 @@ type TorrentCreatorTask struct {
 	PieceSize           cunits.Bits              `json:"-"`                             // Requested piece size (0 for automatic), the actual one once finished
 	Private             bool                     `json:"private"`                       // True for a private torrent
 	Comment             string                   `json:"comment,omitempty"`             // Torrent comment
-	Source              string                   `json:"source,omitempty"`              // Torrent source field (qBittorrent 5.0 sends the comment here)
+	Source              string                   `json:"source,omitempty"`              // Torrent source field (qBittorrent 5.0.0 to 5.0.2 store the comment here, whatever the requested source: fixed in 5.0.3)
 	Trackers            [][]string               `json:"-"`                             // Tracker URLs by tier (Trackers[i] are the URLs of tier i), nil when none (on the wire: a flat list where an empty entry starts the next tier; the server sends [""] when none)
 	URLSeeds            []string                 `json:"urlSeeds,omitempty"`            // Web seed URLs (the server sends [""] when none)
 	Format              *TorrentFormat           `json:"format,omitempty"`              // Torrent format (servers built with libtorrent ≥ 2.0)

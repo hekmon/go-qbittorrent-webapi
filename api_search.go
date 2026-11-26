@@ -23,6 +23,41 @@ const (
 	searchListSeparator = "|"
 )
 
+// searchPluginNamesParameter joins plugin names for the `plugins` / `names` lists, refusing a name containing
+// the separator (the server would split it: plugin names never contain it).
+func searchPluginNamesParameter(names []string) (joined string, err error) {
+	for _, name := range names {
+		if strings.Contains(name, searchListSeparator) {
+			err = fmt.Errorf("plugin name %q contains %q, the separator of the list", name, searchListSeparator)
+			return
+		}
+	}
+	joined = strings.Join(names, searchListSeparator)
+	return
+}
+
+// searchPluginURLSchemes are the schemes of the plugin sources the server downloads (or reads) as URLs
+// (Net::DownloadManager::hasSupportedScheme): QUrl reads their percent-escapes, so "%7C" is the same URL as "|".
+var searchPluginURLSchemes = []string{"http:", "https:", "ftp:", "file:"}
+
+// searchPluginSourceParameter encodes a plugin source for the `sources` list: the separator percent-encoded
+// in a URL, refused in a path (the server reads a path as is).
+func searchPluginSourceParameter(source string) (encoded string, err error) {
+	if !strings.Contains(source, searchListSeparator) {
+		encoded = source
+		return
+	}
+	lowerSource := strings.ToLower(source)
+	for _, scheme := range searchPluginURLSchemes {
+		if strings.HasPrefix(lowerSource, scheme) {
+			encoded = strings.ReplaceAll(source, searchListSeparator, "%7C")
+			return
+		}
+	}
+	err = fmt.Errorf("plugin path %q contains %q, the separator of the list", source, searchListSeparator)
+	return
+}
+
 // Special plugins and category selectors understood by StartSearch.
 const (
 	SearchPluginsAll     = "all"     // Use every installed plugin (as the only element of the plugins list)
@@ -35,8 +70,9 @@ const (
 */
 
 // StartSearch starts a new search and returns the job ID. plugins is the list of the plugin names to use, or
-// a single SearchPluginsAll or SearchPluginsEnabled selector. category is a category ID supported by the
-// plugins (see SearchPlugin.SupportedCategories), or SearchCategoryAll.
+// a single SearchPluginsAll or SearchPluginsEnabled selector; a name containing "|" (the separator of the list)
+// is refused. category is a category ID supported by the plugins (see SearchPlugin.SupportedCategories), or
+// SearchCategoryAll.
 // The server returns a 409 Conflict HTTPError when Python is not available or when too many searches are
 // running.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#start-search
@@ -53,9 +89,14 @@ func (c *Client) StartSearch(ctx context.Context, pattern string, plugins []stri
 		err = errors.New("category can not be empty (use SearchCategoryAll for every category)")
 		return
 	}
+	pluginNames, err := searchPluginNamesParameter(plugins)
+	if err != nil {
+		err = fmt.Errorf("invalid plugins: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "start", map[string]string{
 		"pattern":  pattern,
-		"plugins":  strings.Join(plugins, searchListSeparator),
+		"plugins":  pluginNames,
 		"category": category,
 	}, nil)
 	if err != nil {
@@ -77,7 +118,7 @@ func (c *Client) StartSearch(ctx context.Context, pattern string, plugins []stri
 	Stop search
 */
 
-// StopSearch stops a running search job.
+// StopSearch stops a running search job. An unknown job gives a 404 HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#stop-search
 func (c *Client) StopSearch(ctx context.Context, id int) (err error) {
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "stop", map[string]string{
@@ -260,7 +301,7 @@ func (c *Client) GetSearchResults(ctx context.Context, id, limit, offset int) (r
 	Delete search
 */
 
-// DeleteSearch deletes a search job.
+// DeleteSearch deletes a search job. An unknown job gives a 404 HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#delete-search
 func (c *Client) DeleteSearch(ctx context.Context, id int) (err error) {
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "delete", map[string]string{
@@ -316,11 +357,21 @@ func (c *Client) GetSearchPlugins(ctx context.Context) (plugins []SearchPlugin, 
 */
 
 // InstallSearchPlugins installs one or more search plugins from the given sources (URLs or paths of the plugin
-// files as seen by the server) (search/installPlugin).
+// files as seen by the server) (search/installPlugin). The server reports no failure: it downloads the URLs in
+// the background, and a bad source or plugin only shows in the server log; list the plugins to check
+// (GetSearchPlugins). A "|" (the separator of the list) is percent-encoded in a URL (the same URL for the
+// server) and refused in a path.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#install-search-plugin
 func (c *Client) InstallSearchPlugins(ctx context.Context, sources []string) (err error) {
+	encoded := make([]string, len(sources))
+	for index, source := range sources {
+		if encoded[index], err = searchPluginSourceParameter(source); err != nil {
+			err = fmt.Errorf("invalid sources: %w", err)
+			return
+		}
+	}
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "installPlugin", map[string]string{
-		"sources": strings.Join(sources, searchListSeparator),
+		"sources": strings.Join(encoded, searchListSeparator),
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -336,11 +387,18 @@ func (c *Client) InstallSearchPlugins(ctx context.Context, sources []string) (er
 	Uninstall search plugin
 */
 
-// UninstallSearchPlugins uninstalls one or more search plugins by name (search/uninstallPlugin).
+// UninstallSearchPlugins uninstalls one or more search plugins by name (search/uninstallPlugin). The server
+// reports no failure (an unknown plugin is ignored, the others only show in the server log): list the plugins
+// to check (GetSearchPlugins). A name containing "|" (the separator of the list) is refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#uninstall-search-plugin
 func (c *Client) UninstallSearchPlugins(ctx context.Context, names []string) (err error) {
+	pluginNames, err := searchPluginNamesParameter(names)
+	if err != nil {
+		err = fmt.Errorf("invalid names: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "uninstallPlugin", map[string]string{
-		"names": strings.Join(names, searchListSeparator),
+		"names": pluginNames,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -357,11 +415,17 @@ func (c *Client) UninstallSearchPlugins(ctx context.Context, names []string) (er
 */
 
 // SetSearchPluginsEnabled enables (true) or disables (false) one or more search plugins by name
-// (search/enablePlugin).
+// (search/enablePlugin). The server reports no failure (an unknown plugin is ignored): list the plugins to
+// check (GetSearchPlugins). A name containing "|" (the separator of the list) is refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#enable-search-plugin
 func (c *Client) SetSearchPluginsEnabled(ctx context.Context, names []string, enabled bool) (err error) {
+	pluginNames, err := searchPluginNamesParameter(names)
+	if err != nil {
+		err = fmt.Errorf("invalid names: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "enablePlugin", map[string]string{
-		"names":  strings.Join(names, searchListSeparator),
+		"names":  pluginNames,
 		"enable": strconv.FormatBool(enabled),
 	}, nil)
 	if err != nil {

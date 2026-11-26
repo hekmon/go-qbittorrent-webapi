@@ -312,17 +312,18 @@ func TestSyncDomain(t *testing.T) {
 
 	// ── merged state over a running torrent ─────────────────
 	t.Run("main_data_state", func(t *testing.T) {
+		// the seeder never completes fixturePartial: the torrent downloads what it has, then stays connected to it
+		seeder := requireSeeder(t)
+		hash := fixturePartial.hash
 		const (
-			hash     = "08ada5a7a6183aae1e09d831df6748d566095a10"
 			tag      = "qbtapi-sync-tag"
 			category = "qbtapi-sync-cat"
 		)
-		torrentFile := downloadTestTorrentFile(t)
 		// cleanup leftovers, then add the torrent (started)
 		_ = c.DeleteTorrents(ctx, []string{hash}, true)
 		_ = c.DeleteCategories(ctx, []string{category})
 		_ = c.DeleteTags(ctx, []string{tag})
-		if _, err := c.AddNewTorrents(ctx, map[string][]byte{"sintel.torrent": torrentFile}, nil, &AddNewTorrentsOptions{
+		if _, err := c.AddNewTorrents(ctx, map[string][]byte{fixturePartial.fileName(): fixturePartial.data(t)}, nil, &AddNewTorrentsOptions{
 			SavePath:        String(serverScratchDir),
 			UseDownloadPath: Bool(false),
 		}); err != nil {
@@ -399,6 +400,64 @@ func TestSyncDomain(t *testing.T) {
 			time.Sleep(2 * time.Second)
 			converge("running", nil)
 		}
+		// ── torrent peers state (while the torrent runs, connected to the seeder, before it is ever stopped: the
+		// server waits a minute before reconnecting to a peer) ─────
+		// the peer countries stay unresolved: resolving them makes the server download its GeoIP database from
+		// the internet (and a local peer has no country). qBittorrent ≥ 5.2 then sends null countries, older
+		// servers no country keys: TorrentPeers.Apply leaves them empty (both shapes, and the change from
+		// resolved countries, are checked offline by peers_country_null).
+		prefs, err := c.GetApplicationPreferences(ctx)
+		if err != nil || prefs.ResolvePeerCountries == nil {
+			t.Fatalf("GetApplicationPreferences (resolve_peer_countries): %v", err)
+		}
+		if *prefs.ResolvePeerCountries {
+			t.Fatal("resolve_peer_countries is enabled on the server: the test would make it download its GeoIP database")
+		}
+		peers := TorrentPeers{Hash: hash}
+		var peersReference rawTorrentPeers
+		seenSeeder := false
+		for i := 0; i < 4 || (!seenSeeder && i < 30); i++ {
+			delta, err := c.SyncTorrentPeers(ctx, &peers)
+			if err != nil {
+				t.Fatalf("SyncTorrentPeers: %v", err)
+			}
+			raw := recorder.last(t, "torrentPeers")
+			var sent map[string]any
+			if err = json.Unmarshal(raw, &sent); err != nil {
+				t.Fatalf("decoding raw torrent peers: %v", err)
+			}
+			compareWireMaps(t, "peers", encodedKeys(t, delta), sent)
+			peersReference.apply(t, raw)
+			checkTorrentPeers(t, "peers", peers, peersReference)
+			if _, found := peers.Peers[seeder]; found {
+				seenSeeder = true
+			}
+			time.Sleep(time.Second)
+		}
+		t.Logf("torrent peers: rid=%d peers=%d show_flags=%v", peers.RID, len(peers.Peers), peers.ShowFlags)
+		if !seenSeeder {
+			t.Errorf("the seeder %s never listed among the peers of the running torrent: %v", seeder, slices.Sorted(maps.Keys(peers.Peers)))
+		}
+		if peers.ShowFlags {
+			t.Error("countries not resolved: ShowFlags true")
+		}
+		for address, peer := range peers.Peers {
+			if peer.Country != "" || peer.CountryCode != "" {
+				t.Errorf("countries not resolved: peer %s has the country %q (%q)", address, peer.Country, peer.CountryCode)
+			}
+		}
+
+		// ── torrent peers of two torrents polled alternately ─
+		// the server keeps a single peers sync state per session: each switch to the other torrent gets a full
+		// update. Here every peer of the running torrent leaves between its two polls, with a poll of a torrent
+		// without peers in between: a delta computed against the response of the other torrent would keep them
+		t.Run("torrent_peers_switch", func(t *testing.T) {
+			testTorrentPeersSwitch(t, c, ctx, hash)
+		})
+		if err := c.StartTorrents(ctx, []string{hash}); err != nil {
+			t.Fatalf("StartTorrents: %v", err)
+		}
+		converge("started (peers switch)", func(ti TorrentInfo) bool { return !isTorrentStopped(ti.State) })
 		limit := SpeedFromBytes(1048576)
 		if err := c.SetTorrentDownloadLimit(ctx, []string{hash}, limit); err != nil {
 			t.Fatalf("SetTorrentDownloadLimit: %v", err)
@@ -440,90 +499,6 @@ func TestSyncDomain(t *testing.T) {
 			t.Fatalf("SetTorrentDownloadLimit (unlimited): %v", err)
 		}
 		converge("unlimited", func(ti TorrentInfo) bool { return ti.DownloadSpeedLimit.IsUnlimited() })
-
-		// ── torrent peers state (while the torrent runs) ─────
-		peers := TorrentPeers{Hash: hash}
-		var peersReference rawTorrentPeers
-		for i := 0; i < 4; i++ {
-			delta, err := c.SyncTorrentPeers(ctx, &peers)
-			if err != nil {
-				t.Fatalf("SyncTorrentPeers: %v", err)
-			}
-			raw := recorder.last(t, "torrentPeers")
-			var sent map[string]any
-			if err = json.Unmarshal(raw, &sent); err != nil {
-				t.Fatalf("decoding raw torrent peers: %v", err)
-			}
-			compareWireMaps(t, "peers", encodedKeys(t, delta), sent)
-			peersReference.apply(t, raw)
-			checkTorrentPeers(t, "peers", peers, peersReference)
-			time.Sleep(time.Second)
-		}
-		t.Logf("torrent peers: rid=%d peers=%d show_flags=%v", peers.RID, len(peers.Peers), peers.ShowFlags)
-		// country resolution turned off: the merged peers lose their countries (qBittorrent ≥ 5.2 sends null
-		// countries, older servers stop sending them: TorrentPeers.Apply clears them while ShowFlags is false)
-		prefs, err := c.GetApplicationPreferences(ctx)
-		if err != nil || prefs.ResolvePeerCountries == nil {
-			t.Fatalf("GetApplicationPreferences (resolve_peer_countries): %v", err)
-		}
-		if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{ResolvePeerCountries: Bool(true)}); err != nil {
-			t.Fatalf("SetApplicationPreferences (resolve_peer_countries on): %v", err)
-		}
-		withCountry := 0
-		for deadline := time.Now().Add(15 * time.Second); withCountry == 0 && time.Now().Before(deadline); time.Sleep(time.Second) {
-			if _, err = c.SyncTorrentPeers(ctx, &peers); err != nil {
-				t.Fatalf("SyncTorrentPeers (countries on): %v", err)
-			}
-			peersReference.apply(t, recorder.last(t, "torrentPeers"))
-			for _, peer := range peers.Peers {
-				if peer.CountryCode != "" {
-					withCountry++
-				}
-			}
-		}
-		checkTorrentPeers(t, "peers (countries on)", peers, peersReference)
-		if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{ResolvePeerCountries: Bool(false)}); err != nil {
-			t.Fatalf("SetApplicationPreferences (resolve_peer_countries off): %v", err)
-		}
-		for i := 0; i < 3; i++ {
-			delta, err := c.SyncTorrentPeers(ctx, &peers)
-			if err != nil {
-				t.Fatalf("SyncTorrentPeers (countries off): %v", err)
-			}
-			raw := recorder.last(t, "torrentPeers")
-			var sent map[string]any
-			if err = json.Unmarshal(raw, &sent); err != nil {
-				t.Fatalf("decoding raw torrent peers: %v", err)
-			}
-			compareWireMaps(t, "peers (countries off)", encodedKeys(t, delta), sent)
-			peersReference.apply(t, raw)
-			checkTorrentPeers(t, "peers (countries off)", peers, peersReference)
-			time.Sleep(time.Second)
-		}
-		if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{ResolvePeerCountries: prefs.ResolvePeerCountries}); err != nil {
-			t.Fatalf("restoring resolve_peer_countries: %v", err)
-		}
-		if peers.ShowFlags {
-			t.Error("countries off: ShowFlags still true")
-		}
-		for address, peer := range peers.Peers {
-			if peer.Country != "" || peer.CountryCode != "" {
-				t.Errorf("countries off: peer %s still has the country %q (%q)", address, peer.Country, peer.CountryCode)
-			}
-		}
-		t.Logf("countries off: %d peers had a country before, %d peers now", withCountry, len(peers.Peers))
-
-		// ── torrent peers of two torrents polled alternately ─
-		// the server keeps a single peers sync state per session: each switch to the other torrent gets a full
-		// update. Here every peer of the running torrent leaves between its two polls, with a poll of a torrent
-		// without peers in between: a delta computed against the response of the other torrent would keep them
-		t.Run("torrent_peers_switch", func(t *testing.T) {
-			testTorrentPeersSwitch(t, c, ctx, hash)
-		})
-		if err := c.StartTorrents(ctx, []string{hash}); err != nil {
-			t.Fatalf("StartTorrents: %v", err)
-		}
-		converge("started (peers switch)", func(ti TorrentInfo) bool { return !isTorrentStopped(ti.State) })
 
 		if err := c.RemoveTorrentTags(ctx, []string{hash}, []string{tag}); err != nil {
 			t.Fatalf("RemoveTorrentTags: %v", err)
@@ -570,7 +545,7 @@ func TestSyncDomain(t *testing.T) {
 	}
 }
 
-// testTorrentPeersSwitch polls the peers of the running torrent hash (connected to its swarm) and of another
+// testTorrentPeersSwitch polls the peers of the running torrent hash (connected to the seeder) and of another
 // torrent without peers alternately, the running torrent being stopped (every peer leaves) between its two polls:
 // the switches get full updates, the merged states match fresh full updates, and a torrent polled again gets
 // deltas. It leaves the torrent hash stopped.
@@ -611,7 +586,7 @@ func testTorrentPeersSwitch(t *testing.T, c *Client, ctx context.Context, hash s
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Skip("the running torrent never got a peer: no swarm connectivity to test the peers switch")
+			t.Fatal("the running torrent never got a peer (the seeder of the setup)")
 		}
 	}
 	t.Logf("peers switch: %d peers on the running torrent (rid %d)", len(running.Peers), running.RID)

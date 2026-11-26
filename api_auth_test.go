@@ -112,6 +112,32 @@ func TestAuthenticationDomain(t *testing.T) {
 			t.Fatalf("Logout: %v", err)
 		}
 		exerciseClient(t, ctx, client, "qbtapi-auth-password")
+		// a POST with a form body as the first request after the session expired: the automatic login replays it
+		// with its body, on a fresh connection (without keep-alive, nothing else could rewind the body)
+		endpoint, err := url.Parse(os.Getenv("QBT_ADDR"))
+		if err != nil {
+			t.Fatalf("parsing QBT_ADDR: %v", err)
+		}
+		fresh, err := New(endpoint, PasswordAuth(user, pass), WithHTTPClient(&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}))
+		if err != nil {
+			t.Fatalf("New (no keep-alive): %v", err)
+		}
+		if err = fresh.Login(ctx); err != nil {
+			t.Fatalf("Login (no keep-alive): %v", err)
+		}
+		if err = fresh.Logout(ctx); err != nil { // the session is gone: the next request gets the 403 of a missing session
+			t.Fatalf("Logout (no keep-alive): %v", err)
+		}
+		const replayedTag = "qbtapi-auth-post-replay"
+		if err = fresh.CreateTags(ctx, []string{replayedTag}); err != nil {
+			t.Fatalf("CreateTags as the first request after the session expired: %v", err)
+		}
+		if tags, err := c.GetTags(ctx); err != nil || !slices.Contains(tags, replayedTag) {
+			t.Errorf("tag not created by the replayed POST: %v (%v)", tags, err)
+		}
+		if err = fresh.DeleteTags(ctx, []string{replayedTag}); err != nil {
+			t.Fatalf("DeleteTags (no keep-alive): %v", err)
+		}
 		// concurrent requests on an expired session trigger a single login
 		if err := client.Logout(ctx); err != nil {
 			t.Fatalf("Logout: %v", err)
@@ -142,7 +168,8 @@ func TestAuthenticationDomain(t *testing.T) {
 		// concurrent requests share a single automatic login, later requests do not log in again, an explicit
 		// Login always does: two failed attempts in all
 		isRejection := func(err error) bool {
-			return err != nil && ((atLeast52 && isHTTPStatus(err, http.StatusUnauthorized)) || (!atLeast52 && strings.Contains(err.Error(), "Fails.")))
+			return errors.Is(err, ErrCredentialsRejected) &&
+				((atLeast52 && isHTTPStatus(err, http.StatusUnauthorized)) || (!atLeast52 && strings.Contains(err.Error(), "Fails.")))
 		}
 		wrong := newTestClientWithAuth(t, PasswordAuth(user, pass+"-wrong"))
 		wrongErrs := make(chan error, 8)
@@ -164,7 +191,7 @@ func TestAuthenticationDomain(t *testing.T) {
 		if _, err := wrong.GetApplicationVersion(ctx); !isRejection(err) || !strings.Contains(err.Error(), "auto login failed") {
 			t.Errorf("request after the rejected login: %v", err)
 		}
-		err := wrong.Login(ctx)
+		err = wrong.Login(ctx)
 		if !isRejection(err) {
 			t.Errorf("Login with a wrong password: %v", err)
 		}
@@ -189,10 +216,6 @@ func TestAuthenticationDomain(t *testing.T) {
 		// any other 403 (here AccessDenied: the server user cannot write to "/") is returned as is: no login,
 		// no replay of the request
 		counting := &requestCounter{transport: cleanhttp.DefaultPooledTransport()}
-		endpoint, err := url.Parse(os.Getenv("QBT_ADDR"))
-		if err != nil {
-			t.Fatalf("parsing QBT_ADDR: %v", err)
-		}
 		counted, err := New(endpoint, PasswordAuth(user, pass), WithHTTPClient(&http.Client{Transport: counting}))
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -210,6 +233,69 @@ func TestAuthenticationDomain(t *testing.T) {
 		}
 		if err = counted.Logout(ctx); err != nil {
 			t.Fatalf("Logout: %v", err)
+		}
+	})
+
+	// ── Login checks the credentials, even with a valid session ─
+	// (the server answers "Ok." to the login of a valid session without checking them: the client sends its
+	// logins without the session cookie). The WebUI password is changed, then restored with the session of c.
+	t.Run("login_checks_credentials", func(t *testing.T) {
+		if user == "" || pass == "" {
+			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
+		}
+		clients := map[string]*Client{"password": newTestClientWithAuth(t, PasswordAuth(user, pass))}
+		if atLeast52 {
+			clients["basic"] = newTestClientWithAuth(t, BasicAuth(user, pass))
+		}
+		for mode, client := range clients {
+			if err := client.Login(ctx); err != nil {
+				t.Fatalf("%s: Login: %v", mode, err)
+			}
+			if _, err := client.GetApplicationVersion(ctx); err != nil {
+				t.Fatalf("%s: GetApplicationVersion: %v", mode, err)
+			}
+		}
+		_, lastLogID = logMessagesSince(t, ctx, c, lastLogID)
+		changed := false
+		defer func() {
+			if !changed {
+				return
+			}
+			// restore the password with the session of c, then check it with a fresh login (which also resets
+			// the failed login counter of the test client IP)
+			if err := c.SetApplicationPreferences(ctx, ApplicationPreferences{WebUIPassword: String(pass)}); err != nil {
+				t.Fatalf("restoring the WebUI password: %v", err)
+			}
+			resetFailedLogins(t, ctx, user, pass)
+		}()
+		if err := c.SetApplicationPreferences(ctx, ApplicationPreferences{WebUIPassword: String(pass + "-changed")}); err != nil {
+			t.Fatalf("changing the WebUI password: %v", err)
+		}
+		changed = true
+		for mode, client := range clients {
+			// the session is still valid, the credentials are not
+			if _, err := client.GetApplicationVersion(ctx); err != nil {
+				t.Errorf("%s: request on the session opened before the password change: %v", mode, err)
+			}
+			err := client.Login(ctx)
+			if !errors.Is(err, ErrCredentialsRejected) || (atLeast52 && !isHTTPStatus(err, http.StatusUnauthorized)) {
+				t.Errorf("%s: Login with the old password: expected ErrCredentialsRejected, got %v", mode, err)
+			}
+		}
+		if err := c.SetApplicationPreferences(ctx, ApplicationPreferences{WebUIPassword: String(pass)}); err != nil {
+			t.Fatalf("restoring the WebUI password: %v", err)
+		}
+		changed = false
+		resetFailedLogins(t, ctx, user, pass)
+		for mode, client := range clients {
+			if err := client.Login(ctx); err != nil {
+				t.Errorf("%s: Login after restoring the password: %v", mode, err)
+			}
+		}
+		messages, newLastID := logMessagesSince(t, ctx, c, lastLogID)
+		lastLogID = newLastID
+		if failures := countContaining(messages, "WebAPI login failure. Reason: invalid credentials"); failures != len(clients) {
+			t.Errorf("%d failed logins logged, want %d (one per client): %q", failures, len(clients), messages)
 		}
 	})
 

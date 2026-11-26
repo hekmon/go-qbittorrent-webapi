@@ -3,20 +3,47 @@ package qbtapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
+	"os"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-// testRSSFeedURL is a stable public RSS 2.0 feed (Arch Linux news).
-const testRSSFeedURL = "https://archlinux.org/feeds/news/"
+// rssPlaceholderFeedURL is the URL of the feed of the RSS tree tests without the fixture server: a closed local
+// port (the feeds are only fetched by feed_data and rule_downloads_new_article, which need the fixture server).
+const rssPlaceholderFeedURL = "http://127.0.0.1:1/qbtapi/feed.xml"
+
+// rssStaticFeedArticles are the articles of the static feed of testdata/fixture_server.py (base: the fixture
+// server URL as seen by the server), as decoded: the third item has an <isRead>yes</isRead> element, which the
+// server keeps as the text "yes" (read as true, as the server reads it).
+func rssStaticFeedArticles(base string) []RSSArticle {
+	const date = 1795600000 // the pubDate of the first item, the next ones a day earlier each
+	articles := make([]RSSArticle, 3)
+	for index, name := range []string{"one", "two", "three"} {
+		id := fmt.Sprintf("qbtapi-static-%d", index+1)
+		articles[index] = RSSArticle{ID: id, Date: time.Unix(date-int64(index)*86400, 0), Title: "qbtapi static item " + name,
+			Description: []string{"first item", "second item", "third item, with an isRead element"}[index],
+			TorrentURL:  base + "/generated/" + id + ".torrent", Link: base + "/" + id, IsRead: index == 2}
+	}
+	articles[0].Extra = map[string]string{"creator": "qbtapi creator"}
+	return articles
+}
 
 func TestRSSDomain(t *testing.T) {
 	c := newTestClient(t)
 	ctx := context.Background()
 	atLeast53 := serverVersionAtLeast(t, c, ctx, 5, 3)
+	// the feed of the RSS tree: the static feed of the fixture server (fetched by feed_data) when it is set
+	testRSSFeedURL := rssPlaceholderFeedURL
+	if base := os.Getenv("QBT_TEST_FIXTURES_URL"); base != "" {
+		testRSSFeedURL = strings.TrimSuffix(base, "/") + "/feeds/static.xml"
+	}
 
 	// Cleanup leftovers from previous runs
 	_ = c.DeleteRSSItem(ctx, "test-folder")
@@ -150,8 +177,9 @@ func TestRSSDomain(t *testing.T) {
 		}
 	})
 
-	// ── feed data (needs RSS processing, network dependent) ─
+	// ── feed data (needs RSS processing and the fixture server) ─
 	t.Run("feed_data", func(t *testing.T) {
+		base := fixturesURL(t)
 		prefs, err := c.GetApplicationPreferences(ctx)
 		if err != nil {
 			t.Fatalf("GetApplicationPreferences: %v", err)
@@ -189,54 +217,80 @@ func TestRSSDomain(t *testing.T) {
 			time.Sleep(time.Second)
 		}
 		if feed.HasError {
-			t.Fatalf("feed %s could not be downloaded or parsed (network?)", testRSSFeedURL)
+			t.Fatalf("feed %s could not be downloaded or parsed", testRSSFeedURL)
 		}
 		t.Logf("feed %q: %d articles, last build date %q", feed.Title, len(feed.Articles), feed.LastBuildDate)
-		if feed.Title == "" {
-			t.Error("feed title is empty")
+		if feed.Title != "qbtapi static feed" || feed.LastBuildDate != "Wed, 25 Nov 2026 10:00:00 +0000" || !feed.HasData {
+			t.Errorf("feed data not decoded: %+v", *feed)
 		}
-		for i, article := range feed.Articles {
-			if article.ID == "" || article.Title == "" || article.TorrentURL == "" || article.Date.IsZero() || article.IsRead {
-				t.Errorf("article %d not decoded: %+v", i, article)
+		// articles by ID (the server lists them in its own order)
+		articlesByID := func(articles []RSSArticle) map[string]RSSArticle {
+			byID := make(map[string]RSSArticle, len(articles))
+			for _, article := range articles {
+				byID[article.ID] = article
+			}
+			return byID
+		}
+		wantArticles := rssStaticFeedArticles(base)
+		checkArticles := func(label string, articles []RSSArticle, read func(id string) bool) {
+			t.Helper()
+			got := articlesByID(articles)
+			if len(got) != len(wantArticles) {
+				t.Errorf("%s: articles %v, want %d", label, slices.Sorted(maps.Keys(got)), len(wantArticles))
+			}
+			for _, want := range wantArticles {
+				want.IsRead = read(want.ID)
+				article, wantDate := got[want.ID], want.Date
+				sameDate := article.Date.Equal(wantDate) // the zone of the dates differs (the server writes +0000)
+				article.Date, want.Date = time.Time{}, time.Time{}
+				if !sameDate || !reflect.DeepEqual(article, want) {
+					t.Errorf("%s: article %s\n got %+v (date %v)\nwant %+v (date %v)", label, want.ID, article, got[want.ID].Date, want, wantDate)
+				}
 			}
 		}
+		checkArticles("articles", feed.Articles, func(id string) bool { return id == "qbtapi-static-3" })
+		// every key is encoded back as sent, but the isRead text: encoded as the boolean the server reads
 		raw := getRawJSON(t, c, ctx, rssAPIName, "items", map[string]string{"withData": "true"})
 		var decoded RSSFolder
 		decodeRaw(t, raw, &decoded)
+		sent := raw.(map[string]any)["test-folder-moved"].(map[string]any)["test-feed"].(map[string]any)
+		readTexts := 0
+		for _, article := range sent["articles"].([]any) {
+			if fields := article.(map[string]any); fields["isRead"] == "yes" {
+				fields["isRead"] = true
+				readTexts++
+			}
+		}
+		if readTexts != 1 {
+			t.Errorf("the server sent %d isRead texts, want 1 (the <isRead> element of the third item)", readTexts)
+		}
 		if encoded := encodedKeys(t, decoded); !reflect.DeepEqual(encoded, raw) {
-			t.Errorf("RSS tree with data not encoded back as sent")
+			t.Errorf("RSS tree with data not encoded back as sent:\n got %v\nwant %v", encoded, raw)
 		}
 
 		// mark one article, then the whole feed, as read
-		articleID := feed.Articles[0].ID
-		if err = c.MarkRSSItemAsRead(ctx, feedPath, articleID); err != nil {
+		if err = c.MarkRSSItemAsRead(ctx, feedPath, "qbtapi-static-1"); err != nil {
 			t.Fatalf("MarkRSSItemAsRead (article): %v", err)
 		}
 		items, err := c.GetRSSItems(ctx, true)
 		if err != nil {
 			t.Fatalf("GetRSSItems (after mark article): %v", err)
 		}
-		for _, article := range items["test-folder-moved"].Folder["test-feed"].Feed.Articles {
-			if article.IsRead != (article.ID == articleID) {
-				t.Errorf("article %q: read=%v after marking %q as read", article.ID, article.IsRead, articleID)
-			}
-		}
+		checkArticles("after marking an article", items["test-folder-moved"].Folder["test-feed"].Feed.Articles, func(id string) bool {
+			return id == "qbtapi-static-1" || id == "qbtapi-static-3"
+		})
 		if err = c.MarkRSSItemAsRead(ctx, feedPath, ""); err != nil {
 			t.Fatalf("MarkRSSItemAsRead (feed): %v", err)
 		}
 		if items, err = c.GetRSSItems(ctx, true); err != nil {
 			t.Fatalf("GetRSSItems (after mark feed): %v", err)
 		}
-		for _, article := range items["test-folder-moved"].Folder["test-feed"].Feed.Articles {
-			if !article.IsRead {
-				t.Errorf("article %q not read after marking the feed as read", article.ID)
-			}
-		}
+		checkArticles("after marking the feed", items["test-folder-moved"].Folder["test-feed"].Feed.Articles, func(string) bool { return true })
 
 		// matching articles of a rule
 		if err = c.SetRSSAutoDownloadingRule(ctx, "test-rule", RSSAutoDownloadingRule{
 			Enabled:       false,
-			MustContain:   "*",
+			MustContain:   "item two",
 			AffectedFeeds: []string{testRSSFeedURL},
 		}); err != nil {
 			t.Fatalf("SetRSSAutoDownloadingRule: %v", err)
@@ -246,10 +300,14 @@ func TestRSSDomain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetRSSArticlesMatchingRule: %v", err)
 		}
-		t.Logf("articles matching the rule: %v feeds", len(matching))
-		if len(matching) == 0 {
-			t.Error("no article matches a rule accepting everything")
+		if want := map[string][]string{"test-feed": {"qbtapi static item two"}}; !reflect.DeepEqual(matching, want) {
+			t.Errorf("articles matching the rule: %v, want %v", matching, want)
 		}
+	})
+
+	// ── an auto-downloading rule adds the torrent of a new article, with its torrent params ─
+	t.Run("rule_downloads_new_article", func(t *testing.T) {
+		testRSSRuleDownload(t, c, ctx, fixturesURL(t))
 	})
 
 	// ── remove folder (and the feed it contains) ────────────
@@ -264,23 +322,34 @@ func TestRSSDomain(t *testing.T) {
 		t.Fatalf("folder 'test-folder-moved' still exists after removal")
 	}
 
-	// ── auto-downloading rules: legacy fields ───────────────
+	// ── auto-downloading rules: legacy keys only (an old rules file) ─
+	// a rule without torrentParams: the server reads its legacy keys into its torrent options, which the
+	// library decodes the same way (the rule read back carries the TorrentParams fields the payload decodes to)
 	ruleName := "test-rule"
 	lastMatch := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.FixedZone("", 3600))
-	rule := RSSAutoDownloadingRule{
-		Enabled:          true,
-		Priority:         3,
-		MustContain:      "test",
-		MustNotContain:   "nope",
-		AffectedFeeds:    []string{testRSSFeedURL},
-		IgnoreDays:       2,
-		LastMatch:        lastMatch,
-		AddPaused:        Bool(true),
-		AssignedCategory: "",
-		SavePath:         "/downloads/rss",
+	legacyDefinition, err := json.Marshal(map[string]any{
+		"enabled": true, "priority": 3, "mustContain": "test", "mustNotContain": "nope", "affectedFeeds": []string{testRSSFeedURL},
+		"ignoreDays": 2, "lastMatch": formatRSSDate(lastMatch),
+		"addPaused": true, "assignedCategory": "rss-legacy", "savePath": "/downloads/rss", "torrentContentLayout": "Subfolder",
+	})
+	if err != nil {
+		t.Fatalf("encoding the legacy rule: %v", err)
 	}
-	if err := c.SetRSSAutoDownloadingRule(ctx, ruleName, rule); err != nil {
-		t.Fatalf("SetRSSAutoDownloadingRule: %v", err)
+	var legacyRule RSSAutoDownloadingRule
+	if err = json.Unmarshal(legacyDefinition, &legacyRule); err != nil {
+		t.Fatalf("decoding the legacy rule: %v", err)
+	}
+	wantParams := RSSTorrentParams{SavePath: String("/downloads/rss"), Category: String("rss-legacy"), Stopped: Bool(true),
+		UseAutoTMM: Bool(false), ContentLayout: ContentLayoutSubfolder.Ptr()}
+	if !reflect.DeepEqual(legacyRule.TorrentParams, &wantParams) {
+		t.Fatalf("legacy keys decoded into %+v, want %+v", legacyRule.TorrentParams, wantParams)
+	}
+	setRule, err := c.requestBuild(ctx, "POST", rssAPIName, "setRule", map[string]string{"ruleName": ruleName, "ruleDef": string(legacyDefinition)}, nil)
+	if err != nil {
+		t.Fatalf("building rss/setRule: %v", err)
+	}
+	if err = c.requestExecute(setRule, nil, true); err != nil {
+		t.Fatalf("rss/setRule (legacy keys): %v", err)
 	}
 	rules, err := c.GetRSSAutoDownloadingRules(ctx)
 	if err != nil {
@@ -291,10 +360,21 @@ func TestRSSDomain(t *testing.T) {
 		t.Fatalf("rule %q not found after creation", ruleName)
 	}
 	if !got.Enabled || got.Priority != 3 || got.MustContain != "test" || got.MustNotContain != "nope" || got.IgnoreDays != 2 ||
-		!got.LastMatch.Equal(lastMatch) || got.AddPaused == nil || !*got.AddPaused || got.SavePath != "/downloads/rss" ||
-		got.TorrentParams == nil || got.TorrentParams.Stopped == nil || !*got.TorrentParams.Stopped ||
-		got.TorrentParams.SavePath == nil || *got.TorrentParams.SavePath != "/downloads/rss" {
-		t.Errorf("rule not stored as set: %+v (torrent params %+v)", got, got.TorrentParams)
+		!got.LastMatch.Equal(lastMatch) || got.TorrentParams == nil {
+		t.Fatalf("rule not stored as set: %+v (torrent params %+v)", got, got.TorrentParams)
+	}
+	stored := *got.TorrentParams
+	if !reflect.DeepEqual(stored.SavePath, wantParams.SavePath) || !reflect.DeepEqual(stored.Category, wantParams.Category) ||
+		!reflect.DeepEqual(stored.Stopped, wantParams.Stopped) || !reflect.DeepEqual(stored.UseAutoTMM, wantParams.UseAutoTMM) ||
+		!reflect.DeepEqual(stored.ContentLayout, wantParams.ContentLayout) {
+		t.Errorf("the server read the legacy keys into %+v, the library into %+v", stored, wantParams)
+	}
+	// the rule sent back (torrentParams only) changes nothing
+	if err = c.SetRSSAutoDownloadingRule(ctx, ruleName, got); err != nil {
+		t.Fatalf("SetRSSAutoDownloadingRule (legacy rule read back): %v", err)
+	}
+	if again, err := c.GetRSSAutoDownloadingRules(ctx); err != nil || !reflect.DeepEqual(encodedKeys(t, again[ruleName]), encodedKeys(t, got)) {
+		t.Errorf("rule changed by sending it back: %+v (%v)", again[ruleName], err)
 	}
 
 	// ── auto-downloading rules: typed torrent params ────────
@@ -307,7 +387,7 @@ func TestRSSDomain(t *testing.T) {
 			Tags:             []string{"rss-a", "rss-b"},
 			Stopped:          Bool(true),
 			ContentLayout:    ContentLayoutNoSubfolder.Ptr(),
-			UploadLimit:      func() *Speed { s := SpeedFromBytes(1048576); return &s }(),
+			UploadLimit:      SpeedFromBytes(1048576).Ptr(),
 			RatioLimit:       Float64(2),
 			SeedingTimeLimit: Duration(90 * time.Minute),
 			OperatingMode:    TorrentOperatingModeForced.Ptr(),
@@ -348,8 +428,16 @@ func TestRSSDomain(t *testing.T) {
 	for name, raw := range before {
 		var decoded RSSAutoDownloadingRule
 		decodeRaw(t, raw, &decoded)
-		if encoded := encodedKeys(t, decoded); !reflect.DeepEqual(encoded, raw) {
-			t.Errorf("rule %q not encoded back as sent:\n got %v\nwant %v", name, encoded, raw)
+		// the legacy keys repeat a part of torrentParams: not mapped, not encoded
+		sent := maps.Clone(raw.(map[string]any))
+		for _, legacyKey := range []string{"savePath", "assignedCategory", "addPaused", "torrentContentLayout"} {
+			if _, found := sent[legacyKey]; !found {
+				t.Errorf("rule %q: legacy key %q not sent by the server", name, legacyKey)
+			}
+			delete(sent, legacyKey)
+		}
+		if encoded := encodedKeys(t, decoded); !reflect.DeepEqual(encoded, sent) {
+			t.Errorf("rule %q not encoded back as sent:\n got %v\nwant %v", name, encoded, sent)
 		}
 	}
 
@@ -441,6 +529,154 @@ func TestRSSDomain(t *testing.T) {
 	for _, name := range []string{newRuleName, "test-rule-params"} {
 		if _, ok := rules[name]; ok {
 			t.Fatalf("rule %q still exists after removal", name)
+		}
+	}
+}
+
+// testRSSRuleDownload adds a growing feed of the fixture server (one more item each time it is fetched), sets an
+// auto-downloading rule matching only the item the next refresh brings, refreshes the feed, then checks that the
+// server downloaded the torrent of that article (from the fixture server) and added it with the torrent params of
+// the rule.
+func testRSSRuleDownload(t *testing.T, c *Client, ctx context.Context, base string) {
+	atLeast52 := serverVersionAtLeast(t, c, ctx, 5, 2)
+	atLeast53 := serverVersionAtLeast(t, c, ctx, 5, 3)
+	prefs, err := c.GetApplicationPreferences(ctx)
+	if err != nil {
+		t.Fatalf("GetApplicationPreferences: %v", err)
+	}
+	restore := ApplicationPreferences{RSSProcessingEnabled: prefs.RSSProcessingEnabled, RSSAutoDownloadingEnabled: prefs.RSSAutoDownloadingEnabled}
+	defer func() {
+		if err := c.SetApplicationPreferences(ctx, restore); err != nil {
+			t.Errorf("restoring the RSS preferences: %v", err)
+		}
+	}()
+	if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{RSSProcessingEnabled: Bool(true), RSSAutoDownloadingEnabled: Bool(true)}); err != nil {
+		t.Fatalf("enabling RSS processing and auto-downloading: %v", err)
+	}
+	token := "t" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	feedURL, feedName, ruleName := base+"/feeds/growing/"+token+".xml", "qbtapi-growing-"+token, "qbtapi-rule-"+token
+	const category, tag = "qbtapi-rss-category", "qbtapi-rss-tag"
+	savePath := serverScratchDir // not the default save path (the torrent has no data: no folder is created)
+	var addedHash string
+	defer func() {
+		if addedHash != "" {
+			_ = c.DeleteTorrents(ctx, []string{addedHash}, true)
+		}
+		_ = c.DeleteRSSAutoDownloadingRule(ctx, ruleName)
+		_ = c.DeleteRSSItem(ctx, feedName)
+		_ = c.DeleteCategories(ctx, []string{category})
+		_ = c.DeleteTags(ctx, []string{tag})
+	}()
+	// articles returns the articles of the feed once it is loaded
+	articles := func() []RSSArticle {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+			items, err := c.GetRSSItems(ctx, true)
+			if err != nil {
+				t.Fatalf("GetRSSItems: %v", err)
+			}
+			if feed := items[feedName].Feed; feed != nil && !feed.IsLoading && len(feed.Articles) > 0 {
+				if feed.HasError {
+					t.Fatalf("feed %s could not be downloaded or parsed", feedURL)
+				}
+				return feed.Articles
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("feed %s not loaded after 30s: %+v", feedURL, items[feedName])
+			}
+		}
+	}
+	// RSS processing is enabled: the feed is fetched when added
+	if err = c.AddRSSFeed(ctx, feedURL, &AddRSSFeedOptions{Path: String(feedName)}); err != nil {
+		t.Fatalf("AddRSSFeed: %v", err)
+	}
+	before := articles()
+	// the rule matches the article of the next refresh only (the fetches add items 1, 2, ...)
+	next := len(before) + 1
+	title := fmt.Sprintf("qbtapi growing %s item %04d", token, next)
+	_, addedHash = generatedTorrentFile(fmt.Sprintf("qbtapi-rss-%s-%d", token, next))
+	params := RSSTorrentParams{
+		Category:                 String(category),
+		Tags:                     []string{tag},
+		SavePath:                 String(savePath),
+		UseAutoTMM:               Bool(false),
+		Stopped:                  Bool(true),
+		ContentLayout:            ContentLayoutSubfolder.Ptr(),
+		UploadLimit:              SpeedFromBytes(1048576).Ptr(),
+		DownloadLimit:            SpeedFromBytes(2097152).Ptr(),
+		RatioLimit:               Float64(1.5),
+		SeedingTimeLimit:         Duration(90 * time.Minute),
+		InactiveSeedingTimeLimit: Duration(NoSeedingTimeLimit),
+		ShareLimitAction:         ShareLimitActionStop.Ptr(),
+		ShareLimitsMode:          ShareLimitsModeMatchAll.Ptr(),
+	}
+	if err = c.SetRSSAutoDownloadingRule(ctx, ruleName, RSSAutoDownloadingRule{
+		Enabled: true, MustContain: title, AffectedFeeds: []string{feedURL}, TorrentParams: &params,
+	}); err != nil {
+		t.Fatalf("SetRSSAutoDownloadingRule: %v", err)
+	}
+	if err = c.RefreshRSSItem(ctx, feedName); err != nil {
+		t.Fatalf("RefreshRSSItem: %v", err)
+	}
+	ti, found := waitTorrent(t, c, ctx, addedHash, func(ti TorrentInfo) bool { return isTorrentStopped(ti.State) }, 60*time.Second)
+	if ti == nil {
+		t.Fatalf("the torrent of the new article %q was not added (%d articles now)", title, len(articles()))
+	}
+	if !found {
+		t.Errorf("the torrent of the new article is not stopped: %q", ti.State)
+	}
+	// the torrent params of the rule, read back on the added torrent
+	if ti.Category != category || !slices.Equal(ti.Tags, []string{tag}) || ti.SavePath != savePath || ti.AutoTMM || !isTorrentStopped(ti.State) {
+		t.Errorf("added torrent: category %q, tags %v, save path %q, auto TMM %v, state %q; want %q, [%s], %q, false, stopped",
+			ti.Category, ti.Tags, ti.SavePath, ti.AutoTMM, ti.State, category, tag, savePath)
+	}
+	if ti.UploadSpeedLimit != *params.UploadLimit || ti.DownloadSpeedLimit != *params.DownloadLimit {
+		t.Errorf("added torrent: speed limits up %v, down %v; want %v, %v", ti.UploadSpeedLimit, ti.DownloadSpeedLimit, *params.UploadLimit, *params.DownloadLimit)
+	}
+	if ti.RatioLimit != 1.5 || ti.SeedingTimeLimit != 90*time.Minute || ti.InactiveSeedingTimeLimit != NoSeedingTimeLimit {
+		t.Errorf("added torrent: share limits ratio %v, seeding %v, inactive %v", ti.RatioLimit, ti.SeedingTimeLimit, ti.InactiveSeedingTimeLimit)
+	}
+	if atLeast52 && ti.ShareLimitAction != ShareLimitActionStop {
+		t.Errorf("added torrent: share limit action %q, want %q", ti.ShareLimitAction, ShareLimitActionStop)
+	}
+	if atLeast53 && ti.ShareLimitsMode != ShareLimitsModeMatchAll {
+		t.Errorf("added torrent: share limits mode %q, want %q", ti.ShareLimitsMode, ShareLimitsModeMatchAll)
+	}
+	// the Subfolder content layout gives the single file a folder named after it
+	name := fmt.Sprintf("qbtapi-rss-%s-%d", token, next)
+	if contents := fileContents(t, c, ctx, addedHash); len(contents) != 1 || contents[name+"/"+name].Name == "" {
+		t.Errorf("added torrent: files %v, want %s/%s", slices.Sorted(maps.Keys(contents)), name, name)
+	}
+	// only that article was downloaded, and the rule records its match
+	for _, article := range before {
+		_, otherHash := generatedTorrentFile(strings.TrimSuffix(strings.TrimPrefix(article.TorrentURL, base+"/generated/"), ".torrent"))
+		if _, present := waitTorrent(t, c, ctx, otherHash, nil, 0); present {
+			t.Errorf("the torrent of the article %q was added too", article.Title)
+			_ = c.DeleteTorrents(ctx, []string{otherHash}, true)
+		}
+	}
+	// the rule records the date of the article it matched (rss_autodownloadrule.cpp, AutoDownloadRule::accepts)
+	rules, err := c.GetRSSAutoDownloadingRules(ctx)
+	if err != nil {
+		t.Fatalf("GetRSSAutoDownloadingRules: %v", err)
+	}
+	if rule, published := rules[ruleName], time.Unix(1795600000+int64(next)*3600, 0); !rule.LastMatch.Equal(published) {
+		t.Errorf("rule last match %v, want the date of the article %v", rule.LastMatch, published)
+	}
+	// the downloaded article is marked as read once its torrent is added, the others are not
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		var read []string
+		for _, article := range articles() {
+			if article.IsRead {
+				read = append(read, article.Title)
+			}
+		}
+		if slices.Equal(read, []string{title}) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("articles read %q, want only %q", read, title)
+			break
 		}
 	}
 }

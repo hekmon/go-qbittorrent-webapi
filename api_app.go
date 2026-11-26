@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/hekmon/cunits/v3"
 )
@@ -22,30 +23,37 @@ const (
 	applicationAPIName = "app"
 )
 
-// GetApplicationVersion returns the application version.
+// GetApplicationVersion returns the application version, without the "v" the server writes ("5.3.1" for the
+// server answer "v5.3.1", see ParseVersion). Compare it with Version.AtLeast, e.g. with the minimum version a
+// method documents or MinSupportedQBittorrentVersion.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-application-version
-func (c *Client) GetApplicationVersion(ctx context.Context) (version string, err error) {
-	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "version", nil, nil)
-	if err != nil {
-		err = fmt.Errorf("building request failed: %w", err)
-		return
-	}
-	if err = c.requestExecute(req, &version, true); err != nil {
-		err = fmt.Errorf("executing request failed: %w", err)
-	}
+func (c *Client) GetApplicationVersion(ctx context.Context) (version Version, err error) {
+	version, err = c.getVersion(ctx, "version")
 	return
 }
 
-// GetAPIVersion returns the WebAPI version.
+// GetAPIVersion returns the WebAPI version (e.g. "2.11.4"; "2.12.0" for the server answer "2.12", see
+// ParseVersion). Compare it with Version.AtLeast, e.g. with MinSupportedWebAPIVersion.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-api-version
-func (c *Client) GetAPIVersion(ctx context.Context) (version string, err error) {
-	req, err := c.requestBuild(ctx, "GET", applicationAPIName, "webapiVersion", nil, nil)
+func (c *Client) GetAPIVersion(ctx context.Context) (version Version, err error) {
+	version, err = c.getVersion(ctx, "webapiVersion")
+	return
+}
+
+// getVersion is the shared implementation of GetApplicationVersion and GetAPIVersion.
+func (c *Client) getVersion(ctx context.Context, methodName string) (version Version, err error) {
+	req, err := c.requestBuild(ctx, "GET", applicationAPIName, methodName, nil, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
 		return
 	}
-	if err = c.requestExecute(req, &version, true); err != nil {
+	var raw string
+	if err = c.requestExecute(req, &raw, true); err != nil {
 		err = fmt.Errorf("executing request failed: %w", err)
+		return
+	}
+	if version, err = ParseVersion(raw); err != nil {
+		err = fmt.Errorf("parsing the version the server sent failed: %w", err)
 	}
 	return
 }
@@ -122,13 +130,34 @@ func (c *Client) GetApplicationPreferences(ctx context.Context) (appPrefs Applic
 //   - share limits (MaxRatioEnabled / MaxRatio, MaxSeedingTimeEnabled / MaxSeedingTime,
 //     MaxInactiveSeedingTimeEnabled / MaxInactiveSeedingTime): a false *Enabled field disables the limit
 //     whatever its value. To set a limit, send the *Enabled field as true together with the value:
-//     qBittorrent ≤ 5.1 ignores the value sent alone, qBittorrent ≥ 5.2 accepts the value alone.
+//     qBittorrent ≤ 5.1 ignores the value sent alone, qBittorrent ≥ 5.2 accepts the value alone. A true
+//     *Enabled field without its value is refused before any request: qBittorrent ≤ 5.1 would read the absent
+//     value as 0 and every seeding torrent would reach the limit at once (and be stopped, or removed with
+//     MaxRatioAct), qBittorrent ≥ 5.2 ignores it.
 //   - scheduler times (ScheduleFromHour / ScheduleFromMin, ScheduleToHour / ScheduleToMin): an hour is only
 //     applied when its minute is sent too.
 //   - RandomPort: true picks a random listening port and makes the server ignore ListenPort.
 //
+// The WebUI credentials are checked before any request with the rules of qBittorrent ≥ 5.2 (also those of
+// the WebUI of every v5 version): WebUIUsername of at least 3 characters (UTF-16 code units) without ":",
+// WebUIPassword of at least 6. A 400 HTTPError can still mean a partial update: the server applies the keys
+// in order and stops at the first one it refuses, the earlier ones staying applied (read the preferences
+// back).
+//
+// The alternative speed limits mode is not a preference: save and restore it with
+// GetAlternativeSpeedLimitsState / SetAlternativeSpeedLimitsState (enabling the scheduler, SchedulerEnabled,
+// may switch it at once).
+//
+// The server silently normalizes some values: an invalid AnnounceIP or CurrentInterfaceAddress becomes "", a
+// ShutdownTimeout below -1 is ignored, the ports (WebUIPort, ProxyPort) wrap modulo 65536, and a pointer to a
+// nil ScanDirs map (sent as null) removes every watched folder, like a pointer to an empty one.
+//
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-application-preferences
 func (c *Client) SetApplicationPreferences(ctx context.Context, appPrefs ApplicationPreferences) (err error) {
+	if err = appPrefs.validate(); err != nil {
+		err = fmt.Errorf("invalid preferences: %w", err)
+		return
+	}
 	// First we need to marshal the prefs as json
 	data, err := json.Marshal(appPrefs)
 	if err != nil {
@@ -145,6 +174,54 @@ func (c *Client) SetApplicationPreferences(ctx context.Context, appPrefs Applica
 	}
 	if err = c.requestExecute(req, nil, true); err != nil {
 		err = fmt.Errorf("executing request failed: %w", err)
+	}
+	return
+}
+
+// WebUI credentials rules of qBittorrent ≥ 5.2 (appcontroller.cpp), lengths in UTF-16 code units (QString).
+const (
+	webUIUsernameMinLength = 3
+	webUIPasswordMinLength = 6
+	webUIUsernameForbidden = ":"
+)
+
+// utf16Length returns the length of s in UTF-16 code units, the length of a QString.
+func utf16Length(s string) (length int) {
+	for _, r := range s {
+		length += max(utf16.RuneLen(r), 1) // an invalid rune is sent as U+FFFD (json.Marshal): 1 unit
+	}
+	return
+}
+
+// validate refuses the preferences the server would apply wrongly (see SetApplicationPreferences).
+func (ap ApplicationPreferences) validate() (err error) {
+	for _, limit := range []struct {
+		enabled  *bool
+		valueSet bool
+		names    string
+	}{
+		{ap.MaxRatioEnabled, ap.MaxRatio != nil, "MaxRatioEnabled requires MaxRatio"},
+		{ap.MaxSeedingTimeEnabled, ap.MaxSeedingTime != nil, "MaxSeedingTimeEnabled requires MaxSeedingTime"},
+		{ap.MaxInactiveSeedingTimeEnabled, ap.MaxInactiveSeedingTime != nil, "MaxInactiveSeedingTimeEnabled requires MaxInactiveSeedingTime"},
+	} {
+		if limit.enabled != nil && *limit.enabled && !limit.valueSet {
+			err = fmt.Errorf("%s (qBittorrent ≤ 5.1 would set the limit to 0, newer servers ignore it)", limit.names)
+			return
+		}
+	}
+	if ap.WebUIUsername != nil {
+		if utf16Length(*ap.WebUIUsername) < webUIUsernameMinLength {
+			err = fmt.Errorf("WebUIUsername must be at least %d characters long", webUIUsernameMinLength)
+			return
+		}
+		if strings.Contains(*ap.WebUIUsername, webUIUsernameForbidden) {
+			err = fmt.Errorf("WebUIUsername can't contain %q", webUIUsernameForbidden)
+			return
+		}
+	}
+	if ap.WebUIPassword != nil && utf16Length(*ap.WebUIPassword) < webUIPasswordMinLength {
+		err = fmt.Errorf("WebUIPassword must be at least %d characters long", webUIPasswordMinLength)
+		return
 	}
 	return
 }
@@ -225,7 +302,7 @@ type ApplicationPreferences struct {
 	TorrentFilesFinishedBackupDir *string `json:"torrent_files_finished_backup_dir,omitempty"` // Folder of the backup copies of the finished torrents (qBittorrent ≥ 5.3)
 	// undocumented
 	RemoveTorrentFileBackup *bool           `json:"remove_torrent_file_backup,omitempty"` // True if the .torrent file backup is deleted when the torrent is removed (qBittorrent ≥ 5.3)
-	ScanDirs                *map[string]any `json:"scan_dirs,omitempty"`                  // Directories to watch for torrent files (deprecated by the server). Keys are paths, values are 0 (download to the monitored folder), 1 (download to the default save path) or a destination path. A pointer so that an empty map (sent as {}) removes every watched folder, while nil leaves them unchanged
+	ScanDirs                *map[string]any `json:"scan_dirs,omitempty"`                  // Directories to watch for torrent files (deprecated by the server). Keys are paths, values are 0 (download to the monitored folder), 1 (download to the default save path) or a destination path. A pointer so that an empty map (sent as {}) removes every watched folder, while nil leaves them unchanged (a pointer to a nil map is sent as null, which removes every watched folder too)
 	ExportDir               *string         `json:"export_dir,omitempty"`                 // Path to directory to copy .torrent files to. Slashes are used as path separators (qBittorrent ≤ 5.2, see TorrentFilesBackupDir)
 	ExportDirFin            *string         `json:"export_dir_fin,omitempty"`             // Path to directory to copy .torrent files of completed downloads to. Slashes are used as path separators (qBittorrent ≤ 5.2, see TorrentFilesFinishedBackupDir)
 	// undocumented
@@ -285,7 +362,7 @@ type ApplicationPreferences struct {
 	I2POutboundLengthVariance *int       `json:"i2p_outbound_length_variance,omitempty"` // Random variance (hops) of the I2P outbound tunnels length (qBittorrent ≥ 5.3)
 	ProxyType                 *ProxyType `json:"proxy_type,omitempty"`                   // Proxy usage
 	ProxyIP                   *string    `json:"proxy_ip,omitempty"`                     // Proxy IP address or domain name
-	ProxyPort                 *int       `json:"proxy_port,omitempty"`                   // Proxy port
+	ProxyPort                 *int       `json:"proxy_port,omitempty"`                   // Proxy port (the server keeps the value modulo 65536)
 	ProxyAuthEnabled          *bool      `json:"proxy_auth_enabled,omitempty"`           // True proxy requires authentication; doesn't apply to SOCKS4 proxies
 	ProxyUsername             *string    `json:"proxy_username,omitempty"`               // Username for proxy authentication
 	ProxyPassword             *string    `json:"proxy_password,omitempty"`               // Password for proxy authentication
@@ -304,10 +381,10 @@ type ApplicationPreferences struct {
 	BannedIPs        *string `json:"banned_IPs,omitempty"`         // Newline-separated list of banned IP addresses
 
 	/* Speed */
-	DlLimit            *int                `json:"dl_limit,omitempty"`            // Global download speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
-	UpLimit            *int                `json:"up_limit,omitempty"`            // Global upload speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
-	AltDlLimit         *int                `json:"alt_dl_limit,omitempty"`        // Alternative global download speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
-	AltUpLimit         *int                `json:"alt_up_limit,omitempty"`        // Alternative global upload speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit
+	DlLimit            *int                `json:"dl_limit,omitempty"`            // Global download speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit. Stored in whole KiB/s: a value ≤ 0 is no limit, 1 to 1024 becomes 1024, a larger one is truncated to a multiple of 1024; a value above 2147483647 wraps (32 bits int)
+	UpLimit            *int                `json:"up_limit,omitempty"`            // Global upload speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit. Stored in whole KiB/s, as DlLimit
+	AltDlLimit         *int                `json:"alt_dl_limit,omitempty"`        // Alternative global download speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit. Stored in whole KiB/s, as DlLimit
+	AltUpLimit         *int                `json:"alt_up_limit,omitempty"`        // Alternative global upload speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit. Stored in whole KiB/s, as DlLimit
 	BitTorrentProtocol *BitTorrentProtocol `json:"bittorrent_protocol,omitempty"` // Bittorrent Protocol to use
 	LimitUTPRate       *bool               `json:"limit_utp_rate,omitempty"`      // True if [du]l_limit should be applied to uTP connections
 	LimitTCPOverhead   *bool               `json:"limit_tcp_overhead,omitempty"`  // True if [du]l_limit should be applied to estimated TCP overhead (service data: e.g. packet headers)
@@ -358,13 +435,13 @@ type ApplicationPreferences struct {
 	/* WebUI */
 	WebUIDomainList                  *string `json:"web_ui_domain_list,omitempty"`                   // Semicolon-separated list of domains to accept when performing Host header validation
 	WebUIAddress                     *string `json:"web_ui_address,omitempty"`                       // IP address to use for the WebUI
-	WebUIPort                        *int    `json:"web_ui_port,omitempty"`                          // WebUI port
+	WebUIPort                        *int    `json:"web_ui_port,omitempty"`                          // WebUI port (the server keeps the value modulo 65536)
 	WebUIUPnP                        *bool   `json:"web_ui_upnp,omitempty"`                          // True if UPnP is used for the WebUI port
 	UseHTTPS                         *bool   `json:"use_https,omitempty"`                            // True if WebUI HTTPS access is enabled
 	WebUIHTTPSCertPath               *string `json:"web_ui_https_cert_path,omitempty"`               // Path to SSL certificate
 	WebUIHTTPSKeyPath                *string `json:"web_ui_https_key_path,omitempty"`                // Path to SSL keyfile
-	WebUIUsername                    *string `json:"web_ui_username,omitempty"`                      // WebUI username
-	WebUIPassword                    *string `json:"web_ui_password,omitempty"`                      // Plaintext WebUI password, write-only (never sent by the server)
+	WebUIUsername                    *string `json:"web_ui_username,omitempty"`                      // WebUI username (at least 3 characters, without ":"). Changing it does not change the Auth of the Client: its next login is rejected (ErrCredentialsRejected)
+	WebUIPassword                    *string `json:"web_ui_password,omitempty"`                      // Plaintext WebUI password (at least 6 characters), write-only (never sent by the server). Changing it does not change the Auth of the Client: its next login is rejected (ErrCredentialsRejected)
 	BypassLocalAuth                  *bool   `json:"bypass_local_auth,omitempty"`                    // True if authentication challenge for loopback address (127.0.0.1) should be disabled
 	BypassAuthSubnetWhitelistEnabled *bool   `json:"bypass_auth_subnet_whitelist_enabled,omitempty"` // True if webui authentication should be bypassed for clients whose ip resides within (at least) one of the subnets on the whitelist
 	BypassAuthSubnetWhitelist        *string `json:"bypass_auth_subnet_whitelist,omitempty"`         // (White)list of ipv4/ipv6 subnets for which webui authentication should be bypassed: newline-separated when sent by the server, newlines and commas are both accepted when setting
@@ -413,7 +490,7 @@ type ApplicationPreferences struct {
 	CurrentNetworkInterface *string `json:"current_network_interface,omitempty"` // Network interface to bind to (identifier, empty for any interface)
 	// undocumented
 	CurrentInterfaceName    *string `json:"current_interface_name,omitempty"`    // Name of CurrentNetworkInterface (read-only: ignored when setting)
-	CurrentInterfaceAddress *string `json:"current_interface_address,omitempty"` // IP Address to bind to. Empty String means All addresses
+	CurrentInterfaceAddress *string `json:"current_interface_address,omitempty"` // IP Address to bind to. Empty String means All addresses (the server stores an invalid address as an empty string)
 	SaveResumeDataInterval  *int    `json:"save_resume_data_interval,omitempty"` // Save resume data interval in minutes
 	// undocumented
 	SaveStatisticsInterval *int `json:"save_statistics_interval,omitempty"` // Save statistics interval in minutes (qBittorrent ≥ 5.1)
@@ -448,7 +525,7 @@ type ApplicationPreferences struct {
 	// undocumented
 	StartPaused *bool `json:"start_paused,omitempty"` // True starts the BitTorrent session paused (qBittorrent ≥ 5.3)
 	// undocumented
-	ShutdownTimeout *int `json:"shutdown_timeout,omitempty"` // Maximum time to wait for the session to shut down in seconds, -1 for no limit (qBittorrent ≥ 5.3)
+	ShutdownTimeout *int `json:"shutdown_timeout,omitempty"` // Maximum time to wait for the session to shut down in seconds, -1 for no limit (qBittorrent ≥ 5.3, a value below -1 is ignored)
 
 	/* Advanced: libtorrent */
 	// undocumented
@@ -508,7 +585,7 @@ type ApplicationPreferences struct {
 	UploadChokingAlgorithm      *UploadChokingAlgorithm `json:"upload_choking_algorithm,omitempty"`        // Upload choking algorithm used
 	AnnounceToAllTrackers       *bool                   `json:"announce_to_all_trackers,omitempty"`        // True always announce to all trackers in a tier
 	AnnounceToAllTiers          *bool                   `json:"announce_to_all_tiers,omitempty"`           // True always announce to all tiers
-	AnnounceIP                  *string                 `json:"announce_ip,omitempty"`                     // IP address reported to trackers. Empty string means automatic detection
+	AnnounceIP                  *string                 `json:"announce_ip,omitempty"`                     // IP address reported to trackers. Empty string means automatic detection (the server stores an invalid address as an empty string)
 	// undocumented
 	AnnouncePort *int `json:"announce_port,omitempty"` // Port reported to trackers, 0 for the listening port (qBittorrent ≥ 5.1)
 	// undocumented
@@ -539,39 +616,53 @@ var preferencesSecretKeys = []string{
 	"dyndns_password",            // DynDNSPassword
 }
 
-// preferencesRedactedValue replaces a non empty credential when the preferences are printed.
-const preferencesRedactedValue = "[redacted]"
-
-// getMap returns the preferences that are set as a map of their JSON keys, the credentials redacted.
-func (ap ApplicationPreferences) getMap() (data map[string]any) {
+// getMap returns the preferences that are set as a map of their JSON keys, the credentials redacted. It
+// fails for the values the JSON encoding refuses (a NaN or infinite MaxRatio, unsupported ScanDirs values).
+func (ap ApplicationPreferences) getMap() (data map[string]any, err error) {
 	payload, err := json.Marshal(ap)
 	if err != nil {
-		// This should never happen
-		panic(err)
+		err = fmt.Errorf("encoding the preferences failed: %w", err)
+		return
 	}
 	if err = json.Unmarshal(payload, &data); err != nil {
-		// This should never happen
-		panic(err)
+		err = fmt.Errorf("decoding the encoded preferences failed: %w", err)
+		return
 	}
 	for _, key := range preferencesSecretKeys {
 		if value, set := data[key]; set && value != "" {
-			data[key] = preferencesRedactedValue
+			data[key] = redactedValue
 		}
 	}
 	return
 }
 
+// printMap prints the map of getMap with format, or a placeholder carrying the error when it fails.
+func (ap ApplicationPreferences) printMap(format string) string {
+	data, err := ap.getMap()
+	if err != nil {
+		return fmt.Sprintf("qbtapi.ApplicationPreferences{unprintable: %v}", err)
+	}
+	return fmt.Sprintf(format, data)
+}
+
 // String prints the preferences that are set (non nil fields) as a map of their JSON keys. The credentials
 // (WebUIPassword, WebUIAPIKey, ProxyPassword, MailNotificationPassword, DynDNSPassword) are printed as
-// "[redacted]" when not empty.
+// "[redacted]" when not empty. Preferences the JSON encoding refuses (e.g. a NaN MaxRatio, which
+// SetApplicationPreferences refuses too) print a placeholder carrying the error.
 func (ap ApplicationPreferences) String() string {
-	return fmt.Sprintf("%v", ap.getMap())
+	return ap.printMap("%v")
 }
 
 // GoString prints the preferences that are set (non nil fields) as a map of their JSON keys (%#v), the
 // credentials redacted as by String.
 func (ap ApplicationPreferences) GoString() string {
-	return fmt.Sprintf("%+v", ap.getMap())
+	return ap.printMap("%+v")
+}
+
+// Format implements fmt.Formatter: every verb prints the redacted map of String (%#v the one of GoString), so
+// that no verb prints the credentials by reflection.
+func (ap ApplicationPreferences) Format(state fmt.State, verb rune) {
+	formatRedacted(state, verb, ap.String(), ap.GoString())
 }
 
 /*
@@ -1012,7 +1103,8 @@ func (c *Client) GetDefaultSavePath(ctx context.Context) (path string, err error
 	return
 }
 
-// Cookie represents a cookie that is sent by qBittorrent when downloading .torrent files.
+// Cookie represents a cookie that is sent by qBittorrent when downloading .torrent files. Printing it (String,
+// GoString, any fmt verb) never reveals its Value.
 // See https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-cookies
 // and https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-cookies
 type Cookie struct {
@@ -1054,6 +1146,23 @@ func (c Cookie) MarshalJSON() ([]byte, error) {
 		tmp.ExpirationDate = c.ExpirationDate.Unix()
 	}
 	return json.Marshal(tmp)
+}
+
+// String prints the cookie with its Value printed as "[redacted]" when not empty (a cookie value is often a
+// session token). The JSON encoding is unchanged.
+func (c Cookie) String() string {
+	return fmt.Sprintf("{Name:%s Domain:%s Path:%s Value:%s ExpirationDate:%v}", c.Name, c.Domain, c.Path, redactSecret(c.Value), c.ExpirationDate)
+}
+
+// GoString prints the cookie (%#v) with its Value redacted as by String.
+func (c Cookie) GoString() string {
+	return fmt.Sprintf("qbtapi.Cookie{Name:%q, Domain:%q, Path:%q, Value:%q, ExpirationDate:%#v}", c.Name, c.Domain, c.Path, redactSecret(c.Value), c.ExpirationDate)
+}
+
+// Format implements fmt.Formatter: every verb prints the redacted text of String (%#v the one of GoString),
+// so that no verb prints the value by reflection.
+func (c Cookie) Format(state fmt.State, verb rune) {
+	formatRedacted(state, verb, c.String(), c.GoString())
 }
 
 // GetCookies returns the cookies that are sent by qBittorrent when downloading .torrent files.

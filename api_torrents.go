@@ -2,13 +2,20 @@ package qbtapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"mime/multipart"
+	"net/http"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -42,7 +49,9 @@ const (
 	webSeedURLListSeparator = "|"
 	// file priorities of torrents/add (`filePriorities`)
 	filePriorityListSeparator = ","
-	// text/plain body returned by qBittorrent < v5.3 when no torrent could be added
+	// URLs of torrents/add (`urls`): one URL per line
+	torrentAddURLSeparator = "\n"
+	// text/plain body returned by qBittorrent ≤ 5.1 when no torrent could be added (newer servers answer 409)
 	torrentAddFailureResponse = "Fails."
 )
 
@@ -171,14 +180,14 @@ func (slm ShareLimitsMode) Ptr() *ShareLimitsMode {
 // TorrentListFilters contains all filters that can be applied to torrent listing.
 // All values will be automatically url encoded and so does not need pre encoding.
 type TorrentListFilters struct {
-	State       *FilterState // Filter torrent list by state
-	Category    *string      // Get torrents with the given category (empty string means "without category"; nil parameter means "any category").
-	Tag         *string      // Get torrents with the given tag (empty string means "without tag"; nil parameter means "any tag")
-	Sort        *string      // Sort torrents by the given key: any key of the torrent objects sent by the server (e.g. "name", "added_on")
-	ReverseSort *bool        // Enable reverse sorting. Defaults to false.
-	Limit       *int         // Limit the number of torrents returned.
-	Offset      *int         // Set offset (if less than 0, offset from end)
-	Hashes      []string     // Filter by hashes (nil: no filter; an empty, non nil, slice matches no torrent: GetTorrentList then returns an empty list without any request, the server would read an empty `hashes` as no filter)
+	State       *FilterState    // Filter torrent list by state
+	Category    *string         // Get torrents with the given category (empty string means "without category"; nil parameter means "any category").
+	Tag         *string         // Get torrents with the given tag (empty string means "without tag"; nil parameter means "any tag")
+	Sort        *TorrentSortKey // Sort torrents by the given key (TorrentSortKeyName, TorrentSortKeyAddedOn, ...)
+	ReverseSort *bool           // Enable reverse sorting. Defaults to false.
+	Limit       *int            // Limit the number of torrents returned.
+	Offset      *int            // Set offset (if less than 0, offset from end)
+	Hashes      []string        // Filter by hashes (nil: no filter; an empty, non nil, slice matches no torrent: GetTorrentList then returns an empty list without any request, the server would read an empty `hashes` as no filter)
 	// undocumented
 	Private *bool // Only the torrents from private trackers (true) or only the public ones (false) (`private`)
 	// undocumented
@@ -199,7 +208,7 @@ func (lf TorrentListFilters) getLowLevelRepr() (filters map[string]string) {
 		filters["tag"] = *lf.Tag
 	}
 	if lf.Sort != nil {
-		filters["sort"] = *lf.Sort
+		filters["sort"] = string(*lf.Sort)
 	}
 	if lf.ReverseSort != nil {
 		filters["reverse"] = strconv.FormatBool(*lf.ReverseSort)
@@ -223,6 +232,87 @@ func (lf TorrentListFilters) getLowLevelRepr() (filters map[string]string) {
 		filters["includeTrackers"] = strconv.FormatBool(*lf.IncludeTrackers)
 	}
 	return
+}
+
+// TorrentSortKey is a key the torrent list is sorted by (TorrentListFilters.Sort): the server sorts by any key
+// of the torrent objects it sends, the JSON keys of TorrentInfo (its fields are named in the comments). A key
+// the server does not send (unknown, or added by a newer version than the server: see the version notes)
+// gives a 400 HTTPError ("'sort' parameter is invalid") whenever the list is not empty.
+type TorrentSortKey string
+
+const (
+	TorrentSortKeyAddedOn                  TorrentSortKey = "added_on"                    // Time when the torrent was added to the client (AddedOn)
+	TorrentSortKeyAmountLeft               TorrentSortKey = "amount_left"                 // Amount of data left to download (AmountLeft)
+	TorrentSortKeyAutoTMM                  TorrentSortKey = "auto_tmm"                    // Whether this torrent is managed by Automatic Torrent Management (AutoTMM)
+	TorrentSortKeyAvailability             TorrentSortKey = "availability"                // Percentage of file pieces currently available (Availability)
+	TorrentSortKeyCategory                 TorrentSortKey = "category"                    // Category of the torrent (Category)
+	TorrentSortKeyComment                  TorrentSortKey = "comment"                     // Torrent comment (Comment)
+	TorrentSortKeyCompleted                TorrentSortKey = "completed"                   // Amount of transfer data completed (Completed)
+	TorrentSortKeyCompletionOn             TorrentSortKey = "completion_on"               // Time when the torrent completed (CompletionOn)
+	TorrentSortKeyConnectionsCount         TorrentSortKey = "connections_count"           // Number of peer connections (ConnectionsCount, qBittorrent ≥ 5.2)
+	TorrentSortKeyConnectionsLimit         TorrentSortKey = "connections_limit"           // Maximum number of peer connections (ConnectionsLimit, qBittorrent ≥ 5.2)
+	TorrentSortKeyContentPath              TorrentSortKey = "content_path"                // Absolute path of torrent content (ContentPath)
+	TorrentSortKeyCreatedBy                TorrentSortKey = "created_by"                  // Torrent creator (CreatedBy, qBittorrent ≥ 5.2)
+	TorrentSortKeyCreationDate             TorrentSortKey = "creation_date"               // Torrent creation date (CreationDate, qBittorrent ≥ 5.2)
+	TorrentSortKeyDownloadPath             TorrentSortKey = "download_path"               // Path where this torrent's data is stored while incomplete (DownloadPath)
+	TorrentSortKeyDownloadSpeedLimit       TorrentSortKey = "dl_limit"                    // Torrent download speed limit (DownloadSpeedLimit)
+	TorrentSortKeyDownloadSpeed            TorrentSortKey = "dlspeed"                     // Torrent download speed (DownloadSpeed)
+	TorrentSortKeyDownloaded               TorrentSortKey = "downloaded"                  // Amount of data downloaded (Downloaded)
+	TorrentSortKeyDownloadedSession        TorrentSortKey = "downloaded_session"          // Amount of data downloaded this session (DownloadedSession)
+	TorrentSortKeyETA                      TorrentSortKey = "eta"                         // Torrent ETA (ETA)
+	TorrentSortKeyFirstLastPiecePriority   TorrentSortKey = "f_l_piece_prio"              // True if first last piece are prioritized (FirstLastPiecePriority)
+	TorrentSortKeyForceStart               TorrentSortKey = "force_start"                 // True if force start is enabled for this torrent (ForceStart)
+	TorrentSortKeyHasMetadata              TorrentSortKey = "has_metadata"                // True once the torrent metadata is known (HasMetadata)
+	TorrentSortKeyHash                     TorrentSortKey = "hash"                        // Torrent hash (Hash)
+	TorrentSortKeyInfohashV1               TorrentSortKey = "infohash_v1"                 // BitTorrent v1 info hash (InfohashV1)
+	TorrentSortKeyInfohashV2               TorrentSortKey = "infohash_v2"                 // BitTorrent v2 info hash (InfohashV2)
+	TorrentSortKeyPrivate                  TorrentSortKey = "private"                     // True if torrent is from a private tracker (Private)
+	TorrentSortKeyLastActivity             TorrentSortKey = "last_activity"               // Last time when a chunk was downloaded/uploaded (LastActivity)
+	TorrentSortKeyMagnetURI                TorrentSortKey = "magnet_uri"                  // Magnet URI corresponding to this torrent (MagnetURI)
+	TorrentSortKeyMaxRatio                 TorrentSortKey = "max_ratio"                   // Effective maximum share ratio (MaxRatio)
+	TorrentSortKeyMaxSeedingTime           TorrentSortKey = "max_seeding_time"            // Effective maximum seeding time (MaxSeedingTime)
+	TorrentSortKeyMaxInactiveSeedingTime   TorrentSortKey = "max_inactive_seeding_time"   // Effective maximum inactive seeding time (MaxInactiveSeedingTime)
+	TorrentSortKeyName                     TorrentSortKey = "name"                        // Torrent name (Name)
+	TorrentSortKeyNumComplete              TorrentSortKey = "num_complete"                // Number of seeds in the swarm (NumComplete)
+	TorrentSortKeyNumIncomplete            TorrentSortKey = "num_incomplete"              // Number of leechers in the swarm (NumIncomplete)
+	TorrentSortKeyNumLeeches               TorrentSortKey = "num_leechs"                  // Number of leechers connected to (NumLeeches)
+	TorrentSortKeyNumSeeds                 TorrentSortKey = "num_seeds"                   // Number of seeds connected to (NumSeeds)
+	TorrentSortKeyPieceSize                TorrentSortKey = "piece_size"                  // Torrent piece size (PieceSize, qBittorrent ≥ 5.2)
+	TorrentSortKeyPiecesHave               TorrentSortKey = "pieces_have"                 // Number of pieces owned (PiecesHave, qBittorrent ≥ 5.2)
+	TorrentSortKeyPiecesNum                TorrentSortKey = "pieces_num"                  // Number of pieces of the torrent (PiecesNum, qBittorrent ≥ 5.2)
+	TorrentSortKeyPopularity               TorrentSortKey = "popularity"                  // Torrent popularity (Popularity)
+	TorrentSortKeyPriority                 TorrentSortKey = "priority"                    // Torrent priority, its queue position (Priority)
+	TorrentSortKeyProgress                 TorrentSortKey = "progress"                    // Torrent progress (Progress)
+	TorrentSortKeyRatio                    TorrentSortKey = "ratio"                       // Torrent share ratio (Ratio)
+	TorrentSortKeyRatioLimit               TorrentSortKey = "ratio_limit"                 // Per-torrent configured share ratio limit (RatioLimit)
+	TorrentSortKeyReannounce               TorrentSortKey = "reannounce"                  // Time until the next tracker reannounce (Reannounce)
+	TorrentSortKeyRootPath                 TorrentSortKey = "root_path"                   // Absolute path of the torrent root folder (RootPath)
+	TorrentSortKeySavePath                 TorrentSortKey = "save_path"                   // Path where this torrent's data is stored (SavePath)
+	TorrentSortKeySeedingTime              TorrentSortKey = "seeding_time"                // Torrent elapsed time while complete (SeedingTime)
+	TorrentSortKeySeedingTimeLimit         TorrentSortKey = "seeding_time_limit"          // Per-torrent configured seeding time limit (SeedingTimeLimit)
+	TorrentSortKeyInactiveSeedingTimeLimit TorrentSortKey = "inactive_seeding_time_limit" // Per-torrent configured inactive seeding time limit (InactiveSeedingTimeLimit)
+	TorrentSortKeySeenComplete             TorrentSortKey = "seen_complete"               // Time when this torrent was last seen complete (SeenComplete)
+	TorrentSortKeySequentialDownload       TorrentSortKey = "seq_dl"                      // True if sequential download is enabled (SequentialDownload)
+	TorrentSortKeyShareLimitAction         TorrentSortKey = "share_limit_action"          // Action taken when a share limit is reached (ShareLimitAction, qBittorrent ≥ 5.2)
+	TorrentSortKeyShareLimitsMode          TorrentSortKey = "share_limits_mode"           // How the share limits combine (ShareLimitsMode, qBittorrent ≥ 5.3)
+	TorrentSortKeySize                     TorrentSortKey = "size"                        // Total size of files selected for download (Size)
+	TorrentSortKeyState                    TorrentSortKey = "state"                       // Torrent state (State)
+	TorrentSortKeySuperSeeding             TorrentSortKey = "super_seeding"               // True if super seeding is enabled (SuperSeeding)
+	TorrentSortKeyTags                     TorrentSortKey = "tags"                        // Tag list of the torrent (Tags)
+	TorrentSortKeyTimeActive               TorrentSortKey = "time_active"                 // Total active time (TimeActive)
+	TorrentSortKeyTotalSize                TorrentSortKey = "total_size"                  // Total size of all files in this torrent (TotalSize)
+	TorrentSortKeyTotalWasted              TorrentSortKey = "total_wasted"                // Total data wasted for torrent (TotalWasted, qBittorrent ≥ 5.2)
+	TorrentSortKeyTracker                  TorrentSortKey = "tracker"                     // The first tracker with working status (Tracker)
+	TorrentSortKeyTrackersCount            TorrentSortKey = "trackers_count"              // Number of trackers of the torrent (TrackersCount)
+	TorrentSortKeyUploadSpeedLimit         TorrentSortKey = "up_limit"                    // Torrent upload speed limit (UploadSpeedLimit)
+	TorrentSortKeyUploaded                 TorrentSortKey = "uploaded"                    // Amount of data uploaded (Uploaded)
+	TorrentSortKeyUploadedSession          TorrentSortKey = "uploaded_session"            // Amount of data uploaded this session (UploadedSession)
+	TorrentSortKeyUploadSpeed              TorrentSortKey = "upspeed"                     // Torrent upload speed (UploadSpeed)
+)
+
+// Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
+func (tsk TorrentSortKey) Ptr() *TorrentSortKey {
+	return &tsk
 }
 
 // FilterState filters the torrent list by state (TorrentListFilters.State).
@@ -282,7 +372,9 @@ const InfiniteETA = 8640000 * time.Second
 
 // TorrentInfo contains the properties of a torrent, as listed by GetTorrentList.
 // Timestamps the server reports as "never" or "unknown" (-1) are the zero time.Time (use IsZero()).
-// Sizes the server reports as -1 while the metadata is missing are 0.
+// Sizes the server reports as -1 while the metadata is missing are 0. Sizes are cunits.Bits, an unsigned
+// type: subtracting a larger size wraps around to a huge value (e.g. Size - Downloaded, Downloaded counting
+// the wasted and downloaded again data): read AmountLeft for the data left to download.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-list
 type TorrentInfo struct {
 	AddedOn      time.Time   `json:"-"`            // Time when the torrent was added to the client
@@ -322,7 +414,7 @@ type TorrentInfo struct {
 	HasTrackerError bool `json:"has_tracker_error"` // True if a tracker reported an error (only sent by sync/maindata, qBittorrent ≥ 5.2: always false in GetTorrentList)
 	// undocumented
 	HasOtherAnnounceError bool   `json:"has_other_announce_error"` // True if a tracker is not working or unreachable (only sent by sync/maindata, qBittorrent ≥ 5.2: always false in GetTorrentList)
-	Hash                  string `json:"hash"`                     // Torrent hash (torrent ID: the v1 info hash, or the truncated v2 info hash for v2-only torrents). Filled from the map key by MainData.Apply.
+	Hash                  string `json:"hash"`                     // Torrent hash (torrent ID: the v2 info hash truncated to 40 characters for v2-only and hybrid torrents, the v1 info hash otherwise, see InfoHashes.TorrentID). Filled from the map key by MainData.Apply.
 	// undocumented
 	InfohashV1 string `json:"infohash_v1"` // BitTorrent v1 info hash (empty for v2-only torrents)
 	// undocumented
@@ -896,6 +988,290 @@ func ReadTorrentFiles(paths []string) (content map[string][]byte, err error) {
 	return
 }
 
+/*
+	info hashes (helpers, computed locally)
+*/
+
+// Info hash forms (lengths in characters) and the magnet URI parameters carrying them.
+const (
+	infoHashV1HexLength    = 40 // SHA-1, hex
+	infoHashV1Base32Length = 32 // SHA-1, base32 (accepted by the server for v1 hashes)
+	infoHashV2HexLength    = 64 // SHA-256, hex
+	magnetURIScheme        = "magnet"
+	magnetV1Parameter      = "urn:btih:"     // xt value prefix of a v1 info hash
+	magnetV2Parameter      = "urn:btmh:1220" // xt value prefix of a v2 info hash: multihash SHA-256 (0x12), 32 bytes (0x20)
+	magnetTopicKey         = "xt"
+	bencodeMaxDepth        = 100 // nesting limit of the scanned bencoded values (the libtorrent default)
+	torrentMetaVersionV2   = 2   // "meta version" of the BitTorrent v2 (and hybrid) info dictionaries
+)
+
+// InfoHashes are the info hashes of a torrent, as lower case hex strings: the form of the server
+// (TorrentInfo.InfohashV1 and InfohashV2, the hashes of the sync states).
+type InfoHashes struct {
+	V1 string // BitTorrent v1 info hash (SHA-1, 40 hex characters), empty for a v2-only torrent
+	V2 string // BitTorrent v2 info hash (SHA-256, 64 hex characters), empty for a v1-only torrent
+}
+
+// TorrentID returns the hash the server identifies the torrent with (TorrentInfo.Hash, the hashes the methods
+// take): the v2 info hash truncated to 40 characters when there is one (v2-only and hybrid torrents), the v1
+// info hash otherwise. This is the rule of the servers built with libtorrent ≥ 2.0 (GetBuildInfo); a server
+// built with libtorrent 1.2 knows no v2 hash and uses the v1 one.
+func (ih InfoHashes) TorrentID() string {
+	if len(ih.V2) >= infoHashV1HexLength {
+		return ih.V2[:infoHashV1HexLength]
+	}
+	return ih.V1
+}
+
+// isHexString reports whether s is made of length hex digits (either case).
+func isHexString(s string, length int) bool {
+	_, err := hex.DecodeString(s)
+	return len(s) == length && err == nil
+}
+
+// isBase32InfoHash reports whether s is a v1 info hash in its base32 form, as the server checks it: 32
+// characters among A-Z (either case) and 2-7.
+func isBase32InfoHash(s string) bool {
+	return len(s) == infoHashV1Base32Length && !strings.ContainsFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '2' && r <= '7')
+	})
+}
+
+// MagnetURIFromInfoHash returns the magnet URI the server builds from a bare info hash (TorrentDescriptor::parse):
+// "magnet:?xt=urn:btmh:1220<hash>" for a v2 info hash (64 hex characters), "magnet:?xt=urn:btih:<hash>" for a
+// v1 info hash (40 hex characters, or the 32 characters of its base32 form), the hash written as given. Pass
+// it to AddNewTorrents to add a torrent by its info hash: the server then fetches the metadata from the peers.
+func MagnetURIFromInfoHash(hash string) (magnet *url.URL, err error) {
+	switch {
+	case isHexString(hash, infoHashV2HexLength):
+		magnet = &url.URL{Scheme: magnetURIScheme, RawQuery: magnetTopicKey + "=" + magnetV2Parameter + hash}
+	case isHexString(hash, infoHashV1HexLength), isBase32InfoHash(hash):
+		magnet = &url.URL{Scheme: magnetURIScheme, RawQuery: magnetTopicKey + "=" + magnetV1Parameter + hash}
+	default:
+		err = fmt.Errorf("%q is not an info hash (40 or 64 hex characters, or 32 base32 characters)", hash)
+	}
+	return
+}
+
+// MagnetURIInfoHashes returns the info hashes of a magnet URI as libtorrent reads them, from its "xt"
+// parameters: "urn:btih:" followed by a v1 info hash (40 hex characters or 32 base32 characters), and
+// "urn:btmh:1220" followed by a v2 info hash (64 hex characters). A magnet URI without either, or with two
+// different hashes of the same version, gives an error.
+func MagnetURIInfoHashes(magnet *url.URL) (hashes InfoHashes, err error) {
+	if magnet == nil || !strings.EqualFold(magnet.Scheme, magnetURIScheme) {
+		err = errors.New("not a magnet URI")
+		return
+	}
+	for name, values := range magnet.Query() {
+		if !strings.EqualFold(name, magnetTopicKey) {
+			continue
+		}
+		for _, value := range values {
+			var v1, v2 string
+			switch {
+			case strings.HasPrefix(value, magnetV1Parameter):
+				if v1, err = decodeV1InfoHash(strings.TrimPrefix(value, magnetV1Parameter)); err != nil {
+					return
+				}
+			case strings.HasPrefix(value, magnetV2Parameter):
+				if v2 = strings.TrimPrefix(value, magnetV2Parameter); !isHexString(v2, infoHashV2HexLength) {
+					err = fmt.Errorf("invalid v2 info hash %q (64 hex characters expected)", v2)
+					return
+				}
+				v2 = strings.ToLower(v2)
+			default:
+				continue // another kind of topic: ignored, as by libtorrent
+			}
+			if (v1 != "" && hashes.V1 != "" && v1 != hashes.V1) || (v2 != "" && hashes.V2 != "" && v2 != hashes.V2) {
+				err = errors.New("the magnet URI holds two different info hashes of the same version")
+				return
+			}
+			hashes.V1, hashes.V2 = cmp.Or(v1, hashes.V1), cmp.Or(v2, hashes.V2)
+		}
+	}
+	if hashes.V1 == "" && hashes.V2 == "" {
+		err = errors.New("the magnet URI holds no info hash (xt=urn:btih: or xt=urn:btmh:1220)")
+	}
+	return
+}
+
+// decodeV1InfoHash returns a v1 info hash given in hex or base32 as lower case hex.
+func decodeV1InfoHash(hash string) (decoded string, err error) {
+	switch {
+	case isHexString(hash, infoHashV1HexLength):
+		decoded = strings.ToLower(hash)
+	case len(hash) == infoHashV1Base32Length:
+		var raw []byte
+		if raw, err = base32.StdEncoding.DecodeString(strings.ToUpper(hash)); err != nil {
+			err = fmt.Errorf("invalid base32 v1 info hash %q: %w", hash, err)
+			return
+		}
+		// as libtorrent, which requires 20 bytes: a padded value ("=") is shorter
+		if len(raw) != sha1.Size {
+			err = fmt.Errorf("invalid base32 v1 info hash %q (%d bytes, %d expected)", hash, len(raw), sha1.Size)
+			return
+		}
+		decoded = hex.EncodeToString(raw)
+	default:
+		err = fmt.Errorf("invalid v1 info hash %q (40 hex characters or 32 base32 characters expected)", hash)
+	}
+	return
+}
+
+// TorrentFileInfoHashes returns the info hashes of a .torrent file (e.g. read by ReadTorrentFiles), computed
+// locally as libtorrent does from the raw bencoded info dictionary: the v2 info hash (SHA-256) of the v2 and
+// hybrid torrents ("meta version" 2), and the v1 info hash (SHA-1) of every torrent but the v2-only ones (a
+// v2 info dictionary without the v1 "files" list nor "length"). Only the bencoding up to the info dictionary
+// is checked, not its content: the server may still refuse the file.
+func TorrentFileInfoHashes(data []byte) (hashes InfoHashes, err error) {
+	var info []byte
+	if err = bencodeDictionary(data, func(key string, value []byte) {
+		if key == "info" && info == nil {
+			info = value
+		}
+	}); err != nil {
+		err = fmt.Errorf("decoding the torrent file failed: %w", err)
+		return
+	}
+	if info == nil {
+		err = errors.New("the torrent file has no info dictionary")
+		return
+	}
+	var (
+		metaVersion       int64
+		hasFiles, hasSize bool
+	)
+	if err = bencodeDictionary(info, func(key string, value []byte) {
+		switch key {
+		case "meta version": // an integer, anything else is ignored (version 1)
+			if len(value) > 2 && value[0] == 'i' {
+				metaVersion, _ = strconv.ParseInt(string(value[1:len(value)-1]), 10, 64)
+			}
+		case "files":
+			hasFiles = value[0] == 'l'
+		case "length":
+			hasSize = true
+		}
+	}); err != nil {
+		err = fmt.Errorf("decoding the info dictionary failed: %w", err)
+		return
+	}
+	if metaVersion > torrentMetaVersionV2 {
+		err = fmt.Errorf("unsupported meta version %d", metaVersion)
+		return
+	}
+	if metaVersion == torrentMetaVersionV2 {
+		v2 := sha256.Sum256(info)
+		hashes.V2 = hex.EncodeToString(v2[:])
+		if !hasFiles && !hasSize {
+			return // v2-only
+		}
+	}
+	v1 := sha1.Sum(info)
+	hashes.V1 = hex.EncodeToString(v1[:])
+	return
+}
+
+// bencodeDictionary calls entry with the key and the raw value of every entry of the bencoded dictionary
+// starting data (what follows it is ignored).
+func bencodeDictionary(data []byte, entry func(key string, value []byte)) (err error) {
+	if len(data) == 0 || data[0] != 'd' {
+		err = errors.New("not a bencoded dictionary")
+		return
+	}
+	for offset := 1; ; {
+		if offset >= len(data) {
+			err = errors.New("unexpected end of the dictionary")
+			return
+		}
+		if data[offset] == 'e' {
+			return
+		}
+		if data[offset] < '0' || data[offset] > '9' {
+			err = fmt.Errorf("dictionary key at offset %d is not a string", offset)
+			return
+		}
+		var keyEnd, valueEnd int
+		if keyEnd, err = bencodeValueEnd(data, offset, 1); err != nil {
+			return
+		}
+		if valueEnd, err = bencodeValueEnd(data, keyEnd, 1); err != nil {
+			return
+		}
+		key := data[offset:keyEnd]
+		entry(string(key[bytes.IndexByte(key, ':')+1:]), data[keyEnd:valueEnd])
+		offset = valueEnd
+	}
+}
+
+// bencodeValueEnd returns the offset following the bencoded value starting at start: an integer
+// (i<number>e), a string (<length>:<bytes>), a list (l<values>e) or a dictionary (d<string key><value>...e).
+func bencodeValueEnd(data []byte, start, depth int) (end int, err error) {
+	if start >= len(data) {
+		err = errors.New("unexpected end of data")
+		return
+	}
+	isDigit := func(offset int) bool { return offset < len(data) && data[offset] >= '0' && data[offset] <= '9' }
+	switch kind := data[start]; {
+	case kind == 'i':
+		end = start + 1
+		if end < len(data) && data[end] == '-' {
+			end++
+		}
+		digits := end
+		for isDigit(end) {
+			end++
+		}
+		if end == digits || end >= len(data) || data[end] != 'e' {
+			err = fmt.Errorf("invalid integer at offset %d", start)
+			return
+		}
+		end++
+	case isDigit(start):
+		colon := start
+		for isDigit(colon) {
+			colon++
+		}
+		length, convErr := strconv.Atoi(string(data[start:colon]))
+		if colon >= len(data) || data[colon] != ':' || convErr != nil || length > len(data)-colon-1 {
+			err = fmt.Errorf("invalid string at offset %d", start)
+			return
+		}
+		end = colon + 1 + length
+	case kind == 'l' || kind == 'd':
+		if depth >= bencodeMaxDepth {
+			err = fmt.Errorf("values nested deeper than %d levels", bencodeMaxDepth)
+			return
+		}
+		end = start + 1
+		for {
+			if end >= len(data) {
+				err = fmt.Errorf("unexpected end of the list or dictionary at offset %d", start)
+				return
+			}
+			if data[end] == 'e' {
+				end++
+				return
+			}
+			if kind == 'd' && !isDigit(end) {
+				err = fmt.Errorf("dictionary key at offset %d is not a string", end)
+				return
+			}
+			if end, err = bencodeValueEnd(data, end, depth+1); err != nil {
+				return
+			}
+			if kind == 'd' { // the value of the key
+				if end, err = bencodeValueEnd(data, end, depth+1); err != nil {
+					return
+				}
+			}
+		}
+	default:
+		err = fmt.Errorf("unexpected byte %q at offset %d", kind, start)
+	}
+	return
+}
+
 // AddNewTorrentsOptions holds options for adding new torrents. Every nil field is left to the server default.
 type AddNewTorrentsOptions struct {
 	SavePath                 *string           // Download folder (`savepath`)
@@ -914,7 +1290,7 @@ type AddNewTorrentsOptions struct {
 	RatioLimit               *float64          // Set torrent share ratio limit. NoRatioLimit and GlobalRatioLimit are accepted.
 	SeedingTimeLimit         *time.Duration    // Set torrent seeding time limit (converted to minutes). NoSeedingTimeLimit and GlobalSeedingTimeLimit are accepted.
 	InactiveSeedingTimeLimit *time.Duration    // Set torrent inactive seeding time limit (converted to minutes). NoSeedingTimeLimit and GlobalSeedingTimeLimit are accepted.
-	ShareLimitAction         *ShareLimitAction // Action taken when a share limit is reached (`shareLimitAction`)
+	ShareLimitAction         *ShareLimitAction // Action taken when a share limit is reached (`shareLimitAction`, read by every v5 server; TorrentInfo.ShareLimitAction only reports it on qBittorrent ≥ 5.2)
 	ShareLimitsMode          *ShareLimitsMode  // How the share limits combine (`shareLimitsMode`, qBittorrent ≥ 5.3, ignored before)
 	AutoTMM                  *bool             // Whether Automatic Torrent Management should be used
 	SequentialDownload       *bool             // Enable sequential download
@@ -937,11 +1313,18 @@ type AddNewTorrentsResult struct {
 	AddedTorrentIDs []string `json:"added_torrent_ids"` // IDs (hashes) of the added torrents
 }
 
-// AddNewTorrents adds new torrents. There must be at least one file content or URL.
-// Check the ReadTorrentFiles() helper for files content. options can be nil.
-// An error is returned only when nothing was added ("Fails." on qBittorrent < 5.2, a 409 HTTPError on newer
-// servers); a partial failure returns a nil error and is exposed by result.FailureCount. result is only
-// filled by qBittorrent ≥ 5.2 (older servers answer "Ok." and result stays zero).
+// ErrTorrentsNotAdded is returned by AddNewTorrents when the server added none of the torrents (e.g. they are
+// all already present), on every qBittorrent v5 version: it wraps the 409 HTTPError of qBittorrent ≥ 5.2
+// (reachable with errors.As) and reports the "Fails." answer of qBittorrent ≤ 5.1. Match it with errors.Is.
+var ErrTorrentsNotAdded = errors.New("no torrent was added")
+
+// AddNewTorrents adds new torrents. There must be at least one file content or URL: http(s) URLs of .torrent
+// files and magnet URIs (build one from a bare info hash with MagnetURIFromInfoHash). Check the
+// ReadTorrentFiles() helper for files content, and TorrentFileInfoHashes or MagnetURIInfoHashes for the hash
+// the server will identify each torrent with. options can be nil.
+// An error is returned only when nothing was added (ErrTorrentsNotAdded); a partial failure returns a nil
+// error and is exposed by result.FailureCount. result is only filled by qBittorrent ≥ 5.2 (older servers answer
+// "Ok." and result stays zero).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-new-torrent
 func (c *Client) AddNewTorrents(ctx context.Context, files map[string][]byte, urls []*url.URL, options *AddNewTorrentsOptions) (result AddNewTorrentsResult, err error) {
 	if len(files) == 0 && len(urls) == 0 {
@@ -971,12 +1354,15 @@ func (c *Client) AddNewTorrents(ctx context.Context, files map[string][]byte, ur
 	// summary or 409 when nothing could be added. Read the raw body to handle both.
 	var body []byte
 	if err = c.requestExecute(req, &body, true); err != nil {
+		if isHTTPStatus(err, http.StatusConflict) {
+			err = fmt.Errorf("%w: %w", ErrTorrentsNotAdded, err) // the only 409 of torrents/add
+		}
 		err = fmt.Errorf("executing request failed: %w", err)
 		return
 	}
 	switch trimmedBody := strings.TrimSpace(string(body)); trimmedBody {
 	case torrentAddFailureResponse:
-		err = fmt.Errorf("adding torrents failed: server answered %q", torrentAddFailureResponse)
+		err = fmt.Errorf("%w (the server answered %q)", ErrTorrentsNotAdded, torrentAddFailureResponse)
 	case expectedSuccessResponse, "":
 		// qBittorrent < v5.2: at least one torrent was added, no details available
 	default:
@@ -987,7 +1373,10 @@ func (c *Client) AddNewTorrents(ctx context.Context, files map[string][]byte, ur
 	return
 }
 
-var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"")
+// quoteEscaper escapes a file name of a multipart form as the mime/multipart of the newer Go versions does
+// (not Go 1.24): the quotes and backslashes, and the line breaks as percent-escapes (a raw CR or LF would end
+// the part header, letting the file name inject headers or parts).
+var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"", "\r", "%0D", "\n", "%0A")
 
 func createBtFormFile(w *multipart.Writer, filename string) (io.Writer, error) {
 	h := make(textproto.MIMEHeader, 2)
@@ -1953,7 +2342,9 @@ func (c *Client) SetTorrentShareLimits(ctx context.Context, hashes []string, lim
 	set torrent location
 */
 
-// SetTorrentLocation sets the download location for the given torrents.
+// SetTorrentLocation sets the download location for the given torrents (it also disables their Automatic
+// Torrent Management). The server moves the content in the background: the torrents report the "moving" state
+// meanwhile, and their new SavePath once the move is done (read it back).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-torrent-location
 func (c *Client) SetTorrentLocation(ctx context.Context, hashes []string, location string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setLocation", map[string]string{
@@ -2389,8 +2780,10 @@ func (c *Client) RenameTorrent(ctx context.Context, hash string, name string) (e
 	rename file
 */
 
-// RenameTorrentFile renames (or moves) the file oldPath of a torrent to newPath, paths relative to the torrent
-// root (torrents/renameFile).
+// RenameTorrentFile renames (or moves) the file oldPath of a torrent to newPath (torrents/renameFile). The paths
+// are the paths of the files within the torrent, root folder included, as TorrentContent.Name shows them (e.g.
+// "Sintel/Sintel.mp4"). The server renames the file in the background (a libtorrent job, every v5 version):
+// GetTorrentContents shows the new path once it is done, read it back.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#rename-file
 func (c *Client) RenameTorrentFile(ctx context.Context, hash string, oldPath string, newPath string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "renameFile", map[string]string{
@@ -2412,8 +2805,10 @@ func (c *Client) RenameTorrentFile(ctx context.Context, hash string, oldPath str
 	rename folder
 */
 
-// RenameTorrentFolder renames (or moves) the folder oldPath of a torrent to newPath, paths relative to the
-// torrent root (torrents/renameFolder).
+// RenameTorrentFolder renames (or moves) the folder oldPath of a torrent to newPath (torrents/renameFolder).
+// The paths are folder paths within the torrent, root folder included, as in TorrentContent.Name (e.g.
+// "Sintel" for the root folder of "Sintel/Sintel.mp4"). The server renames the files in the background, as
+// for RenameTorrentFile: read the content back.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#rename-folder
 func (c *Client) RenameTorrentFolder(ctx context.Context, hash string, oldPath string, newPath string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "renameFolder", map[string]string{
@@ -2731,12 +3126,29 @@ const (
 
 // TorrentSSLParameters holds the SSL parameters a torrent uses to connect to the peers of an SSL torrent
 // (a torrent whose metadata carries an SSL root certificate). Every value is PEM encoded; a torrent without
-// SSL parameters reports three empty strings.
+// SSL parameters reports three empty strings. Printing it (String, GoString, any fmt verb) never reveals the
+// private key; the JSON encoding is unchanged.
 // Not documented in the wiki.
 type TorrentSSLParameters struct {
 	Certificate string `json:"ssl_certificate"` // PEM encoded certificate ("CERTIFICATE" block)
-	PrivateKey  string `json:"ssl_private_key"` // PEM encoded private key of the certificate (the server sends RSA keys back as a PKCS #1 "RSA PRIVATE KEY" block, whatever format they were set in)
+	PrivateKey  string `json:"ssl_private_key"` // PEM encoded private key of the certificate (the server sends RSA keys back as a PKCS #1 "RSA PRIVATE KEY" block, whatever format they were set in). This is a secret.
 	DHParams    string `json:"ssl_dh_params"`   // PEM encoded Diffie-Hellman parameters ("DH PARAMETERS" block), stored as is by the server
+}
+
+// String prints the parameters with the private key printed as "[redacted]" when not empty.
+func (tsp TorrentSSLParameters) String() string {
+	return fmt.Sprintf("{Certificate:%s PrivateKey:%s DHParams:%s}", tsp.Certificate, redactSecret(tsp.PrivateKey), tsp.DHParams)
+}
+
+// GoString prints the parameters (%#v) with the private key redacted as by String.
+func (tsp TorrentSSLParameters) GoString() string {
+	return fmt.Sprintf("qbtapi.TorrentSSLParameters{Certificate:%q, PrivateKey:%q, DHParams:%q}", tsp.Certificate, redactSecret(tsp.PrivateKey), tsp.DHParams)
+}
+
+// Format implements fmt.Formatter: every verb prints the redacted text of String (%#v the one of GoString),
+// so that no verb prints the private key by reflection.
+func (tsp TorrentSSLParameters) Format(state fmt.State, verb rune) {
+	formatRedacted(state, verb, tsp.String(), tsp.GoString())
 }
 
 // validate checks that the three values are PEM encoded (the server requires all three and answers a 415
@@ -2829,10 +3241,10 @@ type TorrentMetadata struct {
 func (tm TorrentMetadata) MagnetURI() (magnet *url.URL) {
 	query := make([]string, 0, 3)
 	if tm.InfohashV1 != "" {
-		query = append(query, "xt=urn:btih:"+tm.InfohashV1)
+		query = append(query, magnetTopicKey+"="+magnetV1Parameter+tm.InfohashV1)
 	}
 	if tm.InfohashV2 != "" {
-		query = append(query, "xt=urn:btmh:1220"+tm.InfohashV2) // multihash: SHA-256 (0x12), 32 bytes (0x20)
+		query = append(query, magnetTopicKey+"="+magnetV2Parameter+tm.InfohashV2)
 	}
 	if len(query) == 0 {
 		return
@@ -2840,7 +3252,7 @@ func (tm TorrentMetadata) MagnetURI() (magnet *url.URL) {
 	if tm.Info != nil && tm.Info.Name != "" {
 		query = append(query, "dn="+url.QueryEscape(tm.Info.Name))
 	}
-	magnet = &url.URL{Scheme: "magnet", RawQuery: strings.Join(query, "&")}
+	magnet = &url.URL{Scheme: magnetURIScheme, RawQuery: strings.Join(query, "&")}
 	return
 }
 
@@ -3226,9 +3638,16 @@ func torrentAddGeneratePayload(files map[string][]byte, urls []*url.URL, options
 			err = fmt.Errorf("invalid URL %q: unsupported protocol", tURL.String())
 			return
 		}
-		strURLs[index] = tURL.String()
+		// url.URL.String escapes the path but writes RawQuery and Opaque as they are: a line break there
+		// (a hand-built URL) would split the URL into two for the server, which reads one URL per line
+		encoded := tURL.String()
+		if strings.ContainsFunc(encoded, isASCIIControl) {
+			err = fmt.Errorf("invalid URL %q: contains a control character", encoded)
+			return
+		}
+		strURLs[index] = encoded
 	}
-	if err = mp.WriteField("urls", strings.Join(strURLs, "\n")); err != nil {
+	if err = mp.WriteField("urls", strings.Join(strURLs, torrentAddURLSeparator)); err != nil {
 		err = fmt.Errorf("writing urls to form field failed: %w", err)
 		return
 	}
