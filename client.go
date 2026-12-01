@@ -113,6 +113,7 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 		rotationLock:       newSemaphore(),
 		loginLock:          newSemaphore(),
 		sessionCookieNames: map[string]bool{},
+		endedSessions:      &endedSessions{},
 		peersLock:          newSemaphore(),
 	}
 	// apply options
@@ -137,6 +138,7 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 			return
 		}
 	}
+	httpClient.Jar = sessionJar{CookieJar: httpClient.Jar, ended: c.endedSessions}
 	httpClient.CheckRedirect = redirectPolicy(httpClient.CheckRedirect)
 	c.client = &httpClient
 	// the logins (and the requests sent without session with them: credentialsRefused, endSession) are sent without
@@ -196,13 +198,14 @@ func redactedURL(rawURL string) string {
 
 // redirectPolicy returns the CheckRedirect of the HTTP client of a Client: the redirects are refused, unless the
 // client given to WithHTTPClient has its own policy (userPolicy), which then applies to every request but the
-// logins. A login is never redirected (nor the other requests of the client of the logins, which refuses every
-// redirect: redirectPolicy(nil)): the Go HTTP client turns a redirected POST into a GET without its form (a 301 or
-// 302 answered by an http → https proxy) or sends the credentials again to the redirect target (307, 308), and a
-// refusal of that other request must not be taken for a rejection of the credentials.
+// logins. A login is never redirected: it goes through the client of the logins (requestSend), which refuses every
+// redirect (redirectPolicy(nil)), as for the other requests it sends: the Go HTTP client turns a redirected POST
+// into a GET without its form (a 301 or 302 answered by an http → https proxy) or sends the credentials again to
+// the redirect target (307, 308), and a refusal of that other request must not be taken for a rejection of the
+// credentials.
 func redirectPolicy(userPolicy func(*http.Request, []*http.Request) error) (policy func(*http.Request, []*http.Request) error) {
 	policy = func(req *http.Request, via []*http.Request) error {
-		if userPolicy != nil && !isLoginRequest(via[0].URL) {
+		if userPolicy != nil {
 			return userPolicy(req, via)
 		}
 		// the target without its query (it may carry a token)
@@ -237,8 +240,9 @@ func WithHTTPClient(httpClient *http.Client) ClientOption {
 }
 
 // WithUserAgent sets a custom User-Agent header for all requests.
-// If not used, the default "github.com/hekmon/go-qbittorrent-webapi/v2" is sent; an empty value sends
-// none at all (the Go HTTP client then sends its own default).
+// If not used, the default "github.com/hekmon/go-qbittorrent-webapi/v2" is sent; an empty value leaves the
+// header to the Go HTTP client, which sends its own default ("Go-http-client/1.1", or "Go-http-client/2.0" over
+// HTTP/2).
 func WithUserAgent(userAgent string) ClientOption {
 	return func(c *Client) {
 		c.userAgent = userAgent
@@ -278,12 +282,61 @@ type Client struct {
 	// server names them otherwise than isSessionCookie expects
 	sessionCookieLock  sync.Mutex
 	sessionCookieNames map[string]bool
+	// endedSessions are the last sessions endSession ended, whose cookies the jar of client drops (sessionJar)
+	endedSessions *endedSessions
 	// sync/torrentPeers: the server keeps a single peers sync state per session, whatever the torrent. peersLock
 	// serializes the requests; peersHash (guarded by it) is the torrent of the last one, when it was a successful
 	// SyncTorrentPeers ("" otherwise: none yet, failed, or a GetTorrentPeersDelta call): SyncTorrentPeers asks
 	// for a full update unless its torrent is peersHash
 	peersLock semaphore
 	peersHash string
+}
+
+// sessionJar is the cookie jar of the HTTP client of a Client (the jar of WithHTTPClient, or its own): it drops the
+// cookies of the sessions the client ended (endSession). An answer to a request sent with the cookie of a session
+// before a Login replaced it can set that cookie again (qBittorrent ≥ 5.2 refreshes the session cookie after a
+// change of the WebUI settings), after the Login stored the new one: the jar would hold an ended session (the next
+// request logging in again, the session of the Login left open on the server).
+type sessionJar struct {
+	http.CookieJar
+	ended *endedSessions
+}
+
+// SetCookies stores the cookies of an answer but the ones of an ended session.
+func (sj sessionJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	kept := slices.DeleteFunc(slices.Clone(cookies), func(cookie *http.Cookie) bool {
+		return sj.ended.has(cookie.Name, cookie.Value)
+	})
+	if len(kept) > 0 {
+		sj.CookieJar.SetCookies(u, kept)
+	}
+}
+
+// endedSessionsKept is the number of ended sessions endedSessions remembers: a cookie refresh comes with the answer
+// of a request sent before the Login that ended its session.
+const endedSessionsKept = 16
+
+// endedSessions are the cookies ("name=value") of the last sessions the client ended, safe for concurrent use.
+type endedSessions struct {
+	lock    sync.Mutex
+	cookies []string
+}
+
+// add remembers the session cookie name=value as ended (the oldest one is forgotten beyond endedSessionsKept).
+func (es *endedSessions) add(name, value string) {
+	es.lock.Lock()
+	defer es.lock.Unlock()
+	if len(es.cookies) == endedSessionsKept {
+		es.cookies = slices.Delete(es.cookies, 0, 1)
+	}
+	es.cookies = append(es.cookies, name+"="+value)
+}
+
+// has reports whether name=value is the cookie of an ended session.
+func (es *endedSessions) has(name, value string) bool {
+	es.lock.Lock()
+	defer es.lock.Unlock()
+	return slices.Contains(es.cookies, name+"="+value)
 }
 
 // semaphore is a lock whose wait ends with the context of the caller (a sync.Mutex waits forever): a 1-slot
@@ -389,7 +442,8 @@ func (a Auth) apiKey() string {
 // The client logs in automatically on the first request and again whenever the server answers the 403 of a
 // missing or expired session (body "Forbidden"), then retries the request once. The other 403 of the server
 // (e.g. "Cannot write to directory") are returned as HTTPError without any login. A 403 whose body does not come
-// from qBittorrent (not text/plain: a reverse proxy replacing the error pages) is taken for a missing session.
+// from qBittorrent (not text/plain: a reverse proxy replacing the error pages) is taken for a missing session;
+// such a page may hide another 403 on a live session, which the login then ends (as Login does, see there).
 //
 // Concurrent requests hitting the 403 trigger a single login and share its outcome. Once the server rejected
 // the credentials (ErrCredentialsRejected: the 401 HTTPError of qBittorrent ≥ 5.2 once confirmed, or the

@@ -76,7 +76,7 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `type HTTPError int` | `type HTTPError struct { StatusCode int; Message string }` | Carries the server message, which often explains the failure. Replace `int(httpErr)` / `httpErr == 409` with `httpErr.StatusCode`; keep `errors.As(err, &httpErr)` with a `HTTPError` value. |
 | `HTTPError.Error()`: `"409 Conflict"` | `"409 Conflict: Incorrect torrent name"` | Behaviour: the trimmed server body is appended when it says more than the status text. Do not parse the error string, read `StatusCode`. |
 | A `Content-Type` the library does not decode was an `InternalError`; a `200` web page succeeded for the calls without result | A plain error saying the answer is not a qBittorrent API response (a web page is refused for every call but the streamed downloads) | Behaviour: these answers come from a reverse proxy, an SSO portal or a wrong endpoint path, not from a library bug. |
-| A rejected login: a `401` `HTTPError` (≥ 5.2) or a plain error reporting `"Fails."` (≤ 5.1) | `ErrCredentialsRejected` on every version, wrapping the `401` `HTTPError` when the server sent one | Match `errors.Is(err, qbtapi.ErrCredentialsRejected)` (also for the `401` of wrong `BasicAuth` credentials and the requests refused after a rejected automatic login); `errors.As` still finds the `HTTPError`. A `401` is a rejection only once confirmed: a request without credentials nor session (`app/webapiVersion`, never counted as a failed attempt) gets the `403` of a missing session. The `401` qBittorrent answers to a request failing its Host header validation or its CSRF protection, and the `401` of a reverse proxy, are a plain `HTTPError`. |
+| A rejected login: a `401` `HTTPError` (≥ 5.2) or a plain error reporting `"Fails."` (≤ 5.1) | `ErrCredentialsRejected` on every version, wrapping the `401` `HTTPError` when the server sent one | Match `errors.Is(err, qbtapi.ErrCredentialsRejected)` (also for the `401` of wrong `BasicAuth` credentials and the requests refused after a rejected automatic login); `errors.As` still finds the `HTTPError`. A `401` is a rejection only once confirmed: a request without credentials nor session (`app/webapiVersion`, never counted as a failed attempt) gets the `403` of a missing session. The `401` qBittorrent answers to a request failing its Host header validation or its CSRF protection, and the `401` of a reverse proxy requiring its own authentication, are a plain `HTTPError`. |
 | `AddNewTorrents` adding nothing: a `409` `HTTPError` (≥ 5.2) or a plain error reporting `"Fails."` (≤ 5.1) | `ErrTorrentsNotAdded` on every version, wrapping the `409` `HTTPError` when the server sent one | Match `errors.Is(err, qbtapi.ErrTorrentsNotAdded)`. |
 | Error messages: `executing request failed: 409 Conflict: ...`; transport errors carried the full URL | `executing request failed: torrents/rename: 409 Conflict: ...`; URLs without their query | Behaviour: every request error names the API method; the endpoint query (e.g. a proxy token) is never printed, nor in `Client.String`. Do not parse the error strings. |
 
@@ -101,7 +101,7 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `SetAutoManagement`, `SetForceStart`, `SetSuperSeeding` `(ctx, hashes, value bool)` | `SetTorrentAutoManagement`, `SetTorrentForceStart`, `SetTorrentSuperSeeding` `(ctx, hashes, enabled bool)` | Renamed, same behaviour. |
 | `ToggleSequentialDownload`, `ToggleFirstLastPiecePrio` | `ToggleTorrentSequentialDownload`, `ToggleTorrentFirstLastPiecePriority` | Renamed, same arguments. |
 | `GetAllCategories`, `GetAllTags` | `GetCategories`, `GetTags` | Renamed, same results. |
-| A tag containing `,` was sent (the server split it: `"a,b"` acted on the tags `a` and `b`), a category name with a line break was created | Refused before any request (`CreateTags`, `DeleteTags`, `AddTorrentTags`, `RemoveTorrentTags`, `SetTorrentTags`, `AddNewTorrentsOptions.Tags`; `CreateCategory`, `EditCategory`, and `DeleteCategories` for a `\n`) | Behaviour: the server splits the tag lists on `,` (a tag can not contain one) and the category list of `DeleteCategories` on `\n` (such a category could never be deleted). |
+| A tag containing `,` was sent (the server split it: `"a,b"` acted on the tags `a` and `b`), a category name with a `\n` was created | Refused before any request (`CreateTags`, `DeleteTags`, `AddTorrentTags`, `RemoveTorrentTags`, `SetTorrentTags`, `AddNewTorrentsOptions.Tags`; `CreateCategory`, `EditCategory`, and `DeleteCategories` for a `\n`) | Behaviour: the server splits the tag lists on `,` (a tag can not contain one) and the category list of `DeleteCategories` on `\n` (such a category could never be deleted). |
 | A category name the server can not store (a `\`, a leading or trailing `/`, `//`) was sent: `AddNewTorrents` added the torrents without category, silently | Refused before any request (`CreateCategory`, `EditCategory`, `SetTorrentCategory`, `AddNewTorrentsOptions.Category`, the RSS rule `TorrentParams.Category`) | Behaviour: the server checks the names (`Session::isValidCategoryName`) and drops an invalid category of the added torrents (also those of the RSS rules), refusing it elsewhere. |
 | `RemoveCategories` | `DeleteCategories` | Renamed (`torrents/removeCategories`): the categories are deleted from the server. |
 | `ReannounceTorrents(ctx, hashes)` | `ReannounceTorrents(ctx, hashes, trackerURLs []string)` | Optionally only some trackers (qBittorrent ≥ 5.2): pass `nil` for the v1 behaviour. An empty tracker URL is refused (the server skips it: a list of them would announce to every tracker). |
@@ -176,6 +176,7 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `ApplicationPreferences.ProxyTorrentsOnly` | `ProxyBittorrent`, `ProxyPeerConnections`, `ProxyRSS`, `ProxyMisc` | Key removed from v5 (`proxy_torrents_only`). |
 | `Cookie.ExpirationDate`: `-1` decoded as 1969-12-31 | Zero `time.Time` for a session cookie; a zero date is not sent | Behaviour: the server read v1's `-1` back as a 1969 (expired) date. |
 | `SetCookies` sent any cookie | A name or a value with a non ASCII character is refused | Behaviour: the server stores the name in Latin-1, the value in UTF-8, and sends both back in Latin-1 (mangled). `SetCookies` replaces the whole list of the server, as before. |
+| `SetCookies(ctx, nil)` sent `cookies=null`, refused by the server (`400`) | Sends `[]`: deletes every cookie of the server | Behaviour: nil is the empty list (the v1 call failed instead, leaving the cookies as they were): to keep them, do not call it. |
 | `ApplicationPreferences.String` / `GoString` printed every value | The credentials (`WebUIPassword`, `WebUIAPIKey`, `ProxyPassword`, `MailNotificationPassword`, `DynDNSPassword`) print as `[redacted]`, with every `fmt` verb; unencodable preferences (a `NaN` `MaxRatio`) print a placeholder instead of panicking | Behaviour: printing the preferences no longer leaks secrets; the JSON encoding is unchanged. |
 | `SetApplicationPreferences` sent any preferences | Refuses, before any request, a share limit enabled without its value (`MaxRatioEnabled: true` without `MaxRatio`, ...) and WebUI credentials qBittorrent ≥ 5.2 refuses (`WebUIUsername` shorter than 3 characters or with `:`, `WebUIPassword` shorter than 6), on every version | Behaviour: qBittorrent ≤ 5.1 read the absent limit as 0 (every seeding torrent stopped, or removed with `MaxRatioAct`); qBittorrent ≥ 5.2 refused the credentials in the middle of the update, the keys before them applied (qBittorrent ≤ 5.1 stores them: the preferences read back from such a server, with such a username, can not be sent back whole). Send the limit value with its `*Enabled` field. |
 
@@ -198,7 +199,9 @@ The numeric preferences keep their raw types; their comments now give the unit r
 No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero `time.Time`; `LogMessageType` has a
 `String()` method, so `fmt` prints `normal`, `info`, `warning` or `critical` (`Unknown (n)` otherwise) where v1 printed
 the number (use `int(entry.Type)` or `%d` for it; the JSON encoding is unchanged). A `LastKnownID` out of the 32 bits
-range of the server is refused (it read it as `-1`, every entry).
+range of the server is refused (it read it as `-1`, every entry), and so is one below `-1`, which v1 sent: the server
+read `-2` as every entry, but computes an overflow from a value far below (no entry for `math.MinInt32`). Use `-1`
+for every entry.
 
 #### RSS
 
@@ -399,7 +402,7 @@ range of the server is refused (it read it as `-1`, every entry).
   (always with Go 1.24, sometimes with newer versions): the client reads up to 4 KiB of it before closing it.
 - A query string in the API endpoint (e.g. a token required by a reverse proxy) was replaced by the parameters of
   the `GET` requests: it is sent with every request, before the API parameters.
-- Category names with a line break and tags with a `,` were sent as is: the server splits the tag lists on `,`
+- Category names with a `\n` and tags with a `,` were sent as is: the server splits the tag lists on `,`
   (`CreateTags(ctx, []string{"a,b"})` created the tags `a` and `b`, `DeleteTags` deleted them) and the list of
   `DeleteCategories` on `\n` (such a category could never be deleted). They are refused before any request.
 - Concurrent `RotateAPIKey` calls with `APIKeyAuth` could leave the client with a key the server no longer
@@ -464,8 +467,8 @@ range of the server is refused (it read it as `-1`, every entry).
   context (it waited for the other request to end): the waits end with the context of the caller.
 - The logins were sent without any cookie of the jar: a reverse proxy requiring its own cookie refused them. They
   leave out the session cookies only (`SID`, `QBT_SID_<port>` and the names the earlier logins created).
-- The `401` of a reverse proxy (not `text/plain`) was taken for a rejection of the credentials, which stopped the
-  automatic logins: only the `401` of qBittorrent is `ErrCredentialsRejected`.
+- The `401` of a reverse proxy requiring its own authentication was taken for a rejection of the credentials, which
+  stopped the automatic logins: only a `401` confirmed as a rejection is `ErrCredentialsRejected` (see below).
 - `Logout` without a session returned the `403` of the server (the README example panicked on it): it succeeds.
 - `AddNewTorrents` / `ParseTorrentMetadata`: two file names differing after a `;` reached the server as the same
   name (it splits the `Content-Disposition` header on `;` and keys the files by name): one torrent was silently
@@ -483,7 +486,7 @@ range of the server is refused (it read it as `-1`, every entry).
   bits range of the server were read as 0 or as the default (`GetSearchStatus` returned another job): refused, and
   `GetSearchStatus` checks the job returned.
 - `SetRSSAutoDownloadingRule` sent the `TorrentParams` tags with a `,` (dropped by the server when the rule adds a
-  torrent) and categories with a line break, and `AddNewTorrentsOptions.Category` too (the server creates the
+  torrent) and categories with a `\n`, and `AddNewTorrentsOptions.Category` too (the server creates the
   missing category, which could then never be deleted): refused, as by the other methods.
 - `SearchResult.NumLeeches` / `NumSeeds` above 2147483647 (a plugin prints any integer) failed the decoding of the
   results on 32-bit platforms: they are `int64`.
@@ -514,12 +517,19 @@ range of the server is refused (it read it as `-1`, every entry).
 - `Login` opened a new server session without ending the one it replaced, which the server kept until the WebUI
   session timeout: qBittorrent ≥ 5.3 keeps 15 sessions at most and dropped the least recently used one (a browser
   tab, another program) when a client logged in repeatedly. The replaced session is ended (a best-effort
-  `auth/logout` carrying its cookie only; not after the automatic login of an expired session).
+  `auth/logout` carrying its cookie only), also by the automatic login that follows the error page of a reverse
+  proxy (a `403` taken for a missing session, which may hide an `AccessDenied` error on a live session), not by the
+  one that follows the `Forbidden` of an expired session. An answer to a request sent before the `Login` can no
+  longer set the cookie of the ended session again (qBittorrent ≥ 5.2 refreshes it after a change of the WebUI
+  settings): the jar drops it instead of replacing the session of the `Login` (the next request logged in again).
 - A `text/plain` `401` answered to a login or to Basic credentials was taken for a rejection of the credentials,
   which stopped the automatic logins, although qBittorrent answers the same `401` to a request failing its Host
   header validation or its CSRF protection (e.g. behind a reverse proxy passing the client `Host`), and so do
   reverse proxies written in Go: the rejection is confirmed by a request without credentials nor session, which
-  only a server that checked the credentials answers with the `403` of a missing session.
+  only a server that checked the credentials answers with the `403` of a missing session (whatever its body: the
+  error page of a reverse proxy replacing it is taken for it, as for the automatic login, and the `401` is
+  confirmed whatever its own body too: behind such a proxy a wrong password made every request send a new failed
+  login, until the server banned the IP of the proxy).
 - `Logout` returned the `403` of a missing session when a reverse proxy replaced it by its error page.
 - The name of every cookie a login answer created was learnt as a session cookie (and left out of the next logins),
   e.g. the sticky cookie a load balancer sets: only a cookie a successful login created, shaped like a session ID
@@ -528,7 +538,8 @@ range of the server is refused (it read it as `-1`, every entry).
   RSS rules added the torrents without category, silently. It is refused (`CreateCategory`, `EditCategory`,
   `SetTorrentCategory` too).
 - A seeding time limit below a minute was sent as `0` minutes, a limit reached at once (the torrents stopped or
-  removed as soon as they seeded): it is refused.
+  removed as soon as they seeded): it is refused, also in the `TorrentParams` of `SetRSSAutoDownloadingRule`, which
+  now refuses a negative share limit other than the sentinels and a ratio limit that is not a finite number too.
 - `RemoveTorrentTags` refused a list holding a blank tag (a no-op for the server, which trims it): only a list
   without any tag (nil, empty, empty strings), which the server reads as every tag, is refused.
 - `ReannounceTorrents` with empty tracker URLs announced to every tracker (and the DHT): an empty URL is refused.
@@ -544,8 +555,10 @@ range of the server is refused (it read it as `-1`, every entry).
 - Error messages: the validation errors quoted the URLs of the caller with their query (a tracker passkey, a token):
   they print them without it; the `"Fails."` answers of qBittorrent ≤ 5.1 now name the API method, and
   `ErrTorrentsNotAdded` follows it (`torrents/add: no torrent was added: 409 Conflict`); the automatic login no
-  longer repeats `executing request failed`, an `HTTPError` no longer repeats a `401 Unauthorized` body, and a
-  `Login` ended by its context before any wait says `login not sent`.
+  longer repeats `executing request failed` (nor does `ErrTorrentsNotAdded` for a `409`), an `HTTPError` no
+  longer repeats a `401 Unauthorized` body, and a `Login` ended by its context before any wait says `login not
+  sent`. A `text/plain` answer to a method returning a typed result was an `InternalError`: a plain error, as the
+  other answers with an unexpected `Content-Type`.
 - Documentation, checked against the server sources: the full updates of `SyncMainData`, `GetMainDataDelta`,
   `SyncTorrentPeers` and `GetTorrentPeersDelta` (when the server sends one, without removal list: the README loop
   finds the removed torrents), the subcategories `DeleteCategories` deletes and the parent category their torrents
@@ -556,7 +569,20 @@ range of the server is refused (it read it as `-1`, every entry).
   `500` of `DownloadTorrentContentFile` right after a rename (qBittorrent 5.3), the `%p` verb that prints the
   `Cookie` value and the SSL private key, the ratio and popularity caps, the lookup of a hybrid torrent by its v1
   hash, the whole KiB/s of `SetSpeedLimits`, the Qt version of `BuildInfo`, `OptimizeAlignment`, the unparsable
-  server state numbers, and the README `Usage` program, which restores the preference it changes.
+  server state numbers, the parent categories `CreateCategory` creates (always on qBittorrent ≥ 5.2, only while
+  subcategories are enabled before), the 256 tasks the torrent creator keeps (finished ones removed to make room),
+  the trackers methods supporting `AllTorrents`, the `User-Agent` of `WithUserAgent("")`, and the README `Usage`
+  program, which restores the preference it changes.
+- `AddRSSFeedOptions.RefreshInterval` / `SetRSSFeedRefreshInterval` above `math.MaxInt32` seconds (e.g.
+  `math.MaxInt64` meant as "never") overflowed the next refresh time of the server (nanoseconds since 1970): the feed
+  was refreshed at every refresh of the session. Refused.
+- `AddNewTorrents` sent the query of an http(s) URL as it is (`RawQuery`), `FetchTorrentMetadata` with its spaces,
+  non ASCII characters and `|` percent-encoded: qBittorrent ≥ 5.3.1, which finds the metadata it holds by the exact
+  text, did not match them (the `.torrent` file downloaded again, `FilePriorities` refused with a `400`). Both send
+  the same text; on qBittorrent 5.2.0 to 5.3.0, which decode the fetched source once more, such a URL still misses
+  the metadata: add it with `TorrentMetadata.MagnetURI()` (documented).
+- A category name holding a `\r` was refused: only the `\n` the server splits the `DeleteCategories` list on is.
+  `CloneRSSAutoDownloadingRule` refused the empty rule names, which the server handles: accepted.
 
 ### Removed
 

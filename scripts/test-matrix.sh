@@ -111,24 +111,31 @@ done
 repoRoot="$(cd "$(dirname "$0")/.." && pwd)"
 runID="$$"
 workDir="$(mktemp -d "${TMPDIR:-/tmp}/qbtapi-matrix.XXXXXX")"
-containers=()
 network=""
 relay=""
 
+# cleanup removes the containers and the network of this run, found by their label (qbtapi-matrix=<run ID>): also
+# the one a signal interrupting "docker create" leaves behind before the script knows its name.
 cleanup() {
-	if [ ${#containers[@]} -eq 0 ] && [ -z "$network" ]; then
+	local names networks
+	names="$(docker ps -a --filter "label=qbtapi-matrix=$runID" --format '{{.Names}}' 2>/dev/null | tr '\n' ' ')"
+	networks="$(docker network ls --filter "label=qbtapi-matrix=$runID" --format '{{.Name}}' 2>/dev/null | tr '\n' ' ')"
+	names="${names% }" networks="${networks% }"
+	if [ -z "$names" ] && [ -z "$networks" ]; then
 		return
 	fi
 	if [ "$keep" -eq 1 ]; then
 		echo
 		echo "containers kept (passwords in $workDir/<version>.pass):"
-		for name in ${containers[@]+"${containers[@]}"}; do
+		for name in $names; do
 			echo "  $name  $(docker port "$name" 2>/dev/null | head -n 1)"
 		done
-		echo "remove them with: docker rm -f ${containers[*]-}${network:+ && docker network rm $network}"
+		echo "remove them with: docker rm -f $names${networks:+ && docker network rm $networks}"
 	else
-		[ ${#containers[@]} -eq 0 ] || docker rm -f "${containers[@]}" >/dev/null 2>&1
-		[ -z "$network" ] || docker network rm "$network" >/dev/null 2>&1
+		# shellcheck disable=SC2086 # the names hold no space: one argument each
+		[ -z "$names" ] || docker rm -f $names >/dev/null 2>&1
+		# shellcheck disable=SC2086
+		[ -z "$networks" ] || docker network rm $networks >/dev/null 2>&1
 	fi
 }
 trap cleanup EXIT
@@ -145,7 +152,7 @@ containerName() {
 # forwarding nor peer country resolution (the GeoIP database download), so that the server never contacts the
 # public network, even at startup.
 hermeticConfig() { # image reference, WebUI port
-	docker run --rm --network none -e QBT_LEGAL_NOTICE=confirm -e QBT_WEBUI_PORT="$2" --entrypoint sh "$1" \
+	docker run --rm --network none --label "qbtapi-matrix=$runID" -e QBT_LEGAL_NOTICE=confirm -e QBT_WEBUI_PORT="$2" --entrypoint sh "$1" \
 		-c '/entrypoint.sh --version >/dev/null 2>&1; cat /config/qBittorrent/config/qBittorrent.conf' |
 		iniSet 'BitTorrent|Session\DHTEnabled=false' 'BitTorrent|Session\LSDEnabled=false' \
 			'BitTorrent|Session\PeXEnabled=false' 'Network|PortForwardingEnabled=false' \
@@ -203,7 +210,6 @@ startServer() { # version port
 		echo "creating the container of $ref failed" >&2
 		return 1
 	fi
-	containers+=("$name")
 	if ! docker cp -q "$workDir/$version-profile/." "$name:/config" || ! docker start "$name" >/dev/null; then
 		echo "starting $ref failed" >&2
 		return 1
@@ -225,7 +231,6 @@ startRelay() { # version port pairs...
 		echo "creating the relay container failed" >&2
 		return 1
 	fi
-	containers+=("$relay")
 	docker cp -q "$repoRoot/testdata/tcp_relay.py" "$relay:/qbtapi-relay.py" &&
 		docker network connect "$network" "$relay" && docker start "$relay" >/dev/null
 }
@@ -325,6 +330,7 @@ runTests() { # version port
 				QBT_TEST_TRACKER="$trackerServer" QBT_TEST_TRACKER_SPOOL="$trackerSpool" \
 				QBT_TEST_FIXTURES_URL="http://$fixturesServer" QBT_TEST_SEEDER="$seederPeer" \
 				QBT_TEST_INVALID_IP_FILTER="$invalidIPFilter" QBT_TEST_LATEST_VERSION="${allVersions##* }" \
+				QBT_TEST_OLDEST_VERSION="${allVersions%% *}" \
 				go test -race -count=1 -timeout 30m -v ${goArgs[@]+"${goArgs[@]}"} ./...
 	)
 }

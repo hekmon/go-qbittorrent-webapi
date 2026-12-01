@@ -2256,8 +2256,9 @@ func TestOffline(t *testing.T) {
 				t.Errorf("JSON Content-Type %q: %+v (%v)", contentType, info, err)
 			}
 		}
-		// a Content-Type the server never sends: not an answer of the API, a plain error (not an InternalError)
-		for _, contentType := range []string{"text/html; charset=utf-8", "", "; charset=utf-8", "application/xml"} {
+		// a Content-Type the server never sends: not an answer of the API, a plain error (not an InternalError); nor
+		// does it answer a typed result as text/plain (D2, round 7)
+		for _, contentType := range []string{"text/html; charset=utf-8", "", "; charset=utf-8", "application/xml", "text/plain; charset=UTF-8"} {
 			var internal InternalError
 			if _, err := typed.GetBuildInfo(context.WithValue(ctx, headerTransport{}, contentType)); err == nil || errors.As(err, &internal) ||
 				!strings.Contains(err.Error(), "not a qBittorrent API response") {
@@ -2998,7 +2999,8 @@ func TestOffline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		if third.client.Jar != jar || fourth.client.Jar != jar || withJar.CheckRedirect != nil {
+		usedJar := func(c *Client) http.CookieJar { return c.client.Jar.(sessionJar).CookieJar } // the jar under the filter of the ended sessions
+		if usedJar(third) != jar || usedJar(fourth) != jar || withJar.CheckRedirect != nil {
 			t.Error("a jar set by the caller is not used as is, or the client was modified")
 		}
 		// the default HTTP client of New: one jar per Client
@@ -3363,9 +3365,8 @@ func TestOffline(t *testing.T) {
 		hashes := []string{"0123456789abcdef0123456789abcdef01234567"}
 		magnet, _ := url.Parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
 		for name, call := range map[string]func() error{
-			// a category with a line break could never be deleted (removeCategories splits on "\n")
+			// a category with a "\n" could never be deleted (removeCategories splits on "\n")
 			"CreateCategory (\\n)": func() error { return c.CreateCategory(ctx, "a\nb", nil) },
-			"CreateCategory (\\r)": func() error { return c.CreateCategory(ctx, "a\rb", nil) },
 			"EditCategory":         func() error { return c.EditCategory(ctx, "a\nb", &CategoryOptions{SavePath: String("/a")}) },
 			"DeleteCategories":     func() error { return c.DeleteCategories(ctx, []string{"a", "b\nc"}) },
 			// the server splits the tag lists on "," (a tag can not contain it)
@@ -3386,9 +3387,12 @@ func TestOffline(t *testing.T) {
 		if count := requests.Load(); count != 0 {
 			t.Errorf("%d requests sent with names containing a list separator, want none", count)
 		}
-		// a carriage return does not split the list of removeCategories
+		// a carriage return does not split the list of removeCategories (B2, round 7: such a category can be deleted)
 		if err = c.DeleteCategories(ctx, []string{"a\rb"}); err != nil || requests.Load() != 1 {
 			t.Errorf("DeleteCategories with a carriage return: %v (%d requests)", err, requests.Load())
+		}
+		if err = c.CreateCategory(ctx, "a\rb", nil); err != nil || requests.Load() != 2 {
+			t.Errorf("CreateCategory with a carriage return: %v (%d requests)", err, requests.Load())
 		}
 	})
 
@@ -3594,7 +3598,7 @@ func TestOffline(t *testing.T) {
 		}
 		magnet, _ := url.Parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
 		for mode, want := range map[string]string{ // the API method first, as in every request error
-			"409":   "executing request failed: torrents/add: no torrent was added: 409 Conflict",
+			"409":   "torrents/add: no torrent was added: 409 Conflict",
 			"fails": `torrents/add: no torrent was added (the server answered "Fails.")`,
 		} {
 			setAnswer(mode)
@@ -4047,6 +4051,28 @@ func TestOffline(t *testing.T) {
 			"CategoryOptions 1ns": func() error {
 				return c.EditCategory(ctx, "c", &CategoryOptions{SeedingTimeLimit: Duration(1)})
 			},
+			"AddNewTorrentsOptions 30s": func() error { // E6 (round 7)
+				magnet, _ := url.Parse("magnet:?xt=urn:btih:" + hash)
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnet}, &AddNewTorrentsOptions{SeedingTimeLimit: Duration(30 * time.Second)})
+				return err
+			},
+			// C1 (round 7): the share limits of the torrents an RSS rule adds, checked as by AddNewTorrents
+			"RSS rule 30s seeding": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{SeedingTimeLimit: Duration(30 * time.Second)}})
+			},
+			"RSS rule -5min inactive seeding": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{InactiveSeedingTimeLimit: Duration(-5 * time.Minute)}})
+			},
+			"RSS rule negative ratio": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{RatioLimit: Float64(-0.5)}})
+			},
+			// C3 (round 7): a refresh interval overflowing the next refresh time of the server (nanoseconds since 1970)
+			"AddRSSFeed refresh interval": func() error {
+				return c.AddRSSFeed(ctx, "http://example.com/feed", &AddRSSFeedOptions{RefreshInterval: Duration(math.MaxInt64)})
+			},
+			"SetRSSFeedRefreshInterval": func() error {
+				return c.SetRSSFeedRefreshInterval(ctx, "feed", (math.MaxInt32+1)*time.Second)
+			},
 			// B3: the category names the server can not store (Session::isValidCategoryName): a backslash, a leading
 			// or trailing "/", "//"; silently dropped by torrents/add and the RSS rules, refused by the others
 			"CreateCategory leading /": func() error { return c.CreateCategory(ctx, "/a", nil) },
@@ -4119,7 +4145,17 @@ func TestOffline(t *testing.T) {
 			"ShareLimits a minute, 0": func() error { // 0: reached at once, a valid choice
 				return c.SetTorrentShareLimits(ctx, []string{hash}, ShareLimits{SeedingTimeLimit: Duration(time.Minute), InactiveSeedingTimeLimit: Duration(0)})
 			},
-			"SetTorrentCategory subcategory":   func() error { return c.SetTorrentCategory(ctx, []string{hash}, "a/b") },
+			"SetTorrentCategory subcategory":          func() error { return c.SetTorrentCategory(ctx, []string{hash}, "a/b") },
+			"CreateCategory carriage return":          func() error { return c.CreateCategory(ctx, "a\rb", nil) },         // B2 (round 7): removeCategories splits on "\n" only
+			"CloneRSSAutoDownloadingRule empty names": func() error { return c.CloneRSSAutoDownloadingRule(ctx, "", "") }, // C N2 (round 7): rules named "" exist
+			"SetRSSFeedRefreshInterval max": func() error {
+				return c.SetRSSFeedRefreshInterval(ctx, "feed", math.MaxInt32*time.Second)
+			},
+			"RSS rule sentinels": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{
+					SeedingTimeLimit: Duration(NoSeedingTimeLimit), InactiveSeedingTimeLimit: Duration(GlobalSeedingTimeLimit), RatioLimit: Float64(GlobalRatioLimit),
+				}})
+			},
 			"SetTorrentCategory none":          func() error { return c.SetTorrentCategory(ctx, []string{hash}, "") },
 			"GetLog LastKnownID -1":            func() error { _, err := c.GetLog(ctx, &LogFilters{LastKnownID: Int(-1)}); return err },
 			"DownloadSearchResult magnet":      func() error { return c.DownloadSearchResult(ctx, "MAGNET:?xt=urn:btih:"+hash, "") },
@@ -4856,6 +4892,461 @@ func TestOffline(t *testing.T) {
 		// the confirmation requests: app/webapiVersion, without credentials nor session cookie (Login, basic)
 		if want := []string{"/api/v2/app/webapiVersion  ", "/api/v2/app/webapiVersion  "}; !slices.Equal(probes, want) {
 			t.Errorf("confirmation requests %q, want %q", probes, want)
+		}
+	})
+
+	t.Run("credentials_rejection_behind_error_pages", func(t *testing.T) {
+		// A1 (round 7): behind a reverse proxy replacing the error pages of the server (nginx error_page, a WAF), the
+		// 403 of a missing session answered to the confirmation request is a page (not text/plain): it confirms the
+		// 401 all the same, as requestAttempt takes such a 403 for a missing session, whatever the 401 itself became.
+		// Unconfirmed, every request would send a new failed login, feeding the server ban of the proxy IP
+		var (
+			lock   sync.Mutex
+			logins int
+		)
+		qbittorrent := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { // qBittorrent ≥ 5.2, wrong credentials
+			if _, _, basic := r.BasicAuth(); basic || strings.HasSuffix(r.URL.Path, "/auth/login") {
+				lock.Lock()
+				logins++
+				lock.Unlock()
+				writeServerError(w, http.StatusUnauthorized, "")
+				return
+			}
+			writeServerError(w, http.StatusForbidden, "") // the 403 of a missing session
+		})
+		errorPages := func(statuses ...int) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				answer := httptest.NewRecorder()
+				qbittorrent.ServeHTTP(answer, r)
+				if slices.Contains(statuses, answer.Code) {
+					w.Header().Set(contentTypeHeader, "text/html")
+					w.WriteHeader(answer.Code)
+					_, _ = fmt.Fprintf(w, "<html><body><h1>%d %s</h1><hr>nginx</body></html>", answer.Code, http.StatusText(answer.Code))
+					return
+				}
+				maps.Copy(w.Header(), answer.Header())
+				w.WriteHeader(answer.Code)
+				_, _ = w.Write(answer.Body.Bytes())
+			})
+		}
+		ctx := context.Background()
+		for name, statuses := range map[string][]int{"403 pages": {http.StatusForbidden}, "401 and 403 pages": {http.StatusUnauthorized, http.StatusForbidden}} {
+			server := httptest.NewServer(errorPages(statuses...))
+			endpoint, _ := url.Parse(server.URL)
+			explicit, err := New(endpoint, PasswordAuth("admin", "wrong"))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			automatic, err := New(endpoint, PasswordAuth("admin", "wrong"))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			basic, err := New(endpoint, BasicAuth("admin", "wrong"))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			lock.Lock()
+			logins = 0
+			lock.Unlock()
+			if err = explicit.Login(ctx); !errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+				t.Errorf("%s: Login: %v, want ErrCredentialsRejected wrapping the 401 HTTPError", name, err)
+			}
+			for range 3 { // one failed login, then the recorded rejection without any login
+				if _, err = automatic.GetApplicationVersion(ctx); !errors.Is(err, ErrCredentialsRejected) {
+					t.Errorf("%s: request needing an automatic login: %v, want ErrCredentialsRejected", name, err)
+				}
+			}
+			if _, err = basic.GetApplicationVersion(ctx); !errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+				t.Errorf("%s: basic credentials: %v, want ErrCredentialsRejected wrapping the 401 HTTPError", name, err)
+			}
+			lock.Lock()
+			if logins != 3 {
+				t.Errorf("%s: %d failed attempts, want 3 (Login, one automatic login, the basic request)", name, logins)
+			}
+			lock.Unlock()
+			server.Close()
+		}
+		// only the 403 of a missing session confirms a rejection: not another text/plain 403 (a Go reverse proxy
+		// refusing the confirmation request with its own message)
+		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/auth/login") {
+				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+				return
+			}
+			http.Error(w, "access denied by the gateway policy", http.StatusForbidden)
+		}))
+		defer gateway.Close()
+		endpoint, _ := url.Parse(gateway.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err = c.Login(ctx); errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+			t.Errorf("Login, the confirmation answered another 403: %v, want a plain 401 HTTPError", err)
+		}
+	})
+
+	t.Run("credentials_rejection_keeps_proxy_cookie", func(t *testing.T) {
+		// E4 (round 7): the confirmation request of a 401 carries the other cookies of the jar (the access cookie of
+		// a reverse proxy): without it the proxy answers its 401 again and a real rejection is never confirmed (the
+		// automatic logins would keep sending the wrong credentials, feeding the server ban)
+		var (
+			lock   sync.Mutex
+			logins int
+			probes []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			if access, err := r.Cookie("proxy_access"); err != nil || access.Value != "granted" {
+				http.Error(w, "Unauthorized", http.StatusUnauthorized) // Go reverse proxy: text/plain 401
+				return
+			}
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/auth/login"):
+				logins++
+				writeServerError(w, http.StatusUnauthorized, "") // qBittorrent ≥ 5.2 refusing the credentials
+			case strings.HasSuffix(r.URL.Path, "/app/webapiVersion"):
+				probes = append(probes, r.Header.Get("Cookie"))
+				writeServerError(w, http.StatusForbidden, "") // no session
+			default:
+				writeServerError(w, http.StatusForbidden, "")
+			}
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		jar, _ := cookiejar.New(nil)
+		jar.SetCookies(endpoint, []*http.Cookie{{Name: "proxy_access", Value: "granted", Path: "/"}})
+		c, err := New(endpoint, PasswordAuth("admin", "wrong"), WithHTTPClient(&http.Client{Jar: jar}))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		if err = c.Login(ctx); !errors.Is(err, ErrCredentialsRejected) {
+			t.Fatalf("Login behind a cookie proxy with wrong credentials: %v, want ErrCredentialsRejected", err)
+		}
+		// the rejection is recorded: the automatic login does not send the wrong credentials again
+		if _, err = c.GetApplicationVersion(ctx); !errors.Is(err, ErrCredentialsRejected) {
+			t.Errorf("request after the rejection: %v, want ErrCredentialsRejected", err)
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if logins != 1 {
+			t.Errorf("%d logins, want 1", logins)
+		}
+		if len(probes) != 1 || probes[0] != "proxy_access=granted" {
+			t.Errorf("confirmation request cookies %q, want [proxy_access=granted]", probes)
+		}
+	})
+
+	t.Run("login_unexpected_answer", func(t *testing.T) {
+		// E5 (round 7): a login answered 200 with an unexpected text (a proxy page served as text/plain) is not a
+		// successful login: no session is taken over, the error says so (not a rejection of the credentials)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			_, _ = io.WriteString(w, "Please sign in to the gateway")
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err = c.Login(context.Background()); err == nil || errors.Is(err, ErrCredentialsRejected) || !strings.Contains(err.Error(), "unexpected server response") {
+			t.Errorf("Login answered with an unexpected text: %v, want an unexpected response error (not a rejection)", err)
+		}
+		if c.loginsDone() != 0 || c.loginRejection != nil {
+			t.Errorf("%d logins counted as successful (want 0), rejection %v (want none)", c.loginsDone(), c.loginRejection)
+		}
+	})
+
+	t.Run("relogin_ends_session_behind_error_pages", func(t *testing.T) {
+		// A2 (round 7): the automatic login replacing a session after the bare "Forbidden" of a missing session does
+		// not end it (it is dead), but after the error page of a reverse proxy (taken for a missing session) the
+		// session may be alive, e.g. an AccessDenied error of the server hidden by the page: the login ends it, as
+		// Login does (one auth/logout, carrying the replaced session cookie only)
+		var (
+			lock     sync.Mutex
+			logins   int
+			logouts  []string
+			sessions = map[string]bool{}
+			denyOnce bool // the next request gets a 403 page while its session is alive
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/auth/login"):
+				logins++
+				sid := base64.StdEncoding.EncodeToString([]byte(strings.Repeat(string(rune('a'+logins)), 24)))
+				sessions[sid] = true
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: sid, Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+			case strings.HasSuffix(r.URL.Path, "/auth/logout"):
+				logouts = append(logouts, r.Header.Get("Cookie"))
+				if cookie, err := r.Cookie("SID"); err == nil && sessions[cookie.Value] {
+					delete(sessions, cookie.Value)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				writeServerError(w, http.StatusForbidden, "")
+			case denyOnce:
+				denyOnce = false
+				w.Header().Set(contentTypeHeader, "text/html")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, "<html><body>403 Forbidden</body></html>")
+			default:
+				if cookie, err := r.Cookie("SID"); err != nil || !sessions[cookie.Value] {
+					writeServerError(w, http.StatusForbidden, "")
+					return
+				}
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "v5.3.1")
+			}
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		state := func() (sentLogouts []string, live int) {
+			lock.Lock()
+			defer lock.Unlock()
+			return slices.Clone(logouts), len(sessions)
+		}
+		if _, err = c.GetApplicationVersion(ctx); err != nil { // automatic login (no session yet)
+			t.Fatalf("GetApplicationVersion: %v", err)
+		}
+		lock.Lock()
+		clear(sessions) // the session expires: the bare "Forbidden"
+		lock.Unlock()
+		if _, err = c.GetApplicationVersion(ctx); err != nil { // automatic login of an expired session
+			t.Fatalf("GetApplicationVersion: %v", err)
+		}
+		if sent, live := state(); len(sent) != 0 || live != 1 {
+			t.Errorf("automatic logins after the bare Forbidden: auth/logout %q (want none), %d live sessions (want 1)", sent, live)
+		}
+		lock.Lock()
+		denyOnce = true // a 403 page on a live session
+		lock.Unlock()
+		if _, err = c.GetApplicationVersion(ctx); err != nil { // automatic login, then the request replayed
+			t.Fatalf("GetApplicationVersion: %v", err)
+		}
+		if sent, live := state(); len(sent) != 1 || !strings.HasPrefix(sent[0], "SID=") || live != 1 {
+			t.Errorf("automatic login after a 403 page: auth/logout %q (want one, carrying the replaced SID), %d live sessions (want 1)", sent, live)
+		}
+		if err = c.Login(ctx); err != nil { // replaces a live session: one more logout, for the old SID
+			t.Fatalf("Login: %v", err)
+		}
+		if sent, live := state(); len(sent) != 2 || !strings.HasPrefix(sent[1], "SID=") || live != 1 {
+			t.Errorf("Login: auth/logout %q (want two, each carrying a replaced SID), %d live sessions (want 1)", sent, live)
+		}
+	})
+
+	t.Run("late_cookie_of_an_ended_session", func(t *testing.T) {
+		// A3 (round 7): the answer to a request sent with the cookie of a session before a Login replaced it can set
+		// that cookie again once the Login stored the new one (qBittorrent ≥ 5.2 refreshes the session cookie after a
+		// change of the WebUI settings): the jar must keep the session of the Login, not the ended one (the next
+		// request would log in again, leaving the session of the Login open on the server)
+		var (
+			lock     sync.Mutex
+			logins   int
+			sessions = map[string]bool{}
+			arrived  = make(chan struct{})
+			release  = make(chan struct{})
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cookie, cookieErr := r.Cookie("SID")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/auth/login"):
+				lock.Lock()
+				logins++
+				sid := base64.StdEncoding.EncodeToString([]byte(strings.Repeat(string(rune('a'+logins)), 24)))
+				sessions[sid] = true
+				lock.Unlock()
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: sid, Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+				return
+			case strings.HasSuffix(r.URL.Path, "/auth/logout"):
+				lock.Lock()
+				if cookieErr == nil {
+					delete(sessions, cookie.Value)
+				}
+				lock.Unlock()
+				return
+			}
+			lock.Lock()
+			valid := cookieErr == nil && sessions[cookie.Value]
+			lock.Unlock()
+			if !valid {
+				writeServerError(w, http.StatusForbidden, "")
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/torrents/createTags") { // in flight while Login replaces the session
+				close(arrived)
+				<-release
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: cookie.Value, Path: "/"}) // the refresh of its session
+				return
+			}
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			_, _ = io.WriteString(w, "v5.3.1")
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err = c.GetApplicationVersion(ctx); err != nil { // automatic login
+			t.Fatalf("GetApplicationVersion: %v", err)
+		}
+		inFlight := make(chan error, 1)
+		go func() { inFlight <- c.CreateTags(ctx, []string{"t"}) }()
+		<-arrived
+		if err = c.Login(ctx); err != nil { // replaces (and ends) the session of the request in flight
+			t.Fatalf("Login: %v", err)
+		}
+		close(release)
+		if err = <-inFlight; err != nil {
+			t.Fatalf("CreateTags: %v", err)
+		}
+		if _, err = c.GetApplicationVersion(ctx); err != nil {
+			t.Fatalf("GetApplicationVersion: %v", err)
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if logins != 2 || len(sessions) != 1 {
+			t.Errorf("%d logins (want 2: the automatic one, Login), %d live sessions (want 1)", logins, len(sessions))
+		}
+	})
+
+	t.Run("session_id_with_plus_and_slash", func(t *testing.T) {
+		// E3 (round 7): a session ID of qBittorrent is standard base64 (WebApplication::generateSid): about 64 % of
+		// them hold a "+" or a "/". The cookie of a server naming it otherwise (WebAPI\SessionCookieName, ≤ 5.1) must
+		// be learnt whatever its value, or the next Login carries the session cookie (the server skips the
+		// credentials check)
+		sid := base64.StdEncoding.EncodeToString([]byte{0xfb, 0xff, 0xbf, 0xfb, 0xff, 0xbf, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18})
+		if !strings.ContainsAny(sid, "+") || !strings.ContainsAny(sid, "/") || len(sid) != sessionIDLength {
+			t.Fatalf("bad fixture %q", sid)
+		}
+		var (
+			lock         sync.Mutex
+			loginCookies []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			if !strings.HasSuffix(r.URL.Path, "/auth/login") {
+				writeServerError(w, http.StatusForbidden, "")
+				return
+			}
+			loginCookies = append(loginCookies, r.Header.Get("Cookie"))
+			http.SetCookie(w, &http.Cookie{Name: "MYSID", Value: sid, Path: "/"})
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			_, _ = io.WriteString(w, "Ok.")
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for range 2 {
+			if err = c.Login(context.Background()); err != nil {
+				t.Fatalf("Login: %v", err)
+			}
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if len(loginCookies) != 2 || loginCookies[1] != "" {
+			t.Errorf("cookies of the logins %q: the second Login carried the session cookie", loginCookies)
+		}
+		if !c.isSessionCookie("MYSID") {
+			t.Errorf("MYSID (value %q) not learnt as a session cookie", sid)
+		}
+	})
+
+	t.Run("foreign_response_error_redacted", func(t *testing.T) {
+		// E2 (round 7): the error of a web page answer (or of an invalid Content-Type) never holds the endpoint
+		// query (a token a reverse proxy requires)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/app/version") {
+				w.Header().Set(contentTypeHeader, "text/html")
+				_, _ = io.WriteString(w, "<html>SSO login</html>")
+				return
+			}
+			w.Header().Set(contentTypeHeader, "application/octet-stream")
+			_, _ = io.WriteString(w, "binary")
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL + "/?token=s3cr3t-t0ken")
+		c, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		if _, err = c.GetApplicationVersion(ctx); err == nil || !strings.Contains(err.Error(), "web page") || strings.Contains(err.Error(), "s3cr3t") {
+			t.Errorf("web page answer: error %v (must exist, without the endpoint query)", err)
+		}
+		if _, err = c.GetBuildInfo(ctx); err == nil || !strings.Contains(err.Error(), "unexpected") || strings.Contains(err.Error(), "s3cr3t") {
+			t.Errorf("invalid Content-Type answer: error %v (must exist, without the endpoint query)", err)
+		}
+	})
+
+	t.Run("metadata_source_sent_as_by_add", func(t *testing.T) {
+		// B1 (round 7): qBittorrent ≥ 5.3.1 finds the metadata FetchTorrentMetadata holds for an http(s) source by
+		// the exact text: AddNewTorrents sends the URL of the same source as FetchTorrentMetadata (the spaces, non
+		// ASCII characters and "|" of its query percent-encoded too)
+		var (
+			lock sync.Mutex
+			sent []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			if strings.HasSuffix(r.URL.Path, "/torrents/fetchMetadata") {
+				sent = append(sent, r.PostFormValue("source"))
+				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+				_, _ = io.WriteString(w, "{}")
+				return
+			}
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			sent = append(sent, r.FormValue("urls"))
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			_, _ = io.WriteString(w, "Ok.")
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		const source = "http://example.com/a b/é.torrent?name=a b&lang=é|fr"
+		if _, err = c.FetchTorrentMetadata(ctx, source, ""); err != nil {
+			t.Fatalf("FetchTorrentMetadata: %v", err)
+		}
+		sourceURL, err := url.Parse(source)
+		if err != nil {
+			t.Fatalf("url.Parse: %v", err)
+		}
+		if _, err = c.AddNewTorrents(ctx, nil, []*url.URL{sourceURL}, nil); err != nil {
+			t.Fatalf("AddNewTorrents: %v", err)
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if want := "http://example.com/a%20b/%C3%A9.torrent?name=a%20b&lang=%C3%A9%7Cfr"; len(sent) != 2 || sent[0] != want || sent[1] != want {
+			t.Errorf("sources sent by FetchTorrentMetadata and AddNewTorrents: %q, want both %q", sent, want)
 		}
 	})
 

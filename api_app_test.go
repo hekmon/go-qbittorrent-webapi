@@ -193,9 +193,13 @@ func TestApplicationDomain(t *testing.T) {
 		t.Errorf("qBittorrent %s reports WebAPI %s, MinSupportedWebAPIVersion says %s", ver, apiVer, MinSupportedWebAPIVersion)
 	}
 	// E11: the newest version of the test matrix (QBT_TEST_LATEST_VERSION, set by scripts/test-matrix.sh) is
-	// LatestTestedQBittorrentVersion: the constants follow the matrix (their WebAPI checked above on that server)
+	// LatestTestedQBittorrentVersion, and its oldest one (QBT_TEST_OLDEST_VERSION) MinSupportedQBittorrentVersion:
+	// the constants follow the matrix (their WebAPI checked above on those servers)
 	if latest := os.Getenv("QBT_TEST_LATEST_VERSION"); latest != "" && Version(latest) != LatestTestedQBittorrentVersion {
 		t.Errorf("the newest version of the test matrix is %s, LatestTestedQBittorrentVersion says %s", latest, LatestTestedQBittorrentVersion)
+	}
+	if oldest := os.Getenv("QBT_TEST_OLDEST_VERSION"); oldest != "" && Version(oldest) != MinSupportedQBittorrentVersion {
+		t.Errorf("the oldest version of the test matrix is %s, MinSupportedQBittorrentVersion says %s", oldest, MinSupportedQBittorrentVersion)
 	}
 
 	// ── build info ──────────────────────────────────────────

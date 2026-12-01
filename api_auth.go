@@ -27,13 +27,14 @@ var ErrNoLoginSession = errors.New("the authentication mode of the client has no
 // qBittorrent v5 version: a login refused by the server (Login, or the automatic login of PasswordAuth: a 401
 // HTTPError on qBittorrent ≥ 5.2, the "Fails." answer of qBittorrent ≤ 5.1), every request needing an
 // automatic login once the credentials were rejected (see PasswordAuth), and the 401 answered to the Basic
-// credentials of BasicAuth. A 401 is only a rejection once confirmed: qBittorrent answers the same text/plain
-// 401 to a request failing its Host header validation or its CSRF protection (every version), and so do some
-// reverse proxies requiring their own authentication. The client then sends a request without credentials nor
-// session cookie (app/webapiVersion, which never counts towards the server ban), and only the 403 of a missing
-// session confirms that the server checked the credentials and refused them; any other answer leaves a plain
-// 401 HTTPError (and so does the 401 page of a reverse proxy, which is not text/plain). Match it with errors.Is;
-// when the server answered a 401, errors.As also finds the HTTPError.
+// credentials of BasicAuth. A 401 is only a rejection once confirmed: qBittorrent answers the same 401 to a
+// request failing its Host header validation or its CSRF protection (every version), and so do reverse proxies
+// requiring their own authentication. The client then sends a request without credentials nor session cookie
+// (app/webapiVersion, which never counts towards the server ban), and only the 403 of a missing session (the
+// "Forbidden" of the server, or a body that is not text/plain: a reverse proxy replacing the error pages, as for
+// the automatic login of PasswordAuth) confirms that the server checked the credentials and refused them; any
+// other answer (e.g. the 401 of a proxy requiring its own authentication, again) leaves a plain 401 HTTPError.
+// Match it with errors.Is; when the server answered a 401, errors.As also finds the HTTPError.
 var ErrCredentialsRejected = errors.New("the server rejected the credentials")
 
 // Login opens a cookie session on the server with the credentials of the client (auth/login). It checks the
@@ -75,9 +76,11 @@ func (c *Client) Login(ctx context.Context) (err error) {
 // Once the server rejected the credentials, it returns that rejection without any request (the credentials
 // never change, retrying them would only bring the server ban of the client IP closer): the goroutines that
 // waited for the rejected attempt get its outcome, and so do the later requests until Login succeeds. The
-// wait for the login of another goroutine ends with ctx. The session the login replaces is dead (the 403 of a
-// missing session): it is not ended.
-func (c *Client) renewLogin(ctx context.Context, logins uint64) (err error) {
+// wait for the login of another goroutine ends with ctx. The session the login replaces is dead after the bare
+// "Forbidden" of a missing session: it is not ended. It may be alive after another 403 taken for a missing session
+// (the error page of a reverse proxy, which may hide an AccessDenied error of the server): endReplaced (the 403
+// was not the bare "Forbidden") ends it then, as Login does.
+func (c *Client) renewLogin(ctx context.Context, logins uint64, endReplaced bool) (err error) {
 	if err = c.loginLock.acquire(ctx); err != nil {
 		err = fmt.Errorf("login not sent: %w", err)
 		return
@@ -90,7 +93,7 @@ func (c *Client) renewLogin(ctx context.Context, logins uint64) (err error) {
 		err = fmt.Errorf("credentials rejected by an earlier login, not retried (call Login to retry): %w", c.loginRejection)
 		return
 	}
-	return c.loginLocked(ctx, false)
+	return c.loginLocked(ctx, endReplaced)
 }
 
 // loginsDone returns the number of successful logins so far.
@@ -170,7 +173,9 @@ func (c *Client) adoptLoginSession(ctx context.Context, endReplaced bool) {
 // longer uses (its outcome is ignored, ctx bounds it). It goes through the client of the logins, without
 // credentials, with that cookie and the other cookies of the jar but the session ones: never redirected, and the
 // cookies of its answer (the server expires the session cookie) are not stored, the jar holding the new session.
+// The jar no longer stores that cookie (see sessionJar): a late answer setting it again would replace the new one.
 func (c *Client) endSession(ctx context.Context, name, value string) {
+	c.endedSessions.add(name, value)
 	req, err := c.requestBuild(ctx, "POST", authenticationAPIName, "logout", nil, nil)
 	if err != nil {
 		return

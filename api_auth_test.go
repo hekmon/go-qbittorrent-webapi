@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -591,6 +592,67 @@ func TestAuthenticationDomain(t *testing.T) {
 			t.Errorf("request once the proxy is fixed: %v (no rejection must have been recorded)", err)
 		}
 		if err = password.Logout(ctx); err != nil {
+			t.Errorf("Logout: %v", err)
+		}
+	})
+
+	// ── behind a reverse proxy replacing the error pages ────
+	// (A1, round 7: nginx error_page, a WAF) the 403 of a missing session that confirms a refused login is a page
+	// too: the rejection is confirmed all the same, a wrong password sends a single failed login (unconfirmed, every
+	// request sent one more, until the server banned the IP of the proxy)
+	t.Run("error_pages_proxy_rejection", func(t *testing.T) {
+		if user == "" || pass == "" {
+			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
+		}
+		backend, err := url.Parse(os.Getenv("QBT_ADDR"))
+		if err != nil {
+			t.Fatalf("parsing QBT_ADDR: %v", err)
+		}
+		var logins atomic.Int64
+		proxy := httptest.NewServer(&httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(backend)
+				if strings.HasSuffix(pr.In.URL.Path, "/auth/login") {
+					logins.Add(1)
+				}
+			},
+			ModifyResponse: func(response *http.Response) error {
+				if response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden {
+					return nil
+				}
+				page := fmt.Sprintf("<html><body><h1>%s</h1><hr>proxy</body></html>", response.Status)
+				_ = response.Body.Close()
+				response.Body = io.NopCloser(strings.NewReader(page))
+				response.ContentLength = int64(len(page))
+				response.Header.Set("Content-Length", strconv.Itoa(len(page)))
+				response.Header.Set("Content-Type", "text/html; charset=utf-8")
+				return nil
+			},
+		})
+		defer proxy.Close()
+		endpoint, _ := url.Parse(proxy.URL)
+		wrong, err := New(endpoint, PasswordAuth(user, pass+"-wrong"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for range 3 {
+			if _, err = wrong.GetApplicationVersion(ctx); !errors.Is(err, ErrCredentialsRejected) {
+				t.Errorf("request with a wrong password behind the proxy: %v, want ErrCredentialsRejected", err)
+			}
+		}
+		if sent := logins.Load(); sent != 1 {
+			t.Errorf("%d logins sent with a wrong password behind the proxy, want 1", sent)
+		}
+		resetFailedLogins(t, ctx, user, pass)
+		// the right password logs in through the proxy (its 403 page taken for a missing session)
+		right, err := New(endpoint, PasswordAuth(user, pass))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err = right.GetApplicationVersion(ctx); err != nil {
+			t.Errorf("request with the right password behind the proxy: %v", err)
+		}
+		if err = right.Logout(ctx); err != nil {
 			t.Errorf("Logout: %v", err)
 		}
 	})

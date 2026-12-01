@@ -160,7 +160,8 @@ func (c *Client) requestAttempt(request *http.Request, output any, autoAuth bool
 		// try to login (unless another goroutine did it since this request was sent)
 		drainAndClose(response.Body) // don't leave it hanging, early close
 		bodyOpen = false
-		if err = c.renewLogin(request.Context(), loginsBefore); err != nil {
+		// the session of the request may be alive behind the error page of a reverse proxy: ended once replaced
+		if err = c.renewLogin(request.Context(), loginsBefore, !forbidden.isMissingSession()); err != nil {
 			err = fmt.Errorf("auto login failed: %w", err)
 			return
 		}
@@ -173,12 +174,13 @@ func (c *Client) requestAttempt(request *http.Request, output any, autoAuth bool
 		}
 		return c.requestAttempt(request, output, false)
 	case http.StatusUnauthorized:
-		// a refused login (qBittorrent ≥ 5.2), or the Basic credentials refused by the server (any request): an
-		// answer of qBittorrent, always text/plain. Another 401 (the page of a reverse proxy requiring its own
-		// authentication) says nothing of the credentials of the client: a plain HTTPError. A text/plain 401 is
-		// only a rejection once credentialsRefused confirms it
+		// a refused login (qBittorrent ≥ 5.2), or the Basic credentials refused by the server (any request). A 401
+		// is only a rejection once credentialsRefused confirms it, whatever its body (a reverse proxy replacing the
+		// error pages hides the text/plain 401 of qBittorrent): another 401 (the Host header validation or the CSRF
+		// protection of the server, a reverse proxy requiring its own authentication) says nothing of the
+		// credentials of the client, a plain HTTPError
 		err = newHTTPError(response)
-		if (c.auth.mode == authModeBasic || isLoginRequest(request.URL)) && isTextPlainResponse(response) {
+		if c.auth.mode == authModeBasic || isLoginRequest(request.URL) {
 			drainAndClose(response.Body) // the connection goes back to the pool before the confirmation request
 			bodyOpen = false
 			if c.credentialsRefused(request.Context()) {
@@ -273,15 +275,17 @@ func (c *Client) addJarCookies(request *http.Request) (held map[string]string) {
 	return
 }
 
-// credentialsRefused confirms that the text/plain 401 answered to credentials (a login, or the Basic credentials
-// of a request) refuses them. qBittorrent answers the same 401 to a request failing its Host header validation or
-// its CSRF protection (every v5 version: the only 401 of qBittorrent ≤ 5.1, which answers wrong credentials
+// credentialsRefused confirms that the 401 answered to credentials (a login, or the Basic credentials of a
+// request) refuses them. qBittorrent answers the same 401 to a request failing its Host header validation or its
+// CSRF protection (every v5 version: the only 401 of qBittorrent ≤ 5.1, which answers wrong credentials
 // "Fails."), and so do reverse proxies requiring their own authentication. It sends a request without credentials
 // nor session cookie (app/webapiVersion, with the other cookies of the jar, through the client of the logins: never
 // redirected, the cookies of its answer not stored): a server that checked the credentials answers it with the
-// 403 of a missing session (the bare "Forbidden" of HTTPError.isMissingSession), while the cause of any other 401
-// answers it again. This request never counts towards the server ban of the client IP (only a login and Basic
-// credentials do). Its failure (network, context) leaves the 401 unconfirmed.
+// 403 of a missing session, as requestAttempt classifies it (isMissingSessionResponse: the bare "Forbidden" of
+// qBittorrent, or the error page of a reverse proxy replacing it), while the cause of any other 401 answers it
+// again (a proxy requiring its own authentication its 401). This request never counts towards the server ban of
+// the client IP (only a login and Basic credentials do). Its failure (network, context) leaves the 401
+// unconfirmed.
 func (c *Client) credentialsRefused(ctx context.Context) (refused bool) {
 	probe, err := c.requestBuild(ctx, "GET", applicationAPIName, "webapiVersion", nil, nil)
 	if err != nil {
@@ -293,7 +297,7 @@ func (c *Client) credentialsRefused(ctx context.Context) (refused bool) {
 		return
 	}
 	defer drainAndClose(response.Body)
-	refused = response.StatusCode == http.StatusForbidden && isTextPlainResponse(response) && newHTTPError(response).isMissingSession()
+	refused = response.StatusCode == http.StatusForbidden && isMissingSessionResponse(response, newHTTPError(response))
 	return
 }
 
@@ -356,16 +360,19 @@ func (c *Client) requestExtract(response *http.Response, output any) (err error)
 		return
 	}
 	if mediaTypeErr != nil {
+		// an empty body (a non-empty one was refused above); mime.ParseMediaType returns the media type of a
+		// Content-Type whose parameters are invalid with ErrInvalidMediaParameter: not left to the switch
 		err = foreignResponseError(response)
 		return
 	}
 	switch mediaType {
 	// text-plain
 	case contentTypeHeaderTextPlain:
-		// output must be a string pointer
+		// only a string output takes it: the server answers a typed result (struct, slice, number) in JSON, a
+		// text/plain answer to it comes from something in between (or a wrong endpoint), not from a library bug
 		if reflect.Indirect(reflect.ValueOf(output)).Kind() != reflect.String {
-			return InternalError(fmt.Sprintf("output should be a string pointer when %s is '%s' (currently: %v)",
-				contentTypeHeader, contentTypeHeaderTextPlain, reflect.TypeOf(output)))
+			err = foreignResponseError(response)
+			return
 		}
 		// extract it
 		var bodyData []byte

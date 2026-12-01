@@ -105,7 +105,8 @@ func percentEncodeBytes(s string, escape func(b byte) bool) string {
 // AllTorrents is the special hash that targets every torrent of the server: pass []string{AllTorrents}
 // as the hashes of the methods that change several torrents (start, stop, delete, recheck, reannounce,
 // limit and share limit setters, tags, category, location, ...). The queue priority methods and the
-// limit getters do not support it; AddTorrentTrackers and RemoveTorrentTrackers support it on qBittorrent ≥ 5.2 only.
+// limit getters do not support it; RemoveTorrentTrackers supports it on qBittorrent ≥ 5.1 only, AddTorrentTrackers
+// on qBittorrent ≥ 5.2 only.
 const AllTorrents = "all"
 
 /*
@@ -1399,7 +1400,7 @@ type AddNewTorrentsOptions struct {
 	SavePath                 *string           // Download folder (`savepath`)
 	DownloadPath             *string           // Folder used while the torrent is incomplete (`downloadPath`)
 	UseDownloadPath          *bool             // Whether DownloadPath (or the default incomplete folder) should be used (`useDownloadPath`)
-	Category                 *string           // Category for the torrent, created if missing (a name with a line break is refused, see CreateCategory)
+	Category                 *string           // Category for the torrent, created if missing (a name with a "\n" is refused, see CreateCategory)
 	Tags                     []string          // Tags for the torrent (a tag containing "," is refused: the server splits the list on it)
 	SkipChecking             *bool             // Skip hash checking (sent as both `skip_checking`, read by qBittorrent < 5.3, and `seedMode`, read by qBittorrent ≥ 5.3)
 	Stopped                  *bool             // Add torrents in the stopped state (`stopped`)
@@ -1483,8 +1484,10 @@ func (c *Client) AddNewTorrents(ctx context.Context, files map[string][]byte, ur
 	var body []byte
 	if err = c.requestExecute(req, &body, true); err != nil {
 		if conflict := (HTTPError{}); errors.As(err, &conflict) && conflict.StatusCode == http.StatusConflict {
-			// the only 409 of torrents/add, named after the API method as the other request errors
+			// the only 409 of torrents/add, named after the API method as the other request errors (and as the
+			// "Fails." of older servers below: an outcome of the request, not a failure to execute it)
 			err = fmt.Errorf("%s: %w: %w", apiMethod(req.URL), ErrTorrentsNotAdded, conflict)
+			return
 		}
 		err = fmt.Errorf("executing request failed: %w", err)
 		return
@@ -2703,12 +2706,12 @@ func (co CategoryOptions) getLowLevelRepr() (params map[string]string) {
 }
 
 // validateCategoryName refuses a category name the server cannot store (validateCategoryNameRules), and a name
-// with a line break: the server accepts it, but splits the list of removeCategories on "\n" (such a category
-// could never be deleted). For the names that may create a category (CreateCategory, the category of the added
-// torrents), and EditCategory.
+// with a "\n" (categoryListSeparator): the server accepts it, but splits the list of removeCategories on "\n"
+// (such a category could never be deleted; a "\r" is not split, every v5 version). For the names that may create
+// a category (CreateCategory, the category of the added torrents), and EditCategory.
 func validateCategoryName(name string) (err error) {
-	if strings.ContainsAny(name, "\r\n") {
-		err = fmt.Errorf("category name %q cannot contain a line break", name)
+	if strings.Contains(name, categoryListSeparator) {
+		err = fmt.Errorf("category name %q cannot contain %q (the list separator of DeleteCategories)", name, categoryListSeparator)
 		return
 	}
 	err = validateCategoryNameRules(name)
@@ -2755,9 +2758,10 @@ func (c *Client) categoryRequest(ctx context.Context, methodName, name string, o
 	return
 }
 
-// CreateCategory creates a new category ("a/b" is the subcategory b of a, created with a when missing). options
-// can be nil. An empty name, a name the server can not store (a backslash, a leading or trailing "/", "//") and a
-// name with a line break (it could not be deleted, see DeleteCategories) are refused before any request. The
+// CreateCategory creates a new category ("a/b" is the subcategory b of a). The missing parent categories ("a")
+// are created with it always on qBittorrent ≥ 5.2, only while subcategories are enabled
+// (ServerState.UseSubcategories) on older servers. options can be nil. An empty name, a name the server can not store (a backslash, a leading or trailing "/", "//") and a
+// name with a "\n" (it could not be deleted, see DeleteCategories) are refused before any request. The
 // server answers a 409 HTTPError for an existing category.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-new-category
 func (c *Client) CreateCategory(ctx context.Context, name string, options *CategoryOptions) (err error) {
@@ -3638,12 +3642,13 @@ type TorrentMetadataTracker struct {
 // qBittorrent 5.2, which 5.3 answers with a 415 HTTPError), nor a magnet URI whose peers never answer. The
 // metadata then stays on the server, held for the session of the client, ready for AddNewTorrents (with the
 // same source or metadata.MagnetURI(), see there) or SaveTorrentMetadata, until an AddNewTorrents of that
-// source, even a failed one. On qBittorrent 5.2, AddNewTorrents does not match an http(s) source holding a
-// percent-escape with the metadata held for it (FetchTorrentMetadata decodes it once more, see below).
-// The library percent-encodes the characters a URI cannot contain (spaces, non ASCII characters, "|", ...),
-// which gives the same magnet URI or URL. qBittorrent 5.2.0 to 5.3.0 decodes the percent-escapes of source a
-// second time (fixed in 5.3.1): there, an escape encoding a magnet or URL delimiter (%26 for "&", %2B for
-// "+", %25 for "%", ...) is turned into that delimiter.
+// source, even a failed one. The library percent-encodes the characters a URI cannot contain (spaces, non ASCII
+// characters, "|", ...), which gives the same magnet URI or URL; AddNewTorrents sends an http(s) URL the same way.
+// qBittorrent 5.2.0 to 5.3.0 decodes the percent-escapes of source a second time (fixed in 5.3.1): there, an
+// escape encoding a magnet or URL delimiter (%26 for "&", %2B for "+", %25 for "%", ...) is turned into that
+// delimiter, and AddNewTorrents does not match an http(s) source holding a percent-escape (its own, or one the
+// library adds) with the metadata held for it (the server downloads the .torrent file again, and refuses
+// AddNewTorrentsOptions.FilePriorities with a 400 HTTPError): pass metadata.MagnetURI() to AddNewTorrents instead.
 // Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/21015;
 // downloader: https://github.com/qbittorrent/qBittorrent/pull/23163).
 func (c *Client) FetchTorrentMetadata(ctx context.Context, source string, downloader string) (metadata TorrentMetadata, err error) {
@@ -3867,6 +3872,11 @@ func torrentAddGeneratePayload(files map[string][]byte, urls []*url.URL, options
 		if strings.ContainsFunc(encoded, isASCIIControl) {
 			err = fmt.Errorf("invalid URL %s: contains a control character", named)
 			return
+		}
+		if tURL.Scheme != magnetURIScheme {
+			// sent as FetchTorrentMetadata sends it (the same URL): qBittorrent ≥ 5.3.1 finds the metadata it holds for
+			// an http(s) source by the exact text (the spaces, non ASCII characters, "|", ... RawQuery holds as is)
+			encoded = escapeURLInvalidCharacters(encoded)
 		}
 		strURLs[index] = encoded
 	}
