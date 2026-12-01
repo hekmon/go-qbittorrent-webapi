@@ -480,6 +480,36 @@ func TestRSSDomain(t *testing.T) {
 		if after, _ := c.GetRSSAutoDownloadingRules(ctx); after["qbtapi-clone-of-nothing"].Enabled || len(after) != len(cloned) {
 			t.Errorf("cloning an unknown rule created something: %v", after)
 		}
+		// C3: the clone of an enabled rule that matched is disabled and forgets the matches (the rest is copied)
+		matched := RSSAutoDownloadingRule{Enabled: true, MustContain: "qbtapi-never-matches", IgnoreDays: 2,
+			PreviouslyMatchedEpisodes: []string{"1x01", "1x02"}, LastMatch: time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)}
+		if err := c.SetRSSAutoDownloadingRule(ctx, "test-rule-matched", matched); err != nil {
+			t.Fatalf("SetRSSAutoDownloadingRule (matched): %v", err)
+		}
+		if err := c.CloneRSSAutoDownloadingRule(ctx, "test-rule-matched", "test-rule-matched-clone"); err != nil {
+			t.Fatalf("CloneRSSAutoDownloadingRule (matched): %v", err)
+		}
+		withMatches, err := c.GetRSSAutoDownloadingRules(ctx)
+		if err != nil {
+			t.Fatalf("GetRSSAutoDownloadingRules (matched clone): %v", err)
+		}
+		matchedSource, matchedClone := withMatches["test-rule-matched"], withMatches["test-rule-matched-clone"]
+		if !matchedSource.Enabled || matchedSource.LastMatch.IsZero() || len(matchedSource.PreviouslyMatchedEpisodes) != 2 {
+			t.Fatalf("matched rule not stored as set: %+v", matchedSource)
+		}
+		if matchedClone.Enabled || !matchedClone.LastMatch.IsZero() || len(matchedClone.PreviouslyMatchedEpisodes) != 0 {
+			t.Errorf("clone of a matched rule: enabled %v, last match %v, episodes %q (want disabled, no match)",
+				matchedClone.Enabled, matchedClone.LastMatch, matchedClone.PreviouslyMatchedEpisodes)
+		}
+		matchedClone.Enabled, matchedClone.LastMatch, matchedClone.PreviouslyMatchedEpisodes = true, matchedSource.LastMatch, matchedSource.PreviouslyMatchedEpisodes
+		if !reflect.DeepEqual(encodedKeys(t, matchedSource), encodedKeys(t, matchedClone)) {
+			t.Errorf("clone of a matched rule differs beyond its matches:\n got %+v\nwant %+v", matchedClone, matchedSource)
+		}
+		for _, name := range []string{"test-rule-matched", "test-rule-matched-clone"} {
+			if err := c.DeleteRSSAutoDownloadingRule(ctx, name); err != nil {
+				t.Errorf("DeleteRSSAutoDownloadingRule (%s): %v", name, err)
+			}
+		}
 		if err := c.DeleteRSSAutoDownloadingRule(ctx, "test-rule-clone"); err != nil {
 			t.Fatalf("DeleteRSSAutoDownloadingRule (clone): %v", err)
 		}

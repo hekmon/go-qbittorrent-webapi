@@ -12,7 +12,10 @@
 #   -s, --strict       also fail a version on any skipped test that is not a version gate
 #   -n, --no-internet  prove that the suite needs no internet access: the servers run on an internal Docker
 #                      network (no route out, checked in each container; a relay container forwards the WebUI
-#                      ports) and the tests run with HTTP(S) proxies refusing every non-local request
+#                      ports) and the tests run with HTTP(S) proxies refusing every non-local request. The test
+#                      process itself runs on the host: the proxies only stop the HTTP clients that honour them
+#                      (the default client of the library, http.DefaultTransport); a raw dial, a DNS lookup or
+#                      an http.Transport without Proxy would still reach the internet from it
 #   -h, --help         show this help
 #   --                 everything after it is passed to `go test` (e.g. -- -run TestTorrentsDomain)
 #
@@ -60,7 +63,7 @@ imageTag() {
 }
 
 usage() {
-	sed -n '3,31p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '3,34p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # ── arguments ────────────────────────────────────────────────
@@ -321,7 +324,7 @@ runTests() { # version port
 				QBT_TEST_SMTP_SERVER="$smtpServer" QBT_TEST_SMTP_SPOOL="$smtpSpool" \
 				QBT_TEST_TRACKER="$trackerServer" QBT_TEST_TRACKER_SPOOL="$trackerSpool" \
 				QBT_TEST_FIXTURES_URL="http://$fixturesServer" QBT_TEST_SEEDER="$seederPeer" \
-				QBT_TEST_INVALID_IP_FILTER="$invalidIPFilter" \
+				QBT_TEST_INVALID_IP_FILTER="$invalidIPFilter" QBT_TEST_LATEST_VERSION="${allVersions##* }" \
 				go test -race -count=1 -timeout 30m -v ${goArgs[@]+"${goArgs[@]}"} ./...
 	)
 }

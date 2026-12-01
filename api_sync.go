@@ -32,9 +32,15 @@ const (
 // GetMainDataDelta returns the changes since the response identified by rid (0 requests a full update).
 // With rid > 0 the server only sends what changed: absent keys are nil in the returned delta.
 // Use a MainData value and SyncMainData (or MainData.Apply) to maintain the merged state.
+//
+// A full update (FullUpdate true) carries every current item and no removal list: see MainDataDelta for when the
+// server sends one. After a failed call, request rid 0 (as SyncMainData does): the server may have sent a
+// response the client did not get, and qBittorrent ≤ 5.2 then computes the next deltas from it (a torrent the
+// lost response added comes back with only its later changes). The request is a POST, which the Go HTTP client
+// never sends again by itself (it may replay a GET whose answer it lost, the server having processed it).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-main-data
 func (c *Client) GetMainDataDelta(ctx context.Context, rid int) (delta MainDataDelta, err error) {
-	req, err := c.requestBuild(ctx, "GET", syncAPIName, "maindata", map[string]string{
+	req, err := c.requestBuild(ctx, "POST", syncAPIName, "maindata", map[string]string{
 		"rid": strconv.Itoa(rid),
 	}, nil)
 	if err != nil {
@@ -49,13 +55,17 @@ func (c *Client) GetMainDataDelta(ctx context.Context, rid int) (delta MainDataD
 
 // SyncMainData fetches the changes since the last response applied to state (a full update for the zero
 // value) and applies them: one call per poll keeps state up to date. The delta is returned as well,
-// to know what changed. state is left untouched on error.
+// to know what changed. On error the items of state are left untouched and state.RID is reset to 0: the next
+// call gets a full update (the server may have sent a response the client did not get, see GetMainDataDelta).
+//
+// A full update replaces the whole state and carries no removal list: the items it lacks are gone, the
+// delta lists every current item (as added). The server sends one for the first call (or rid 0), after a
+// failed call, on a new server session (the automatic login of PasswordAuth after the session expired, a server
+// restart) and when it no longer has the response state.RID identifies.
 //
 // The server keeps a single maindata sync state per session: poll it with one MainData state per session (per
 // Client, and per API key for the Clients using APIKeyAuth). Several states polled alternately get a full
-// update at each poll, and can miss removals (torrents, categories, tags, trackers) after a failed poll: when
-// the server sent a response the client did not get, a poll of another state in between makes the next delta
-// of the first one carry every current item but none of the removals.
+// update at each poll: the server computes a delta from the last response of the session only.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-main-data
 func (c *Client) SyncMainData(ctx context.Context, state *MainData) (delta MainDataDelta, err error) {
 	if state == nil {
@@ -63,6 +73,7 @@ func (c *Client) SyncMainData(ctx context.Context, state *MainData) (delta MainD
 		return
 	}
 	if delta, err = c.GetMainDataDelta(ctx, state.RID); err != nil {
+		state.RID = 0 // a full update next time: the server may have processed the request
 		err = fmt.Errorf("getting main data failed: %w", err)
 		return
 	}
@@ -71,7 +82,10 @@ func (c *Client) SyncMainData(ctx context.Context, state *MainData) (delta MainD
 }
 
 // MainDataDelta is a sync/maindata response. When FullUpdate is false only the changes since the
-// previous response are present: nil pointers (and nil maps or slices) mean "unchanged".
+// previous response are present: nil pointers (and nil maps or slices) mean "unchanged". A full update
+// (FullUpdate true) carries every current item and no removal list (TorrentsRemoved, CategoriesRemoved,
+// TagsRemoved, TrackersRemoved are empty): the items missing from it are gone. The server sends one for rid 0,
+// on a new server session (a new login, a server restart) and when it no longer has the response rid identifies.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-main-data
 type MainDataDelta struct {
 	RID               int                         `json:"rid"`                          // Response ID, to send back for the next request
@@ -101,8 +115,9 @@ type MainData struct {
 	ServerState ServerState            // Global transfer info and server metrics
 }
 
-// Apply merges a sync/maindata response into the state: a full update replaces everything, a partial
-// update only overwrites the keys present in the delta and drops the removed items.
+// Apply merges a sync/maindata response into the state: a full update replaces everything (with new maps: the
+// maps of the state before it are left as they were, e.g. to find the items it no longer has, since it carries no
+// removal list), a partial update only overwrites the keys present in the delta and drops the removed items.
 func (md *MainData) Apply(delta MainDataDelta) {
 	if delta.FullUpdate {
 		md.Torrents = nil
@@ -207,17 +222,17 @@ type ServerState struct {
 	// undocumented
 	TotalWastedSession cunits.Bits `json:"-"` // Data wasted this session
 	// undocumented
-	GlobalRatio float64 `json:"-"` // All-time share ratio (2 decimals), -1 while it can not be computed (`-` on the wire). Formatted with the server locale on the wire, 0 if it can not be parsed (see ServerStateDelta).
+	GlobalRatio float64 `json:"-"` // All-time share ratio (2 decimals), -1 while it can not be computed (`-` on the wire). Formatted with the server locale on the wire; a value that can not be parsed is skipped (see ServerStateDelta): 0 in a full update, the previous value kept by MainData.Apply in a partial one.
 	// undocumented
 	TotalPeerConnections int `json:"total_peer_connections"` // Number of peer connections
 	// undocumented
-	ReadCacheHits float64 `json:"-"` // Read cache hits in percent (2 decimals, string formatted with the server locale on the wire, 0 if it can not be parsed)
+	ReadCacheHits float64 `json:"-"` // Read cache hits in percent (2 decimals, string formatted with the server locale on the wire, skipped if it can not be parsed, as GlobalRatio)
 	// undocumented
 	TotalBuffersSize cunits.Bits `json:"-"` // Size of the disk buffers in use
 	// undocumented
-	WriteCacheOverload float64 `json:"-"` // Write cache overload in percent (2 decimals, string formatted with the server locale on the wire, 0 if it can not be parsed)
+	WriteCacheOverload float64 `json:"-"` // Write cache overload in percent (2 decimals, string formatted with the server locale on the wire, skipped if it can not be parsed, as GlobalRatio)
 	// undocumented
-	ReadCacheOverload float64 `json:"-"` // Read cache overload in percent (2 decimals, string formatted with the server locale on the wire, 0 if it can not be parsed)
+	ReadCacheOverload float64 `json:"-"` // Read cache overload in percent (2 decimals, string formatted with the server locale on the wire, skipped if it can not be parsed, as GlobalRatio)
 	// undocumented
 	QueuedIOJobs int `json:"queued_io_jobs"` // Number of queued disk I/O jobs
 	// undocumented
@@ -1282,7 +1297,8 @@ func (cat Category) delta() CategoryDelta {
 // against the last response of the session, whatever its torrent (and rid 0 restarts the response IDs). A
 // rid > 0 only gives a correct delta when no other torrent, and no other state of the same torrent, was polled
 // on the session since the response it identifies. SyncTorrentPeers takes care of it; a GetTorrentPeersDelta
-// call makes the next SyncTorrentPeers of the Client a full update.
+// call makes the next SyncTorrentPeers of the Client a full update. A full update (FullUpdate true) carries every
+// current peer and no removal list (see TorrentPeersDelta).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
 func (c *Client) GetTorrentPeersDelta(ctx context.Context, hash string, rid int) (delta TorrentPeersDelta, err error) {
 	if err = c.peersLock.acquire(ctx); err != nil {
@@ -1322,6 +1338,11 @@ func (c *Client) torrentPeersDeltaLocked(ctx context.Context, hash string, rid i
 // one torrent to another. Keep a single TorrentPeers state per torrent and Client: two states of the same
 // torrent polled alternately would get each other's changes. The calls of a Client are serialized (the wait
 // for the call of another goroutine ends with ctx).
+//
+// A full update replaces every peer of the state and carries no removal list: the peers it lacks are gone, the
+// delta lists every current peer (as added). The server sends one for the first call, after a failed call, on
+// each switch to the torrent from another one (or after a GetTorrentPeersDelta call) and on a new server session
+// (the automatic login of PasswordAuth after the session expired, a server restart).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
 func (c *Client) SyncTorrentPeers(ctx context.Context, state *TorrentPeers) (delta TorrentPeersDelta, err error) {
 	if state == nil {
@@ -1352,7 +1373,9 @@ func (c *Client) SyncTorrentPeers(ctx context.Context, state *TorrentPeers) (del
 }
 
 // TorrentPeersDelta is a sync/torrentPeers response. When FullUpdate is false only the changes since the
-// previous response are present: nil pointers (and nil maps or slices) mean "unchanged".
+// previous response are present: nil pointers (and nil maps or slices) mean "unchanged". A full update
+// (FullUpdate true) carries every current peer and an empty PeersRemoved: the peers missing from it are gone
+// (see SyncTorrentPeers for when the server sends one).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
 type TorrentPeersDelta struct {
 	RID        int  `json:"rid"`                   // Response ID, to send back for the next request
@@ -1374,10 +1397,11 @@ type TorrentPeers struct {
 	Peers     map[string]TorrentPeer // Peers by address ("ip:port", or the I2P destination)
 }
 
-// Apply merges a sync/torrentPeers response into the state: a full update replaces every peer, a partial
-// update only overwrites the keys present in the delta and drops the removed peers. While ShowFlags is false
-// the peers have no country: qBittorrent ≤ 5.1 stops sending the country keys when the country resolution is
-// turned off (instead of the null of newer servers), Apply clears them.
+// Apply merges a sync/torrentPeers response into the state: a full update replaces every peer (with a new map:
+// the map of the state before it is left as it was), a partial update only overwrites the keys present in the
+// delta and drops the removed peers. While ShowFlags is false the peers have no country: qBittorrent ≤ 5.1
+// stops sending the country keys when the country resolution is turned off (instead of the null of newer
+// servers), Apply clears them.
 func (tp *TorrentPeers) Apply(delta TorrentPeersDelta) {
 	if delta.FullUpdate {
 		tp.Peers = nil

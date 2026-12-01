@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -539,10 +543,83 @@ func TestSyncDomain(t *testing.T) {
 		t.Logf("main data state: %d polls in %v, final rid=%d", polls, time.Since(start).Round(time.Second), state.RID)
 	})
 
+	// ── a poll whose answer is lost ─────────────────────────
+	// (B1) the server processed the request, the client did not get the answer: qBittorrent ≤ 5.2 computes the next
+	// deltas from that answer, a torrent it added came back with only its later changes (no name, no size). The poll
+	// after a failed one gets a full update
+	t.Run("main_data_lost_answer", func(t *testing.T) {
+		data, hash := generatedTorrentFile("qbtapi-sync-lost")
+		const tag = "qbtapi-sync-lost"
+		_ = c.DeleteTorrents(ctx, []string{hash}, true)
+		defer func() {
+			_ = c.DeleteTorrents(ctx, []string{hash}, true)
+			_ = c.DeleteTags(ctx, []string{tag})
+		}()
+		endpoint, err := url.Parse(os.Getenv("QBT_ADDR"))
+		if err != nil {
+			t.Fatalf("parsing QBT_ADDR: %v", err)
+		}
+		dropper := &answerDropper{transport: http.DefaultTransport}
+		lossy, err := New(endpoint, c.auth, WithHTTPClient(&http.Client{Transport: dropper}))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		var state MainData
+		for range 2 {
+			if _, err = lossy.SyncMainData(ctx, &state); err != nil {
+				t.Fatalf("SyncMainData: %v", err)
+			}
+		}
+		if _, err = c.AddNewTorrents(ctx, map[string][]byte{"lost.torrent": data}, nil, &AddNewTorrentsOptions{
+			Stopped:         Bool(true),
+			SavePath:        String(serverScratchDir),
+			UseDownloadPath: Bool(false),
+		}); err != nil {
+			t.Fatalf("AddNewTorrents: %v", err)
+		}
+		if _, found := waitTorrent(t, c, ctx, hash, nil, torrentStateTimeout); !found {
+			t.Fatal("added torrent not listed")
+		}
+		time.Sleep(2 * time.Second) // the server publishes the new torrent at its refresh interval
+		dropper.armed.Store(true)
+		if _, err = lossy.SyncMainData(ctx, &state); err == nil {
+			t.Fatal("the poll whose answer was dropped succeeded")
+		}
+		// a later change of the torrent, then the next poll
+		if err = c.AddTorrentTags(ctx, []string{hash}, []string{tag}); err != nil {
+			t.Fatalf("AddTorrentTags: %v", err)
+		}
+		time.Sleep(2 * time.Second)
+		delta, err := lossy.SyncMainData(ctx, &state)
+		if err != nil {
+			t.Fatalf("SyncMainData after the lost answer: %v", err)
+		}
+		merged := state.Torrents[hash]
+		if !delta.FullUpdate || merged.Name != "qbtapi-sync-lost" || merged.TotalSize.Bytes() != 16 || merged.SavePath != serverScratchDir {
+			t.Errorf("torrent merged after the lost answer (full update %v): name %q, size %v, save path %q", delta.FullUpdate, merged.Name, merged.TotalSize, merged.SavePath)
+		}
+	})
+
 	// ── torrent peers of an unknown torrent ─────────────────
 	if _, err := c.GetTorrentPeersDelta(ctx, "0000000000000000000000000000000000000000", 0); !isHTTPStatus(err, http.StatusNotFound) {
 		t.Errorf("GetTorrentPeersDelta (unknown torrent): expected a 404 HTTPError, got %v", err)
 	}
+}
+
+// answerDropper is a transport losing, once armed, the answer of the next sync/maindata request: the server
+// processed it, the client gets an error (a connection broken after the server answered).
+type answerDropper struct {
+	transport http.RoundTripper
+	armed     atomic.Bool
+}
+
+func (ad *answerDropper) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := ad.transport.RoundTrip(req)
+	if err == nil && strings.HasSuffix(req.URL.Path, "/sync/maindata") && ad.armed.CompareAndSwap(true, false) {
+		drainAndClose(response.Body)
+		return nil, errors.New("connection reset after the server answered (simulated)")
+	}
+	return response, err
 }
 
 // testTorrentPeersSwitch polls the peers of the running torrent hash (connected to the seeder) and of another

@@ -56,7 +56,8 @@ around), rates and limits are Speed (UnlimitedSpeedLimit() for "no limit", which
 know), timestamps are time.Time (the zero time for "never") and durations are time.Duration. Optional fields are
 pointers: build them with String, Int, Int64, Bool, Float64, Duration, Bits or the Ptr method of the enum types
 and of Speed. ApplicationPreferences is the exception: it keeps the raw wire types, with the unit of every field
-in its documentation.
+in its documentation; so do a few values the conversion would lose (TorrentCreatorTaskOptions.PaddedFileSizeLimit,
+an int of bytes where -1 means none, and RSSFeed.LastBuildDate, the date as the feed writes it).
 
 An unexpected HTTP status code is returned as an HTTPError (match it with errors.As), which carries the server
 message; the error messages name the API method ("torrents/add: 409 Conflict"). The sentinels, matched with

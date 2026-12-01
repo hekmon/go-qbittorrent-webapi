@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/go-cleanhttp"
@@ -399,6 +400,9 @@ func TestAuthenticationDomain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parsing QBT_ADDR: %v", err)
 		}
+		// the access cookie is shaped like a session ID (32 base64 characters) and the proxy sets it again in every
+		// answer, the login answers included (E2): held before the logins, it is never taken for a session cookie
+		const accessToken = "cHJveHkgYWNjZXNzIHRva2VucWJ0YXBp" // base64 of 24 bytes
 		var (
 			lock         sync.Mutex
 			loginCookies []string
@@ -423,7 +427,7 @@ func TestAuthenticationDomain(t *testing.T) {
 				slices.Sort(names)
 				loginCookies = append(loginCookies, strings.Join(names, ","))
 			}
-			if access, err := r.Cookie("proxy_access"); err != nil || access.Value != "granted" {
+			if access, err := r.Cookie("proxy_access"); err != nil || access.Value != accessToken {
 				refused++
 				lock.Unlock()
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -432,6 +436,7 @@ func TestAuthenticationDomain(t *testing.T) {
 				return
 			}
 			lock.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "proxy_access", Value: accessToken, Path: "/"}) // refreshed
 			upstream.ServeHTTP(w, r)
 		}))
 		defer proxy.Close()
@@ -452,7 +457,7 @@ func TestAuthenticationDomain(t *testing.T) {
 			t.Errorf("request refused by the proxy: %v, want a plain 401 HTTPError", err)
 		}
 		// with it: the automatic login goes through (no rejection was recorded), the next logins keep it
-		jar.SetCookies(endpoint, []*http.Cookie{{Name: "proxy_access", Value: "granted", Path: "/"}})
+		jar.SetCookies(endpoint, []*http.Cookie{{Name: "proxy_access", Value: accessToken, Path: "/"}})
 		exerciseClient(t, ctx, client, "qbtapi-auth-proxy-cookie")
 		if err = client.Login(ctx); err != nil { // the session is valid: Login checks the credentials anyway
 			t.Errorf("Login through the proxy: %v", err)
@@ -467,6 +472,126 @@ func TestAuthenticationDomain(t *testing.T) {
 		// access cookie and without any session cookie
 		if len(loginCookies) != 3 || loginCookies[0] != "" || loginCookies[1] != "proxy_access" || loginCookies[2] != "proxy_access" {
 			t.Errorf("cookies of the logins: %q", loginCookies)
+		}
+	})
+
+	// ── a Login ends the session it replaces ────────────────
+	// (A1) the server keeps a session until the WebUI session timeout, and qBittorrent ≥ 5.3 keeps 15 sessions at
+	// most (WebUI\SessionsCountLimit), dropping the least recently used one: a client calling Login often dropped
+	// the sessions of the other programs (a browser tab)
+	t.Run("login_ends_replaced_session", func(t *testing.T) {
+		if user == "" || pass == "" {
+			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
+		}
+		endpoint, err := url.Parse(os.Getenv("QBT_ADDR"))
+		if err != nil {
+			t.Fatalf("parsing QBT_ADDR: %v", err)
+		}
+		sessionCookie := func(client *Client) *http.Cookie {
+			t.Helper()
+			for _, cookie := range client.client.Jar.Cookies(endpoint) {
+				if client.isSessionCookie(cookie.Name) {
+					return cookie
+				}
+			}
+			t.Fatal("no session cookie in the jar")
+			return nil
+		}
+		// alive tells whether a session is valid on the server: a request carrying its cookie only (no automatic login)
+		alive := func(cookie *http.Cookie) bool {
+			t.Helper()
+			req, err := c.requestBuild(ctx, "GET", applicationAPIName, "version", nil, nil)
+			if err != nil {
+				t.Fatalf("building request: %v", err)
+			}
+			req.AddCookie(cookie)
+			response, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("request with a session cookie: %v", err)
+			}
+			defer drainAndClose(response.Body)
+			return response.StatusCode == http.StatusOK
+		}
+		// the session of another program, opened before the Logins of the client and not used while they run
+		other := newTestClientWithAuth(t, PasswordAuth(user, pass))
+		if err = other.Login(ctx); err != nil {
+			t.Fatalf("Login (other program): %v", err)
+		}
+		otherSession := sessionCookie(other)
+		client := newTestClientWithAuth(t, PasswordAuth(user, pass))
+		if err = client.Login(ctx); err != nil {
+			t.Fatalf("Login: %v", err)
+		}
+		first := sessionCookie(client)
+		// one Login more than the sessions qBittorrent ≥ 5.3 keeps, each session used once
+		for range 16 {
+			if err = client.Login(ctx); err != nil {
+				t.Fatalf("Login: %v", err)
+			}
+			if _, err = client.GetApplicationVersion(ctx); err != nil {
+				t.Fatalf("GetApplicationVersion: %v", err)
+			}
+		}
+		last := sessionCookie(client)
+		if last.Value == first.Value || !alive(last) {
+			t.Fatal("Login did not replace the session cookie with a valid one")
+		}
+		if alive(first) {
+			t.Error("the session the Logins replaced is still valid on the server")
+		}
+		if !alive(otherSession) {
+			t.Error("the session of another program was dropped by the Logins of the client")
+		}
+		for _, logout := range []*Client{client, other} {
+			if err = logout.Logout(ctx); err != nil {
+				t.Errorf("Logout: %v", err)
+			}
+		}
+	})
+
+	// ── a 401 is a rejection only once confirmed ────────────
+	// (A2) a reverse proxy passing the Host header of the client to the server (nginx proxy_set_header Host $host): the
+	// server Host header validation fails (port mismatch) and answers every request with the text/plain 401 that
+	// qBittorrent ≥ 5.2 also answers to refused credentials. The request without credentials gets that 401 too: no
+	// rejection, the automatic logins go on once the proxy is fixed
+	t.Run("host_header_401_not_a_rejection", func(t *testing.T) {
+		if user == "" || pass == "" {
+			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
+		}
+		backend, err := url.Parse(os.Getenv("QBT_ADDR"))
+		if err != nil {
+			t.Fatalf("parsing QBT_ADDR: %v", err)
+		}
+		var keepHost atomic.Bool
+		keepHost.Store(true)
+		proxy := httptest.NewServer(&httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(backend)
+			if keepHost.Load() {
+				pr.Out.Host = pr.In.Host // the address of the proxy: not the port of the server
+			}
+		}})
+		defer proxy.Close()
+		endpoint, _ := url.Parse(proxy.URL)
+		password, err := New(endpoint, PasswordAuth(user, pass))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		basic, err := New(endpoint, BasicAuth(user, pass))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err = password.Login(ctx); errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+			t.Errorf("Login through a proxy keeping the Host header: %v, want a plain 401 HTTPError", err)
+		}
+		if _, err = basic.GetApplicationVersion(ctx); errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+			t.Errorf("Basic credentials through a proxy keeping the Host header: %v, want a plain 401 HTTPError", err)
+		}
+		keepHost.Store(false) // the proxy fixed
+		if _, err = password.GetApplicationVersion(ctx); err != nil {
+			t.Errorf("request once the proxy is fixed: %v (no rejection must have been recorded)", err)
+		}
+		if err = password.Logout(ctx); err != nil {
+			t.Errorf("Logout: %v", err)
 		}
 	})
 

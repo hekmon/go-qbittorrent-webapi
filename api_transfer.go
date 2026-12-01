@@ -249,9 +249,10 @@ func (c *Client) setGlobalSpeedLimit(ctx context.Context, methodName string, lim
 	Ban peers
 */
 
-// BanPeers bans the given peers. Each peer must be in the format host:port (the port is ignored: the
-// whole IP address is added to the banned_IPs preference, see ApplicationPreferences.BannedIPs).
-// Multiple peers can be banned at once. Invalid entries are silently ignored by the server.
+// BanPeers bans the given peers. Each peer must be "ip:port", an IP address (not a host name) and a port from 1
+// to 65535, an IPv6 address in brackets ("[2001:db8::1]:6881"): the server silently ignores an entry it cannot
+// read this way (no port, port 0, a host name). The whole IP address is banned, whatever the port (added to the
+// banned_IPs preference, see ApplicationPreferences.BannedIPs). Multiple peers can be banned at once.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#ban-peers
 func (c *Client) BanPeers(ctx context.Context, peers []string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", transferAPIName, "banPeers", map[string]string{
@@ -354,7 +355,9 @@ func (c *Client) GetSpeedLimits(ctx context.Context) (limits SpeedLimits, err er
 
 // SetSpeedLimits sets the four global speed limits at once (the server requires all of them).
 // UnlimitedSpeedLimit() (or a zero Speed) removes a limit; a limit above 2147483647 bytes/s is refused (the
-// server stores limits in 32 bits ints). Older servers answer with a 404 HTTPError.
+// server stores limits in 32 bits ints). The server stores the limits in whole KiB/s, as SetGlobalDownloadLimit:
+// 1 to 1024 bytes/s become 1024, a larger value is truncated to a multiple of 1024 (read them back for the exact
+// values). Older servers answer with a 404 HTTPError.
 // Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24134).
 func (c *Client) SetSpeedLimits(ctx context.Context, limits SpeedLimits) (err error) {
 	parameters := make(map[string]string, 4)

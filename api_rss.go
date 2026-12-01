@@ -529,7 +529,10 @@ func (c *Client) RefreshRSSItem(ctx context.Context, itemPath string) (err error
 */
 
 // RSSAutoDownloadingRule represents an auto-downloading rule for RSS feeds. A rule returned by
-// GetRSSAutoDownloadingRules can be passed back to SetRSSAutoDownloadingRule unchanged.
+// GetRSSAutoDownloadingRules can be passed back to SetRSSAutoDownloadingRule unchanged, unless another client
+// stored in its TorrentParams a value SetRSSAutoDownloadingRule refuses (a tag holding ",", a category the
+// server can not store or holding a line break): the server keeps it in the rule, but drops it from the
+// torrents the rule adds.
 //
 // The options of the added torrents are TorrentParams (`torrentParams`), which every v5 server reads and
 // sends. The legacy keys the servers still send beside it (`savePath`, `assignedCategory`, `addPaused`,
@@ -735,8 +738,8 @@ func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
 // SetRSSAutoDownloadingRule creates or updates an auto-downloading rule. Its torrent options are
 // rule.TorrentParams (nil: the server defaults). An empty ruleName is not refused: the server creates (or
 // updates) a rule named "" (qBittorrent 5.0.0 to 5.0.3 trim the name first). TorrentParams are checked as by
-// AddNewTorrents: a tag containing "," (the server drops it when the rule adds a torrent) and a category with a
-// line break are refused.
+// AddNewTorrents: a tag containing "," and a category the server can not store (a backslash, a leading or
+// trailing "/", "//": the server drops them when the rule adds a torrent), or with a line break, are refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-auto-downloading-rule
 func (c *Client) SetRSSAutoDownloadingRule(ctx context.Context, ruleName string, rule RSSAutoDownloadingRule) (err error) {
 	if rule.TorrentParams != nil {
@@ -923,9 +926,11 @@ func (c *Client) SetRSSFeedRefreshInterval(ctx context.Context, feedPath string,
 	Clone auto-downloading rule (not documented in the wiki)
 */
 
-// CloneRSSAutoDownloadingRule copies the auto-downloading rule sourceName as a new rule cloneName.
-// The server reports no error (an unknown source or an existing clone name is silently ignored): read the
-// rules back to check. Older servers answer with a 404 HTTPError.
+// CloneRSSAutoDownloadingRule copies the auto-downloading rule sourceName as a new rule cloneName. The clone is
+// disabled (Enabled false) and has no match (no LastMatch nor PreviouslyMatchedEpisodes: once enabled, it
+// matches the articles its source already matched); the rest is copied. The server reports no error (an unknown
+// source or an existing clone name is silently ignored): read the rules back to check. Older servers answer
+// with a 404 HTTPError.
 // Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24056).
 func (c *Client) CloneRSSAutoDownloadingRule(ctx context.Context, sourceName, cloneName string) (err error) {
 	if sourceName == "" || cloneName == "" {

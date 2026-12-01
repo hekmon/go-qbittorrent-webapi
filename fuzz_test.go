@@ -81,6 +81,78 @@ func referenceInfoHashes(data []byte) (hashes InfoHashes, ok bool) {
 	return
 }
 
+// libtorrentRefusesBencoding reports whether libtorrent refuses a .torrent file for its bencoding (libtorrent 2.1
+// src/bdecode.cpp, and torrent_info, which then requires an "info" dictionary): a root that is not a dictionary,
+// an error up to the end of the root (a dictionary key that is not a string, an integer without digits or without
+// its "e", a string longer than the data, a truncated list or dictionary, values nested far deeper than the limit
+// of 100 levels), or no "info" dictionary (the first "info" key). As libtorrent: the keys in any order, leading
+// zeros accepted, what follows the root ignored. The content of the info dictionary is not looked at.
+func libtorrentRefusesBencoding(data []byte) bool {
+	var parse func(start, depth int) (end int, ok bool)
+	parse = func(start, depth int) (end int, ok bool) {
+		isDigit := func(offset int) bool { return offset < len(data) && data[offset] >= '0' && data[offset] <= '9' }
+		if start >= len(data) || depth > 101 { // beyond any off-by-one of the depth limit
+			return
+		}
+		switch kind := data[start]; {
+		case kind == 'i': // check_integer: an optional "-", then at least a digit
+			end = start + 1
+			if end < len(data) && data[end] == '-' {
+				end++
+			}
+			digits := end
+			for isDigit(end) {
+				end++
+			}
+			return end + 1, end > digits && end < len(data) && data[end] == 'e'
+		case isDigit(start):
+			colon := start
+			for isDigit(colon) {
+				colon++
+			}
+			length, err := strconv.ParseInt(string(data[start:colon]), 10, 64)
+			if colon >= len(data) || data[colon] != ':' || err != nil || length > int64(len(data)-colon-1) {
+				return
+			}
+			return colon + 1 + int(length), true
+		case kind == 'l' || kind == 'd':
+			for end = start + 1; end < len(data); {
+				if data[end] == 'e' {
+					return end + 1, true
+				}
+				if kind == 'd' && !isDigit(end) { // bdecode: expected_digit, a key is a string
+					return end, false
+				}
+				if end, ok = parse(end, depth+1); !ok {
+					return
+				}
+				if kind == 'd' {
+					if end, ok = parse(end, depth+1); !ok {
+						return
+					}
+				}
+			}
+		}
+		return end, false
+	}
+	if len(data) == 0 || data[0] != 'd' {
+		return true
+	}
+	if _, ok := parse(0, 0); !ok {
+		return true
+	}
+	// the first "info" key of the root, a dictionary
+	for offset := 1; data[offset] != 'e'; {
+		keyEnd, _ := parse(offset, 1)
+		valueEnd, _ := parse(keyEnd, 1)
+		if _, key, _ := strings.Cut(string(data[offset:keyEnd]), ":"); key == "info" { // the length may have leading zeros
+			return data[keyEnd] != 'd'
+		}
+		offset = valueEnd
+	}
+	return true
+}
+
 func FuzzTorrentFileInfoHashes(f *testing.F) {
 	// the fixture torrents, their truncations and a few info dictionaries of every kind
 	paths, _ := filepath.Glob(filepath.Join("testdata", "torrents", "*.torrent"))
@@ -107,8 +179,19 @@ func FuzzTorrentFileInfoHashes(f *testing.F) {
 	f.Add([]byte("d4:infod1:a" + strings.Repeat("l", 99) + strings.Repeat("e", 99) + "ee"))
 	f.Add([]byte("d4:infodee"))
 	f.Add([]byte("d4:infoi1ee"))
+	// what libtorrent refuses: non string keys (in the root, in a nested dictionary), integers without digits, a
+	// root that is not a dictionary, a second "info" key after one that is not a dictionary; and what it accepts:
+	// unsorted keys, leading zeros, data after the root
+	for _, raw := range []string{"di1ei2ee", "di1ei2e4:infodee", "d4:infod1:ai1ei2ei3eee", "d4:infod1:ad1:bi1ei2ei3eeee", "d4:infod1:ali-eeee", "d4:infod1:ai-0eee", "l4:infodee",
+		"d4:info3:abc4:infodee", "d4:infod1:bi1e1:ai2ee1:xi007ee", "d4:infodee trailing", "d04:infodee", "d4:infod1:al" + strings.Repeat("d1:ai1e", 3) + "e"} {
+		f.Add([]byte(raw))
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		hashes, err := TorrentFileInfoHashes(data)
+		// E13: what libtorrent refuses for its bencoding is refused
+		if err == nil && libtorrentRefusesBencoding(data) {
+			t.Fatalf("TorrentFileInfoHashes(%q) = %+v, but libtorrent refuses its bencoding", data, hashes)
+		}
 		if err == nil {
 			if (hashes.V1 == "" && hashes.V2 == "") || (hashes.V1 != "" && !isHexString(hashes.V1, infoHashV1HexLength)) ||
 				(hashes.V2 != "" && !isHexString(hashes.V2, infoHashV2HexLength)) || hashes.V1 != strings.ToLower(hashes.V1) ||

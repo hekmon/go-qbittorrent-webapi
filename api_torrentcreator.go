@@ -80,7 +80,7 @@ type TorrentCreatorTaskOptions struct {
 	Trackers            [][]string     // Tracker URLs by tier, as for AddTorrentTrackers: the URLs of Trackers[i] get tier i (an empty Trackers[i] only skips tier i); see the URL encoding note above
 	WebSeeds            []string       // Web seed URLs, see the URL encoding note above
 	Format              *TorrentFormat // Torrent format (libtorrent ≥ 2.0, default hybrid)
-	OptimizeAlignment   *bool          // True aligns the files on pieces (libtorrent 1.2, default true)
+	OptimizeAlignment   *bool          // True reorders the files to start as many as possible on a piece boundary, and adds the pad files of PaddedFileSizeLimit (libtorrent 1.2, default true): the files of the torrent are then not in the order of the source folder
 	PaddedFileSizeLimit *int           // With OptimizeAlignment, the files bigger than this many bytes are aligned on a piece boundary with pad files: 0 aligns every file, -1 (the default) adds no pad file (libtorrent 1.2); at most 2147483647
 	IgnoreDotfiles      *bool          // True skips the files and folders starting with a dot (qBittorrent ≥ 5.3, default true; older servers include them)
 }

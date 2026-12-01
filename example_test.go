@@ -80,6 +80,13 @@ func Example() {
 		panic(err)
 	}
 	fmt.Println("Prefs set.")
+	defer func() {
+		// Restore the preference changed above (before the deferred Logout)
+		err = client.SetApplicationPreferences(ctx, qbtapi.ApplicationPreferences{QueueingEnabled: appPrefs.QueueingEnabled})
+		if err != nil {
+			panic(err)
+		}
+	}()
 
 	// Torrents listing
 	torrents, err := client.GetTorrentList(ctx, &qbtapi.TorrentListFilters{
@@ -229,20 +236,30 @@ func Example_incrementalSync() {
 			return
 		case <-ticker.C:
 		}
+		// a full update replaces the map of the torrents: the ones it no longer has stay in this one
+		previous := state.Torrents
 		pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second) // a frozen server fails the poll
 		delta, err := client.SyncMainData(pollCtx, &state)
 		cancel()
 		if err != nil {
-			// the state is unchanged: the next poll asks again for the changes since its last response (a server
-			// that lost it, e.g. after a restart, answers a full update)
+			// the merged items are kept, the next poll gets a full update (the server may have sent an answer the
+			// client did not get)
 			fmt.Println("poll failed:", err)
 			continue
 		}
-		for hash := range delta.Torrents {
+		for hash := range delta.Torrents { // the new and changed torrents (every torrent in a full update)
 			torrent := state.Torrents[hash] // complete, merged TorrentInfo
 			fmt.Printf("%s: %s %.1f%% %v\n", torrent.Name, torrent.State, torrent.Progress*100, torrent.DownloadSpeed)
 		}
-		for _, hash := range delta.TorrentsRemoved {
+		removed := delta.TorrentsRemoved
+		if delta.FullUpdate { // no removal list: the torrents it no longer has are gone
+			for hash := range previous {
+				if _, found := state.Torrents[hash]; !found {
+					removed = append(removed, hash)
+				}
+			}
+		}
+		for _, hash := range removed {
 			fmt.Println("removed:", hash)
 		}
 	}

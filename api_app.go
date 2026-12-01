@@ -61,7 +61,7 @@ func (c *Client) getVersion(ctx context.Context, methodName string) (version Ver
 
 // BuildInfo contains the build information (versions of the libraries) of the server.
 type BuildInfo struct {
-	Qt         string `json:"qt"`         // Qt version
+	Qt         string `json:"qt"`         // Qt version: the one the server was built with on qBittorrent ≤ 5.2, the one it runs with from 5.3 on
 	LibTorrent string `json:"libtorrent"` // libtorrent version
 	Boost      string `json:"boost"`      // Boost version
 	OpenSSL    string `json:"openssl"`    // OpenSSL version
@@ -126,7 +126,8 @@ func (c *Client) GetApplicationPreferences(ctx context.Context) (appPrefs Applic
 // SetApplicationPreferences updates the application preferences: only the non nil fields are sent
 // (targeted update). Keys unknown to the server (see the version notes of each field) are silently ignored.
 //
-// Passing back the whole result of GetApplicationPreferences is supported and changes nothing.
+// Passing back the whole result of GetApplicationPreferences is supported and changes nothing (one exception, see
+// the WebUI credentials below).
 // Keep in mind the pairs the server handles together:
 //   - share limits (MaxRatioEnabled / MaxRatio, MaxSeedingTimeEnabled / MaxSeedingTime,
 //     MaxInactiveSeedingTimeEnabled / MaxInactiveSeedingTime): a false *Enabled field disables the limit
@@ -139,11 +140,13 @@ func (c *Client) GetApplicationPreferences(ctx context.Context) (appPrefs Applic
 //     applied when its minute is sent too.
 //   - RandomPort: true picks a random listening port and makes the server ignore ListenPort.
 //
-// The WebUI credentials are checked before any request with the rules of qBittorrent ≥ 5.2 (also those of
-// the WebUI of every v5 version): WebUIUsername of at least 3 characters (UTF-16 code units) without ":",
-// WebUIPassword of at least 6. A 400 HTTPError can still mean a partial update: the server applies the keys
-// in order and stops at the first one it refuses, the earlier ones staying applied (read the preferences
-// back).
+// The WebUI credentials are checked before any request with the rules of qBittorrent ≥ 5.2, on every version:
+// WebUIUsername of at least 3 characters (UTF-16 code units) without ":", WebUIPassword of at least 6 (the WebUI
+// of every v5 version checks the lengths, the one of qBittorrent ≤ 5.1 not the ":"). qBittorrent ≤ 5.1 stores
+// any username sent through the API: the preferences read from such a server holding a username these rules
+// refuse (set by another client) are refused whole, send them without WebUIUsername. A 400 HTTPError can still
+// mean a partial update: the server applies the keys in order and stops at the first one it refuses, the
+// earlier ones staying applied (read the preferences back).
 //
 // The alternative speed limits mode is not a preference: save and restore it with
 // GetAlternativeSpeedLimitsState / SetAlternativeSpeedLimitsState (enabling the scheduler, SchedulerEnabled,
@@ -751,7 +754,7 @@ func (sd SchedulerDays) Ptr() *SchedulerDays {
 }
 
 // EncryptionMode represents the encryption mode
-type EncryptionMode uint8
+type EncryptionMode int
 
 const (
 	EncryptionPreferred EncryptionMode = 0 // Allow both encrypted and unencrypted connections
@@ -923,7 +926,7 @@ func (b BitTorrentProtocol) Ptr() *BitTorrentProtocol {
 }
 
 // UploadChokingAlgorithm is the seed choking algorithm.
-type UploadChokingAlgorithm uint8
+type UploadChokingAlgorithm int
 
 const (
 	UploadChokingAlgorithmRoundRobin    UploadChokingAlgorithm = 0 // Round-robin
@@ -951,7 +954,7 @@ func (u UploadChokingAlgorithm) Ptr() *UploadChokingAlgorithm {
 }
 
 // UploadSlotsBehavior is the choking algorithm (upload slots behavior).
-type UploadSlotsBehavior uint8
+type UploadSlotsBehavior int
 
 const (
 	UploadSlotsBehaviorFixedSlots      UploadSlotsBehavior = 0 // Fixed slots
@@ -976,7 +979,7 @@ func (u UploadSlotsBehavior) Ptr() *UploadSlotsBehavior {
 }
 
 // UTPTCPMixedMode is the μTP-TCP mixed mode algorithm.
-type UTPTCPMixedMode uint8
+type UTPTCPMixedMode int
 
 const (
 	UTPTCPMixedModePreferTCP        UTPTCPMixedMode = 0 // Prefer TCP
@@ -1001,7 +1004,7 @@ func (u UTPTCPMixedMode) Ptr() *UTPTCPMixedMode {
 }
 
 // DiskIOType is the libtorrent disk I/O backend (libtorrent ≥ 2.0).
-type DiskIOType uint8
+type DiskIOType int
 
 const (
 	DiskIOTypeDefault           DiskIOType = 0 // Default backend (memory mapped files)
@@ -1035,7 +1038,7 @@ func (d DiskIOType) Ptr() *DiskIOType {
 }
 
 // DiskIOReadMode is the libtorrent disk read mode.
-type DiskIOReadMode uint8
+type DiskIOReadMode int
 
 const (
 	DiskIOReadModeDisableOSCache DiskIOReadMode = 0 // Disable OS cache
@@ -1060,7 +1063,7 @@ func (d DiskIOReadMode) Ptr() *DiskIOReadMode {
 }
 
 // DiskIOWriteMode is the libtorrent disk write mode.
-type DiskIOWriteMode uint8
+type DiskIOWriteMode int
 
 const (
 	DiskIOWriteModeDisableOSCache DiskIOWriteMode = 0 // Disable OS cache
@@ -1106,10 +1109,11 @@ func (c *Client) GetDefaultSavePath(ctx context.Context) (path string, err error
 }
 
 // Cookie represents a cookie that is sent by qBittorrent when downloading .torrent files. Printing it (String,
-// GoString, any fmt verb) prints its Value as "[redacted]", where fmt calls these methods: directly, in a slice,
-// a map or an exported field. fmt cannot call them for a value it reaches through an unexported struct field:
-// it prints it by reflection there, the Value in clear (keep cookies out of the unexported fields of what you
-// print). The JSON encoding is unchanged.
+// GoString, any fmt verb but %p) prints its Value as "[redacted]", where fmt calls these methods: directly, in a
+// slice, a map or an exported field. fmt does not call them for %p (and %#p), which it handles first: on a Cookie
+// value (not a pointer) it reports a bad verb and prints the fields by reflection, the Value in clear. Nor for a
+// value it reaches through an unexported struct field: it prints it by reflection there too (keep cookies out of
+// the unexported fields of what you print). The JSON encoding is unchanged.
 // See https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-cookies
 // and https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-cookies
 type Cookie struct {
@@ -1165,7 +1169,7 @@ func (c Cookie) GoString() string {
 }
 
 // Format implements fmt.Formatter: every verb prints the redacted text of String (%#v the one of GoString),
-// so that no verb prints the value by reflection.
+// so that no verb prints the value by reflection (but %p, see Cookie).
 func (c Cookie) Format(state fmt.State, verb rune) {
 	formatRedacted(state, verb, c.String(), c.GoString())
 }

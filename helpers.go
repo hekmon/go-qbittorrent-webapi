@@ -264,7 +264,8 @@ func timeToUnix(t time.Time, neverWireValue int64) int64 {
 }
 
 // durationToMinutes converts a duration to the integer minutes used on the wire by the share limits
-// (truncated toward zero, so -1 / -2 minute sentinels are preserved).
+// (truncated toward zero, so -1 / -2 minute sentinels are preserved; the setters refuse a limit below a minute,
+// which would become 0, a limit reached at once: see validateSeedingTimeLimit).
 func durationToMinutes(d time.Duration) int64 {
 	return int64(d / time.Minute)
 }

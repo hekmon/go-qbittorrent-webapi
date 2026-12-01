@@ -192,6 +192,11 @@ func TestApplicationDomain(t *testing.T) {
 	if ver == MinSupportedQBittorrentVersion && apiVer != MinSupportedWebAPIVersion {
 		t.Errorf("qBittorrent %s reports WebAPI %s, MinSupportedWebAPIVersion says %s", ver, apiVer, MinSupportedWebAPIVersion)
 	}
+	// E11: the newest version of the test matrix (QBT_TEST_LATEST_VERSION, set by scripts/test-matrix.sh) is
+	// LatestTestedQBittorrentVersion: the constants follow the matrix (their WebAPI checked above on that server)
+	if latest := os.Getenv("QBT_TEST_LATEST_VERSION"); latest != "" && Version(latest) != LatestTestedQBittorrentVersion {
+		t.Errorf("the newest version of the test matrix is %s, LatestTestedQBittorrentVersion says %s", latest, LatestTestedQBittorrentVersion)
+	}
 
 	// ── build info ──────────────────────────────────────────
 	buildInfo, err := c.GetBuildInfo(ctx)
@@ -840,6 +845,14 @@ func TestApplicationDomain(t *testing.T) {
 			if !gotExp.Equal(wantExp) {
 				t.Errorf("cookie %q expiration: want %v, got %v", want.Name, wantExp, gotExp)
 			}
+		}
+
+		// E5: nil deletes every cookie (sent as an empty list: the server refuses null)
+		if err := c.SetCookies(ctx, nil); err != nil {
+			t.Fatalf("SetCookies(nil): %v", err)
+		}
+		if left, err := c.GetCookies(ctx); err != nil || len(left) != 0 {
+			t.Errorf("cookies left after SetCookies(nil): %+v (%v)", left, err)
 		}
 
 		// restore original cookies

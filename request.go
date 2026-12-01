@@ -26,6 +26,7 @@ const (
 	contentTypeHeaderTextPlainUTF8 = "text/plain; charset=UTF-8"
 	contentTypeHeaderJSON          = "application/json"
 	contentTypeHeaderHTML          = "text/html"
+	contentTypeHeaderXHTML         = "application/xhtml+xml"
 	expectedSuccessResponse        = "Ok."
 	httpErrorMessageMaxSize        = 4096 // bytes of an error response body kept as HTTPError message
 	bodyDrainMaxSize               = 4096 // bytes of a response body left unread that are read before closing it
@@ -148,8 +149,12 @@ func (c *Client) requestAttempt(request *http.Request, output any, autoAuth bool
 		// only a missing (or expired) session is fixed by a login: any other 403 (e.g. "Cannot write to
 		// directory", a banned IP) is returned as is, without opening a session nor replaying the request
 		forbidden := newHTTPError(response)
-		if !autoLogin || !isMissingSessionResponse(response, forbidden) {
+		if !isMissingSessionResponse(response, forbidden) {
 			err = forbidden
+			return
+		}
+		if !autoLogin {
+			err = missingSessionError{forbidden} // Logout tells it from the other 403
 			return
 		}
 		// try to login (unless another goroutine did it since this request was sent)
@@ -170,10 +175,15 @@ func (c *Client) requestAttempt(request *http.Request, output any, autoAuth bool
 	case http.StatusUnauthorized:
 		// a refused login (qBittorrent ≥ 5.2), or the Basic credentials refused by the server (any request): an
 		// answer of qBittorrent, always text/plain. Another 401 (the page of a reverse proxy requiring its own
-		// authentication) says nothing of the credentials of the client: a plain HTTPError
+		// authentication) says nothing of the credentials of the client: a plain HTTPError. A text/plain 401 is
+		// only a rejection once credentialsRefused confirms it
 		err = newHTTPError(response)
 		if (c.auth.mode == authModeBasic || isLoginRequest(request.URL)) && isTextPlainResponse(response) {
-			err = fmt.Errorf("%w: %w", ErrCredentialsRejected, err)
+			drainAndClose(response.Body) // the connection goes back to the pool before the confirmation request
+			bodyOpen = false
+			if c.credentialsRefused(request.Context()) {
+				err = fmt.Errorf("%w: %w", ErrCredentialsRejected, err)
+			}
 		}
 		return
 	default:
@@ -213,11 +223,11 @@ func joinQuery(endpointQuery, encodedParameters string) (query string) {
 // requestSend sends one attempt of a request: a clone carrying the credentials of the auth mode (the
 // http.Client adds the cookies of the jar to the request it is given, a retry must not carry the old ones).
 //
-// A login (loginLock held) is sent without the session cookies of the jar (see isSessionCookie): the server
+// A login (loginLock held) is sent without the session cookies of the jar (see addJarCookies): the server
 // accepts the login of a valid session without checking the credentials (every v5 version), so Login could not
-// detect credentials the server no longer accepts. The other cookies of the jar are sent (e.g. the access
-// cookie a reverse proxy requires). The cookies the server sets in its answer are stored in the jar, as the
-// http.Client does, and the names of the ones the login created are session cookies from then on.
+// detect credentials the server no longer accepts. The cookies the server sets in its answer are stored in the
+// jar, as the http.Client does, and recorded with the cookies the jar held (lastLogin) for loginLocked, which
+// takes over the session once the login succeeded (adoptLoginSession).
 func (c *Client) requestSend(request *http.Request) (response *http.Response, err error) {
 	attempt := request.Clone(request.Context())
 	switch c.auth.mode {
@@ -229,25 +239,61 @@ func (c *Client) requestSend(request *http.Request) (response *http.Response, er
 	if !isLoginRequest(attempt.URL) {
 		return c.client.Do(attempt)
 	}
-	jarCookies := c.client.Jar.Cookies(attempt.URL)
-	held := make(map[string]bool, len(jarCookies))
-	for _, cookie := range jarCookies {
-		held[cookie.Name] = true
-		if !c.isSessionCookie(cookie.Name) {
-			attempt.AddCookie(cookie)
-		}
-	}
+	c.lastLogin = loginCookies{held: c.addJarCookies(attempt)}
 	if response, err = c.loginClient.Do(attempt); err != nil {
 		return
 	}
-	if cookies := response.Cookies(); len(cookies) > 0 {
-		c.client.Jar.SetCookies(attempt.URL, cookies)
-		for _, cookie := range cookies {
-			if !held[cookie.Name] {
-				c.sessionCookieNames[cookie.Name] = true
-			}
+	if c.lastLogin.set = response.Cookies(); len(c.lastLogin.set) > 0 {
+		c.client.Jar.SetCookies(attempt.URL, c.lastLogin.set)
+	}
+	return
+}
+
+// loginCookies are the cookies of a login: the value of each cookie of the jar when it was sent (the session ones
+// included) and the cookies its answer set.
+type loginCookies struct {
+	held map[string]string
+	set  []*http.Cookie
+}
+
+// addJarCookies adds to a request sent through the client of the logins (no jar) the cookies of the jar but the
+// session ones (see isSessionCookie): the other cookies, e.g. the access cookie a reverse proxy requires, are sent
+// with every request. It returns the value of every cookie of the jar by name (the most specific path first).
+func (c *Client) addJarCookies(request *http.Request) (held map[string]string) {
+	jarCookies := c.client.Jar.Cookies(request.URL)
+	held = make(map[string]string, len(jarCookies))
+	for _, cookie := range jarCookies {
+		if _, found := held[cookie.Name]; !found {
+			held[cookie.Name] = cookie.Value
+		}
+		if !c.isSessionCookie(cookie.Name) {
+			request.AddCookie(cookie)
 		}
 	}
+	return
+}
+
+// credentialsRefused confirms that the text/plain 401 answered to credentials (a login, or the Basic credentials
+// of a request) refuses them. qBittorrent answers the same 401 to a request failing its Host header validation or
+// its CSRF protection (every v5 version: the only 401 of qBittorrent ≤ 5.1, which answers wrong credentials
+// "Fails."), and so do reverse proxies requiring their own authentication. It sends a request without credentials
+// nor session cookie (app/webapiVersion, with the other cookies of the jar, through the client of the logins: never
+// redirected, the cookies of its answer not stored): a server that checked the credentials answers it with the
+// 403 of a missing session (the bare "Forbidden" of HTTPError.isMissingSession), while the cause of any other 401
+// answers it again. This request never counts towards the server ban of the client IP (only a login and Basic
+// credentials do). Its failure (network, context) leaves the 401 unconfirmed.
+func (c *Client) credentialsRefused(ctx context.Context) (refused bool) {
+	probe, err := c.requestBuild(ctx, "GET", applicationAPIName, "webapiVersion", nil, nil)
+	if err != nil {
+		return
+	}
+	c.addJarCookies(probe)
+	response, err := c.loginClient.Do(probe)
+	if err != nil {
+		return
+	}
+	defer drainAndClose(response.Body)
+	refused = response.StatusCode == http.StatusForbidden && isTextPlainResponse(response) && newHTTPError(response).isMissingSession()
 	return
 }
 
@@ -259,17 +305,35 @@ const (
 )
 
 // isSessionCookie reports whether a cookie of the jar is a session cookie of the server, left out of the
-// logins: a default name, or the name of a cookie an earlier login created (loginLock held).
+// requests sent without session (logins, credentialsRefused): a default name, or the name of a cookie a successful
+// login created (see adoptLoginSession).
 func (c *Client) isSessionCookie(name string) bool {
-	return name == sessionCookieName || strings.HasPrefix(name, sessionCookieNamePrefix) || c.sessionCookieNames[name]
+	if name == sessionCookieName || strings.HasPrefix(name, sessionCookieNamePrefix) {
+		return true
+	}
+	c.sessionCookieLock.Lock()
+	defer c.sessionCookieLock.Unlock()
+	return c.sessionCookieNames[name]
+}
+
+// sessionIDLength is the length of a session ID of qBittorrent: 24 random bytes in standard base64
+// (WebApplication::generateSid, every v5 version).
+const sessionIDLength = 32
+
+// isSessionID reports whether a cookie value is shaped like a session ID of qBittorrent (see sessionIDLength).
+func isSessionID(value string) bool {
+	return len(value) == sessionIDLength && !strings.ContainsFunc(value, func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '+' || r == '/')
+	})
 }
 
 func (c *Client) requestExtract(response *http.Response, output any) (err error) {
 	// Given the response body media type (parameters such as the charset ignored: the server sends UTF-8)
 	mediaType, _, mediaTypeErr := mime.ParseMediaType(response.Header.Get(contentTypeHeader))
-	// A web page is never an answer of the API (only the streamed downloads, not extracted, can be one): a
-	// reverse proxy login page, an SSO portal or the WebUI of a wrong path would make the call succeed silently
-	if mediaTypeErr == nil && mediaType == contentTypeHeaderHTML {
+	// A web page is never an answer of the API (only the streamed downloads, not extracted, can be one), nor a
+	// body without a valid Content-Type (the server always sends one with a body): a reverse proxy login page,
+	// an SSO portal or the WebUI of a wrong path would make the call succeed silently
+	if mediaTypeErr != nil || isWebPage(mediaType) {
 		if read, _ := io.CopyN(io.Discard, response.Body, 1); read > 0 {
 			err = foreignResponseError(response)
 			return
@@ -322,6 +386,11 @@ func (c *Client) requestExtract(response *http.Response, output any) (err error)
 	return
 }
 
+// isWebPage reports whether a media type is the one of a web page (HTML or XHTML).
+func isWebPage(mediaType string) bool {
+	return mediaType == contentTypeHeaderHTML || mediaType == contentTypeHeaderXHTML
+}
+
 // foreignResponseError is the error of a successful response that is not an answer of the qBittorrent API (the
 // server answers text/plain or application/json): it comes from something in between, not from a library bug.
 func foreignResponseError(response *http.Response) (err error) {
@@ -330,7 +399,7 @@ func foreignResponseError(response *http.Response) (err error) {
 	if response.Request != nil {
 		request = response.Request.URL.Path // not the whole URL: its query may carry a token
 	}
-	if mediaType, _, parseErr := mime.ParseMediaType(contentType); parseErr == nil && mediaType == contentTypeHeaderHTML {
+	if mediaType, _, parseErr := mime.ParseMediaType(contentType); parseErr == nil && isWebPage(mediaType) {
 		err = fmt.Errorf("the answer to %s is a web page (%s %q), not a qBittorrent API response: the endpoint likely points to a reverse proxy login page, an SSO portal or a wrong path",
 			request, contentTypeHeader, contentType)
 		return
@@ -391,6 +460,16 @@ func isMissingSessionResponse(response *http.Response, forbidden HTTPError) bool
 	return forbidden.isMissingSession() || !isTextPlainResponse(response)
 }
 
+// missingSessionError is the 403 of a missing session (isMissingSessionResponse) answered to a request that does
+// not log in automatically: the HTTPError of the server (same message, found by errors.As), marked for Logout.
+type missingSessionError struct {
+	HTTPError
+}
+
+func (mse missingSessionError) Unwrap() error {
+	return mse.HTTPError
+}
+
 // isTextPlainResponse reports whether a response is text/plain, as every error answer of qBittorrent.
 func isTextPlainResponse(response *http.Response) bool {
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get(contentTypeHeader))
@@ -398,14 +477,14 @@ func isTextPlainResponse(response *http.Response) bool {
 }
 
 // Error returns the status code, its text and the server message (e.g. "409 Conflict: Incorrect torrent name").
-// The message is omitted when empty or when it only repeats the status text (qBittorrent sends the
-// status text as body when it has nothing more specific to say).
+// The message is omitted when empty or when it only repeats the status, with or without its code (qBittorrent
+// sends the status text as body when it has nothing more specific to say, some proxies "401 Unauthorized").
 func (he HTTPError) Error() string {
-	statusText := http.StatusText(he.StatusCode)
-	if he.Message == "" || strings.EqualFold(he.Message, statusText) {
-		return fmt.Sprintf("%d %s", he.StatusCode, statusText)
+	status := fmt.Sprintf("%d %s", he.StatusCode, http.StatusText(he.StatusCode))
+	if he.Message == "" || strings.EqualFold(he.Message, http.StatusText(he.StatusCode)) || strings.EqualFold(he.Message, status) {
+		return status
 	}
-	return fmt.Sprintf("%d %s: %s", he.StatusCode, statusText, he.Message)
+	return fmt.Sprintf("%s: %s", status, he.Message)
 }
 
 // InternalError is an error that should not happen: if you encounter one, please open a bug report !

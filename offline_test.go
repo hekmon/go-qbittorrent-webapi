@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -623,6 +624,7 @@ func TestOffline(t *testing.T) {
 			{HTTPError{StatusCode: http.StatusBadRequest, Message: "Missing required parameters: url"}, "400 Bad Request: Missing required parameters: url"},
 			{HTTPError{StatusCode: http.StatusForbidden}, "403 Forbidden"},
 			{HTTPError{StatusCode: http.StatusForbidden, Message: "Forbidden"}, "403 Forbidden"},
+			{HTTPError{StatusCode: http.StatusUnauthorized, Message: "401 Unauthorized"}, "401 Unauthorized"}, // a proxy body
 		} {
 			if got := tc.err.Error(); got != tc.want {
 				t.Errorf("%#v.Error() = %q, want %q", tc.err, got, tc.want)
@@ -1015,6 +1017,101 @@ func TestOffline(t *testing.T) {
 		if len(state.Torrents) != 0 || len(state.Categories) != 0 || state.RID != full.RID || state.Tags == nil {
 			t.Errorf("full update did not reset the state: %+v", state)
 		}
+		// E4: a second full update (a new session, a restarted server) replaces a state holding items, with new maps
+		// (the maps before it keep the items it no longer has: a caller finds the removals there)
+		apply := func(raw string) {
+			var delta MainDataDelta
+			if err := json.Unmarshal([]byte(raw), &delta); err != nil {
+				t.Fatalf("decoding %s: %v", raw, err)
+			}
+			state.Apply(delta)
+		}
+		const hashA, hashB = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		apply(`{"rid":1,"full_update":true,"torrents":{"` + hashA + `":{"name":"a"}},"categories":{"c":{"name":"c","savePath":"/c"}},"tags":["t"],"trackers":{"http://t/announce":["` + hashA + `"]},"server_state":{"dl_info_speed":5}}`)
+		before := state
+		apply(`{"rid":1,"full_update":true,"torrents":{"` + hashB + `":{"name":"b"}},"server_state":{"connection_status":"connected"}}`)
+		if _, found := state.Torrents[hashB]; !found || len(state.Torrents) != 1 || len(state.Categories) != 0 || len(state.Tags) != 0 ||
+			len(state.Trackers) != 0 || state.ServerState.DownloadSpeed.ToBytes() != 0 {
+			t.Errorf("second full update merged instead of replacing: %+v", state)
+		}
+		if _, found := before.Torrents[hashA]; !found || len(before.Torrents) != 1 || len(before.Categories) != 1 || len(before.Trackers) != 1 {
+			t.Errorf("the maps of the state before the full update were modified: %+v", before)
+		}
+	})
+
+	t.Run("sync_maindata_lost_answer", func(t *testing.T) {
+		// B1: a response the server sent but the client did not get (the connection broken once the server processed
+		// the request). The server computes the next deltas from it: qBittorrent ≤ 5.2 sends the torrent the lost
+		// response added only with its later changes (emulated here: not at all). SyncMainData asks for a full update
+		// after a failed poll, and its request is a POST: the Go HTTP client replays a GET whose answer it lost on a
+		// reused connection, without any error, and the client would apply a delta computed from the lost response
+		const hashA, hashB = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		var (
+			lock               sync.Mutex
+			torrents           = []string{hashA}
+			snapshot           = map[string]bool{} // the torrents of the last response the server sent
+			lastSent, accepted int
+			lose               bool
+			received           []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			rid, _ := strconv.Atoi(r.FormValue("rid"))
+			received = append(received, fmt.Sprintf("%s rid=%d", r.Method, rid))
+			if rid > 0 && rid == lastSent {
+				accepted = rid
+			}
+			full := rid == 0 || rid != accepted
+			if full {
+				clear(snapshot)
+			}
+			items := map[string]any{}
+			for _, hash := range torrents {
+				if !snapshot[hash] {
+					items[hash] = map[string]any{"name": "torrent " + hash[:1]}
+					snapshot[hash] = true
+				}
+			}
+			lastSent++
+			body, _ := json.Marshal(map[string]any{"rid": lastSent, "full_update": full, "torrents": items})
+			if lose {
+				lose = false
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = conn.Close() // the answer is lost
+				}
+				return
+			}
+			w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+			_, _ = w.Write(body)
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		var state MainData
+		if _, err = c.SyncMainData(ctx, &state); err != nil {
+			t.Fatalf("first poll: %v", err)
+		}
+		lock.Lock()
+		torrents, lose = append(torrents, hashB), true // a torrent added, the response carrying it lost
+		lock.Unlock()
+		_, lostErr := c.SyncMainData(ctx, &state)
+		delta, err := c.SyncMainData(ctx, &state)
+		if err != nil {
+			t.Fatalf("poll after the lost answer: %v", err)
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if lostErr == nil || !delta.FullUpdate || state.Torrents[hashB].Name != "torrent b" || state.Torrents[hashA].Name != "torrent a" {
+			t.Errorf("lost answer (error %v): full update %v, merged torrents %+v, requests %q", lostErr, delta.FullUpdate, state.Torrents, received)
+		}
+		if want := []string{"POST rid=0", "POST rid=1", "POST rid=0"}; !slices.Equal(received, want) {
+			t.Errorf("requests %q, want %q", received, want)
+		}
 	})
 
 	t.Run("sync_torrent_peers_sequence", func(t *testing.T) {
@@ -1281,6 +1378,22 @@ func TestOffline(t *testing.T) {
 			if value.String() != want {
 				t.Errorf("%T(%v).String() = %q, want %q", value, value, value.String(), want)
 			}
+		}
+		// C1: the server stores any int these preferences get (no range check), e.g. a -1 another client set: they
+		// decode whatever the value, unknown values printed with their number
+		const anyInts = `{"encryption":-1,"upload_slots_behavior":-2,"upload_choking_algorithm":300,"utp_tcp_mixed_mode":-1,"disk_io_type":70000,"disk_io_read_mode":-1,"disk_io_write_mode":-3}`
+		var odd ApplicationPreferences
+		if err := json.Unmarshal([]byte(anyInts), &odd); err != nil {
+			t.Fatalf("decoding preferences with out of range enums: %v", err)
+		}
+		if odd.Encryption.String() != "Unknown (-1)" || *odd.UploadSlotsBehavior != -2 || *odd.UploadChokingAlgorithm != 300 ||
+			*odd.UTPTCPMixedMode != -1 || *odd.DiskIOType != 70000 || *odd.DiskIOReadMode != -1 || *odd.DiskIOWriteMode != -3 {
+			t.Errorf("out of range enums decoded as %#v", odd)
+		}
+		var oddSent map[string]any
+		_ = json.Unmarshal([]byte(anyInts), &oddSent)
+		if encoded := encodedKeys(t, odd); !reflect.DeepEqual(encoded, oddSent) {
+			t.Errorf("out of range enums not encoded back as sent:\n got %v\nwant %v", encoded, oddSent)
 		}
 		// targeted update: only the set fields are sent
 		if raw := encodedKeys(t, ApplicationPreferences{AddStoppedEnabled: Bool(false), ProxyType: ProxyTypeNone.Ptr(), RSSFetchDelay: Int64(5)}); len(raw) != 3 ||
@@ -1640,7 +1753,7 @@ func TestOffline(t *testing.T) {
 		_, _ = c.GetNetworkInterfaceAddresses(ctx, "a+b")
 		_, _ = c.LoadClientData(ctx, []string{"a+b"})
 		_, _ = c.GetRSSArticlesMatchingRule(ctx, "a+b")
-		if content, err := c.DownloadTorrentFileByPath(ctx, hash, "dir/a+b.txt"); err == nil {
+		if content, err := c.DownloadTorrentContentFileByPath(ctx, hash, "dir/a+b.txt"); err == nil {
 			_ = content.Close()
 		}
 		for index, method := range methods {
@@ -1651,10 +1764,16 @@ func TestOffline(t *testing.T) {
 		if len(methods) != 8 {
 			t.Errorf("free text reads: %d requests, want 8 (%v)", len(methods), paths)
 		}
-		// an empty, non nil, hash filter matches no torrent: no request (the server would list every torrent)
+		// a non nil hash filter without any hash matches no torrent: no request (the server would list every torrent:
+		// it splits the list on "|" and skips the empty parts, e.g. the empty InfoHashV2 of a v1 torrent)
 		reset(`[]`)
-		if list, err := c.GetTorrentList(ctx, &TorrentListFilters{Hashes: []string{}}); err != nil || list == nil || len(list) != 0 || len(requests) != 0 {
-			t.Errorf("GetTorrentList with an empty hash filter: %v, %v, %d requests", list, err, len(requests))
+		for _, hashes := range [][]string{{}, {""}, {"", ""}, {"|"}, {"", "||"}} {
+			if list, err := c.GetTorrentList(ctx, &TorrentListFilters{Hashes: hashes}); err != nil || list == nil || len(list) != 0 || len(requests) != 0 {
+				t.Errorf("GetTorrentList with the hash filter %q: %v, %v, %d requests", hashes, list, err, len(requests))
+			}
+		}
+		if _, err := c.GetTorrentList(ctx, &TorrentListFilters{Hashes: []string{"", "h|"}}); err != nil || len(requests) != 1 {
+			t.Errorf("GetTorrentList with a hash among empty ones: %v, %d requests, want 1", err, len(requests))
 		}
 	})
 
@@ -1927,6 +2046,12 @@ func TestOffline(t *testing.T) {
 		if magnet := meta.MagnetURI(); magnet == nil || magnet.String() != "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel" {
 			t.Errorf("MagnetURI: %v", magnet)
 		}
+		// B N8: an empty web seed is nil, as TorrentWebSeed.URL (not an empty URL)
+		var emptySeed TorrentMetadata
+		if err := json.Unmarshal([]byte(`{"hash":"h","info":{},"webseeds":["","http://s.example/x"]}`), &emptySeed); err != nil ||
+			len(emptySeed.WebSeeds) != 2 || emptySeed.WebSeeds[0] != nil || emptySeed.WebSeeds[1].String() != "http://s.example/x" {
+			t.Errorf("empty web seed decoded as %v (%v)", emptySeed.WebSeeds, err)
+		}
 		for _, tc := range []struct {
 			label, payload string
 		}{
@@ -2026,10 +2151,10 @@ func TestOffline(t *testing.T) {
 				t.Errorf("%s: expected an error", label)
 			}
 		}
-		if _, err := c.DownloadTorrentFile(ctx, "h", -1); err == nil {
+		if _, err := c.DownloadTorrentContentFile(ctx, "h", -1); err == nil {
 			t.Error("negative file index: expected an error")
 		}
-		if _, err := c.DownloadTorrentFileByPath(ctx, "h", "7"); err == nil {
+		if _, err := c.DownloadTorrentContentFileByPath(ctx, "h", "7"); err == nil {
 			t.Error("numeric file path: expected an error")
 		}
 		if _, err := c.FetchTorrentMetadata(ctx, "  ", ""); err == nil {
@@ -2089,20 +2214,20 @@ func TestOffline(t *testing.T) {
 			t.Fatalf("creating client: %v", err)
 		}
 		ctx := context.Background()
-		content, err := c.DownloadTorrentFile(ctx, "abc", 3)
+		content, err := c.DownloadTorrentContentFile(ctx, "abc", 3)
 		if err != nil {
-			t.Fatalf("DownloadTorrentFile: %v", err)
+			t.Fatalf("DownloadTorrentContentFile: %v", err)
 		}
 		data, err := io.ReadAll(content)
 		if closeErr := content.Close(); err != nil || closeErr != nil || string(data) != fileContent {
 			t.Errorf("streamed content: %q (read err: %v, close err: %v)", data, err, closeErr)
 		}
-		if content, err = c.DownloadTorrentFileByPath(ctx, "abc", "Sintel/Sintel.en.srt"); err != nil {
-			t.Fatalf("DownloadTorrentFileByPath: %v", err)
+		if content, err = c.DownloadTorrentContentFileByPath(ctx, "abc", "Sintel/Sintel.en.srt"); err != nil {
+			t.Fatalf("DownloadTorrentContentFileByPath: %v", err)
 		}
 		content.Close()
 		var httpErr HTTPError
-		if _, err = c.downloadTorrentFile(ctx, "abc", "missing"); !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusConflict {
+		if _, err = c.downloadTorrentContentFile(ctx, "abc", "missing"); !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusConflict {
 			t.Errorf("streamed error: %v", err)
 		}
 		if exported, err := c.ExportTorrent(ctx, "abc"); err != nil || string(exported) != "d4:infod4:name1:aee" {
@@ -2282,6 +2407,10 @@ func TestOffline(t *testing.T) {
 			"http://127.0.0.1:8080/api/v2", // the API path is appended by the client
 			"http://127.0.0.1:8080/api/v2/",
 			"https://example.com/qbt/api/v2//",
+			"http://127.0.0.1:8080/api/v2/.", // in any form: a dot segment, upper case, an API method
+			"http://127.0.0.1:8080/qbt/API/V2",
+			"http://127.0.0.1:8080/api/v2/auth/login",
+			"http://127.0.0.1:8080/qbt/api/v2/torrents/info/",
 			"ftp://127.0.0.1:8080", // not an http(s) URL
 			"127.0.0.1:8080",
 			"localhost:8080",
@@ -2596,7 +2725,8 @@ func TestOffline(t *testing.T) {
 			wg.Wait()
 			close(errs)
 			for err := range errs {
-				if err == nil || !strings.Contains(err.Error(), "auto login failed") || !isRejection(err, mode) {
+				if err == nil || !strings.Contains(err.Error(), "app/version: auto login failed: ") || !strings.Contains(err.Error(), "auth/login: ") ||
+					!isRejection(err, mode) || strings.Count(err.Error(), "executing request failed") != 1 {
 					t.Errorf("%s: concurrent request with rejected credentials: %v", mode, err)
 				}
 			}
@@ -2796,6 +2926,36 @@ func TestOffline(t *testing.T) {
 				checkState(fmt.Sprintf("round %d, torrent %d", round, i), states[i])
 			}
 		}
+
+		// E3: GetTorrentPeersDelta calls (another torrent) while SyncTorrentPeers polls a torrent (-race): they share
+		// the lock of the peers requests, a delta of A is never computed against a response of B
+		stateA = TorrentPeers{Hash: hashA}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for round := range 200 {
+				session.lock.Lock()
+				address, data := peer("198.51.100.1", 8000+round, float64(round))
+				session.torrents[hashA] = map[string]map[string]any{address: data} // the previous peer left
+				session.lock.Unlock()
+				if _, err := c.SyncTorrentPeers(ctx, &stateA); err != nil {
+					t.Errorf("SyncTorrentPeers: %v", err)
+					return
+				}
+				checkState(fmt.Sprintf("A while GetTorrentPeersDelta(B) runs, round %d", round), stateA)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				if _, err := c.GetTorrentPeersDelta(ctx, hashB, 0); err != nil {
+					t.Errorf("GetTorrentPeersDelta: %v", err)
+					return
+				}
+			}
+		}()
+		wg.Wait()
 	})
 
 	t.Run("http_client_not_modified", func(t *testing.T) {
@@ -3025,19 +3185,27 @@ func TestOffline(t *testing.T) {
 		if !errors.As(err, &denied) || denied.StatusCode != http.StatusForbidden || denied.Message != "Cannot write to directory" || loginCount() != 3 {
 			t.Errorf("AccessDenied: %v (%d logins, want 3)", err, loginCount())
 		}
+		// A3: Logout without a session, its 403 replaced by a web page: the same missing session, a success
+		lock.Lock()
+		clear(sessions)
+		lock.Unlock()
+		if err = c.Logout(ctx); err != nil || loginCount() != 3 {
+			t.Errorf("Logout without a session behind the proxy: %v (%d logins, want 3)", err, loginCount())
+		}
 	})
 
 	t.Run("web_page_answers", func(t *testing.T) {
 		// an SSO portal (or the WebUI of a wrong path) answering every request with a 200 web page
 		var (
-			lock sync.Mutex
-			page = "<html><body>Sign in</body></html>"
+			lock        sync.Mutex
+			page        = "<html><body>Sign in</body></html>"
+			contentType = "text/html; charset=utf-8"
 		)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			lock.Lock()
-			body := page
+			body, bodyType := page, contentType
 			lock.Unlock()
-			w.Header().Set(contentTypeHeader, "text/html; charset=utf-8")
+			w.Header()["Content-Type"] = []string{bodyType} // set even when empty (no sniffing)
 			_, _ = io.WriteString(w, body)
 		}))
 		defer server.Close()
@@ -3072,20 +3240,36 @@ func TestOffline(t *testing.T) {
 			t.Errorf("ExportTorrent: %v", err)
 		}
 		// a streamed download is handed over whatever its type (the file of a torrent can be a web page)
-		content, err := c.DownloadTorrentFile(ctx, "0123456789abcdef0123456789abcdef01234567", 0)
+		content, err := c.DownloadTorrentContentFile(ctx, "0123456789abcdef0123456789abcdef01234567", 0)
 		if err != nil {
-			t.Fatalf("DownloadTorrentFile: %v", err)
+			t.Fatalf("DownloadTorrentContentFile: %v", err)
 		}
 		data, err := io.ReadAll(content)
 		if closeErr := content.Close(); err != nil || closeErr != nil || string(data) != page {
 			t.Errorf("streamed web page: %q (%v, %v)", data, err, closeErr)
 		}
+		// an XHTML page, and a body without a valid Content-Type (the server always sends one with a body), are
+		// refused by the calls without output too
+		for _, bodyType := range []string{"application/xhtml+xml", "", "html; charset"} {
+			lock.Lock()
+			contentType = bodyType
+			lock.Unlock()
+			if err = c.StopTorrents(ctx, []string{AllTorrents}); err == nil || !strings.Contains(err.Error(), "not a qBittorrent API response") {
+				t.Errorf("StopTorrents answered a %q body: %v", bodyType, err)
+			}
+		}
 		// an empty body is not refused by a call without output
 		lock.Lock()
-		page = ""
+		page, contentType = "", "text/html; charset=utf-8"
 		lock.Unlock()
 		if err = c.StopTorrents(ctx, []string{AllTorrents}); err != nil {
 			t.Errorf("StopTorrents (empty web page): %v", err)
+		}
+		lock.Lock()
+		contentType = ""
+		lock.Unlock()
+		if err = c.StopTorrents(ctx, []string{AllTorrents}); err != nil {
+			t.Errorf("StopTorrents (empty body without Content-Type): %v", err)
 		}
 	})
 
@@ -3229,7 +3413,7 @@ func TestOffline(t *testing.T) {
 				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "s", Path: "/"})
 				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
 				_, _ = io.WriteString(w, "Ok.")
-			case strings.HasSuffix(r.URL.Path, "/sync/maindata"):
+			case strings.Contains(r.URL.Path, "/sync/"):
 				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
 				_, _ = io.WriteString(w, `{"rid":1,"full_update":true}`)
 			case strings.HasSuffix(r.URL.Path, "/app/version"):
@@ -3254,6 +3438,9 @@ func TestOffline(t *testing.T) {
 		if _, err = c.GetApplicationVersion(ctx); err != nil {
 			t.Fatalf("GetApplicationVersion: %v", err)
 		}
+		if _, err = c.GetTorrentPeersDelta(ctx, "h", 0); err != nil {
+			t.Fatalf("GetTorrentPeersDelta: %v", err)
+		}
 		if _, err = c.GetMainDataDelta(ctx, 0); err != nil {
 			t.Fatalf("GetMainDataDelta: %v", err)
 		}
@@ -3266,7 +3453,8 @@ func TestOffline(t *testing.T) {
 		want := []string{
 			"POST /qbt/api/v2/auth/login?token=a%2Bb password=pa55&username=admin",
 			"GET /qbt/api/v2/app/version?token=a%2Bb ",
-			"GET /qbt/api/v2/sync/maindata?token=a%2Bb&rid=0 ",
+			"GET /qbt/api/v2/sync/torrentPeers?token=a%2Bb&hash=h&rid=0 ",
+			"POST /qbt/api/v2/sync/maindata?token=a%2Bb rid=0", // never replayed by the transport (see GetMainDataDelta)
 			"POST /qbt/api/v2/torrents/createTags?token=a%2Bb tags=t",
 			"POST /qbt/api/v2/torrents/add?token=a%2Bb ",
 		}
@@ -3375,7 +3563,8 @@ func TestOffline(t *testing.T) {
 			t.Errorf("Login answered 401: %v", err)
 		}
 		setAnswer("fails")
-		if err = password.Login(ctx); !errors.Is(err, ErrCredentialsRejected) || isHTTPStatus(err, http.StatusUnauthorized) || !strings.Contains(err.Error(), `"Fails."`) {
+		if err = password.Login(ctx); !errors.Is(err, ErrCredentialsRejected) || isHTTPStatus(err, http.StatusUnauthorized) ||
+			err.Error() != `auth/login: the server rejected the credentials (the server answered "Fails.")` {
 			t.Errorf("Login answered Fails.: %v", err)
 		}
 		// the rejected-login guard returns it too, without a request
@@ -3404,10 +3593,14 @@ func TestOffline(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		magnet, _ := url.Parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
-		for mode, wantHTTPError := range map[string]bool{"409": true, "fails": false} {
+		for mode, want := range map[string]string{ // the API method first, as in every request error
+			"409":   "executing request failed: torrents/add: no torrent was added: 409 Conflict",
+			"fails": `torrents/add: no torrent was added (the server answered "Fails.")`,
+		} {
 			setAnswer(mode)
-			if _, err = noAuth.AddNewTorrents(ctx, nil, []*url.URL{magnet}, nil); !errors.Is(err, ErrTorrentsNotAdded) || isHTTPStatus(err, http.StatusConflict) != wantHTTPError {
-				t.Errorf("AddNewTorrents answered %s: %v", mode, err)
+			if _, err = noAuth.AddNewTorrents(ctx, nil, []*url.URL{magnet}, nil); !errors.Is(err, ErrTorrentsNotAdded) || isHTTPStatus(err, http.StatusConflict) != (mode == "409") ||
+				err.Error() != want {
+				t.Errorf("AddNewTorrents answered %s: %v, want %q", mode, err, want)
 			}
 		}
 		setAnswer("ok")
@@ -3716,6 +3909,22 @@ func TestOffline(t *testing.T) {
 		if requests.Load() != 0 {
 			t.Errorf("%d requests sent for invalid files, want none", requests.Load())
 		}
+		// D N2: an error names a refused URL without its query (a tracker passkey, a token)
+		const secret = "PASSKEYs3cret"
+		hostless, _ := url.Parse("https:///a.torrent?passkey=" + secret)
+		controlled := &url.URL{Scheme: "magnet", RawQuery: "xt=urn:btih:" + v1Hash + "&tr=http%3A%2F%2Ft.example%2Fa%3Fk%3D" + secret + "\n"}
+		gopher, _ := url.Parse("gopher://example.com/seed?token=" + secret)
+		addURL := func(u *url.URL) error { _, err := c.AddNewTorrents(ctx, nil, []*url.URL{u}, nil); return err }
+		for name, err := range map[string]error{
+			"AddNewTorrents without host":           addURL(hostless),
+			"AddNewTorrents with a control":         addURL(controlled),
+			"AddTorrentWebSeeds scheme":             c.AddTorrentWebSeeds(ctx, v1Hash, []*url.URL{gopher}),
+			"AddTorrentTrackers multi-line tracker": c.AddTorrentTrackers(ctx, []string{v1Hash}, [][]string{{"http://t.example/a?passkey=" + secret + "\nhttp://u.example/a"}}),
+		} {
+			if err == nil || strings.Contains(err.Error(), secret) {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
 		// B3: the xt parameters as libtorrent reads them; N2: no v5 server handles bc://bt/ (read as a local file
 		// path); N6: an http(s) URL without a path is downloaded from the root of its host
 		for raw, wantErr := range map[string]bool{
@@ -3811,12 +4020,82 @@ func TestOffline(t *testing.T) {
 				return err
 			},
 			// A1 (reviewer B): an empty tag list removes every tag of the torrents
-			"RemoveTorrentTags nil":   func() error { return c.RemoveTorrentTags(ctx, []string{hash}, nil) },
-			"RemoveTorrentTags empty": func() error { return c.RemoveTorrentTags(ctx, []string{hash}, []string{}) },
-			"RemoveTorrentTags blank": func() error { return c.RemoveTorrentTags(ctx, []string{hash}, []string{"", " "}) },
+			"RemoveTorrentTags nil":           func() error { return c.RemoveTorrentTags(ctx, []string{hash}, nil) },
+			"RemoveTorrentTags empty":         func() error { return c.RemoveTorrentTags(ctx, []string{hash}, []string{}) },
+			"RemoveTorrentTags empty strings": func() error { return c.RemoveTorrentTags(ctx, []string{hash}, []string{"", ""}) },
+			// E6: a NaN or infinite ratio limit (the servers store it as is)
+			"ShareLimits NaN ratio": func() error {
+				return c.SetTorrentShareLimits(ctx, []string{hash}, ShareLimits{RatioLimit: Float64(math.NaN())})
+			},
+			"AddNewTorrentsOptions infinite ratio": func() error {
+				magnet, _ := url.Parse("magnet:?xt=urn:btih:" + hash)
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnet}, &AddNewTorrentsOptions{RatioLimit: Float64(math.Inf(1))})
+				return err
+			},
+			"CategoryOptions -infinite ratio": func() error {
+				return c.CreateCategory(ctx, "c", &CategoryOptions{RatioLimit: Float64(math.Inf(-1))})
+			},
+			// D2: a seeding time limit below a minute would be sent as 0 minutes: reached at once
+			"ShareLimits 30s": func() error {
+				return c.SetTorrentShareLimits(ctx, []string{hash}, ShareLimits{SeedingTimeLimit: Duration(30 * time.Second)})
+			},
+			"AddNewTorrentsOptions 59s inactive": func() error {
+				magnet, _ := url.Parse("magnet:?xt=urn:btih:" + hash)
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnet}, &AddNewTorrentsOptions{InactiveSeedingTimeLimit: Duration(59 * time.Second)})
+				return err
+			},
+			"CategoryOptions 1ns": func() error {
+				return c.EditCategory(ctx, "c", &CategoryOptions{SeedingTimeLimit: Duration(1)})
+			},
+			// B3: the category names the server can not store (Session::isValidCategoryName): a backslash, a leading
+			// or trailing "/", "//"; silently dropped by torrents/add and the RSS rules, refused by the others
+			"CreateCategory leading /": func() error { return c.CreateCategory(ctx, "/a", nil) },
+			"EditCategory trailing /":  func() error { return c.EditCategory(ctx, "a/", &CategoryOptions{SavePath: String("/a")}) },
+			"SetTorrentCategory //":    func() error { return c.SetTorrentCategory(ctx, []string{hash}, "a//b") },
+			"SetTorrentCategory /":     func() error { return c.SetTorrentCategory(ctx, []string{hash}, "/") },
+			"CreateCategory backslash": func() error { return c.CreateCategory(ctx, `a\b`, nil) },
+			"AddNewTorrents category /x": func() error {
+				magnet, _ := url.Parse("magnet:?xt=urn:btih:" + hash)
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnet}, &AddNewTorrentsOptions{Category: String("/x")})
+				return err
+			},
+			"RSS rule category a//b": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{Category: String("a//b")}})
+			},
+			// B N5: an empty tracker URL (a list of them would announce to every tracker and the DHT)
+			"ReannounceTorrents empty URL": func() error { return c.ReannounceTorrents(ctx, []string{hash}, []string{""}) },
+			// C N2: a LastKnownID below -1 (the server subtracts it in 32 bits: math.MinInt32 overflows, no entry)
+			"GetLog LastKnownID -2": func() error { _, err := c.GetLog(ctx, &LogFilters{LastKnownID: Int(-2)}); return err },
+			"GetPeerLog LastKnownID -2": func() error {
+				_, err := c.GetPeerLog(ctx, &PeerLogFilters{LastKnownID: Int(math.MinInt32)})
+				return err
+			},
+			// E12: the other local checks
+			"AddNewTorrents FilePriorities with a file": func() error {
+				data, _ := generatedTorrentFile("qbtapi-offline-priorities")
+				_, err := c.AddNewTorrents(ctx, map[string][]byte{"a.torrent": data}, nil, &AddNewTorrentsOptions{FilePriorities: []FilePriority{FilePriorityNormal}})
+				return err
+			},
+			"AddNewTorrents no source": func() error { _, err := c.AddNewTorrents(ctx, nil, nil, nil); return err },
+			"AddTorrentWebSeeds scheme": func() error {
+				seed, _ := url.Parse("gopher://example.com/a")
+				return c.AddTorrentWebSeeds(ctx, hash, []*url.URL{seed})
+			},
+			"EditTorrentTracker tier 256": func() error {
+				return c.EditTorrentTracker(ctx, hash, "http://t.example/announce", TorrentTrackerEdit{Tier: Int(256)})
+			},
+			"EditTorrentTracker tier -1": func() error {
+				return c.EditTorrentTracker(ctx, hash, "http://t.example/announce", TorrentTrackerEdit{Tier: Int(-1)})
+			},
+			"SetTorrentSavePath empty": func() error { return c.SetTorrentSavePath(ctx, []string{hash}, "") },
+			"StartSearch empty category": func() error {
+				_, err := c.StartSearch(ctx, "pattern", []string{SearchPluginsAll}, "")
+				return err
+			},
+			"DownloadSearchResult no plugin": func() error { return c.DownloadSearchResult(ctx, "http://example.com/a.torrent", "") },
 			// B6: the server reads " 1" as the file index 1 (QString::toInt ignores the spaces)
-			"DownloadTorrentFileByPath": func() error {
-				content, err := c.DownloadTorrentFileByPath(ctx, hash, " 1")
+			"DownloadTorrentContentFileByPath": func() error {
+				content, err := c.DownloadTorrentContentFileByPath(ctx, hash, " 1")
 				if content != nil {
 					_ = content.Close()
 				}
@@ -3836,11 +4115,20 @@ func TestOffline(t *testing.T) {
 		for name, call := range map[string]func() error{
 			"StopSearch MaxInt32":          func() error { return c.StopSearch(ctx, math.MaxInt32) },
 			"RemoveTorrentTags some blank": func() error { return c.RemoveTorrentTags(ctx, []string{hash}, []string{"", "a"}) },
+			"RemoveTorrentTags blank":      func() error { return c.RemoveTorrentTags(ctx, []string{hash}, []string{"", " "}) }, // a no-op
+			"ShareLimits a minute, 0": func() error { // 0: reached at once, a valid choice
+				return c.SetTorrentShareLimits(ctx, []string{hash}, ShareLimits{SeedingTimeLimit: Duration(time.Minute), InactiveSeedingTimeLimit: Duration(0)})
+			},
+			"SetTorrentCategory subcategory":   func() error { return c.SetTorrentCategory(ctx, []string{hash}, "a/b") },
+			"SetTorrentCategory none":          func() error { return c.SetTorrentCategory(ctx, []string{hash}, "") },
+			"GetLog LastKnownID -1":            func() error { _, err := c.GetLog(ctx, &LogFilters{LastKnownID: Int(-1)}); return err },
+			"DownloadSearchResult magnet":      func() error { return c.DownloadSearchResult(ctx, "MAGNET:?xt=urn:btih:"+hash, "") },
+			"ReannounceTorrents every tracker": func() error { return c.ReannounceTorrents(ctx, []string{hash}, nil) },
 			"SetCookies ASCII": func() error {
 				return c.SetCookies(ctx, []Cookie{{Name: "a", Domain: "example.com", Path: "/", Value: "1+2/3"}})
 			},
-			"DownloadTorrentFileByPath": func() error { // not a 32 bits int: a path for the server
-				content, err := c.DownloadTorrentFileByPath(ctx, hash, "99999999999")
+			"DownloadTorrentContentFileByPath": func() error { // not a 32 bits int: a path for the server
+				content, err := c.DownloadTorrentContentFileByPath(ctx, hash, "99999999999")
 				if content != nil {
 					_ = content.Close()
 				}
@@ -3912,6 +4200,161 @@ func TestOffline(t *testing.T) {
 		defer lock.Unlock()
 		if !slices.Equal(forms, want) {
 			t.Errorf("requests:\n got %q\nwant %q", forms, want)
+		}
+	})
+
+	t.Run("list_parameters_golden", func(t *testing.T) {
+		// E9: every list a method sends, with two elements, joined with the separator the server splits it on
+		// (qBittorrent 5.3.1 sources: torrentscontroller.cpp `split(u'|')` for the hashes, the peers (:1468), the
+		// file indexes (:1044, :1541), the tracker URLs of removeTrackers (:1453) and reannounce (:1903) and the web
+		// seeds (:936, :995); `split(u',')` for the tags (:2078, :2099); `split(u'\n')` for the categories of
+		// removeCategories and the URLs of add and addTrackers; transfercontroller.cpp:183 for banPeers;
+		// searchcontroller.cpp:109, :248, :259, :270 for the plugins)
+		var (
+			lock     sync.Mutex
+			captured []url.Values
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.Header.Get(contentTypeHeader), "multipart/form-data") {
+				_ = r.ParseMultipartForm(1 << 20)
+			} else {
+				_ = r.ParseForm()
+			}
+			form := url.Values{"method": {strings.TrimPrefix(r.URL.Path, "/"+apiPrefix+"/")}}
+			for key, values := range r.Form {
+				form[key] = values
+			}
+			lock.Lock()
+			captured = append(captured, form)
+			lock.Unlock()
+			switch form.Get("method") {
+			case "torrents/files":
+				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+				_, _ = io.WriteString(w, "[]")
+			case "torrents/downloadLimit", "torrents/uploadLimit", "torrents/addPeers", "clientdata/load":
+				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+				_, _ = io.WriteString(w, "{}")
+			default:
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			}
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		const h1, h2 = "1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222"
+		hashes, joined := []string{h1, h2}, h1+"|"+h2
+		seed1, _ := url.Parse("http://s.example/1")
+		seed2, _ := url.Parse("http://s.example/2")
+		magnet1, _ := url.Parse("magnet:?xt=urn:btih:" + h1)
+		magnet2, _ := url.Parse("magnet:?xt=urn:btih:" + h2)
+		for _, tc := range []struct {
+			name   string
+			call   func() error
+			method string
+			want   url.Values // the list keys (the others not compared)
+		}{
+			{"DeleteTorrents", func() error { return c.DeleteTorrents(ctx, hashes, false) }, "torrents/delete", url.Values{"hashes": {joined}}},
+			{"StopTorrents", func() error { return c.StopTorrents(ctx, hashes) }, "torrents/stop", url.Values{"hashes": {joined}}},
+			{"StartTorrents", func() error { return c.StartTorrents(ctx, hashes) }, "torrents/start", url.Values{"hashes": {joined}}},
+			{"RecheckTorrents", func() error { return c.RecheckTorrents(ctx, hashes) }, "torrents/recheck", url.Values{"hashes": {joined}}},
+			{"ReannounceTorrents", func() error { return c.ReannounceTorrents(ctx, hashes, []string{"http://t/1", "http://t/2"}) }, "torrents/reannounce",
+				url.Values{"hashes": {joined}, "urls": {"http://t/1|http://t/2"}}},
+			{"IncreaseTorrentPriority", func() error { return c.IncreaseTorrentPriority(ctx, hashes) }, "torrents/increasePrio", url.Values{"hashes": {joined}}},
+			{"DecreaseTorrentPriority", func() error { return c.DecreaseTorrentPriority(ctx, hashes) }, "torrents/decreasePrio", url.Values{"hashes": {joined}}},
+			{"TopTorrentPriority", func() error { return c.TopTorrentPriority(ctx, hashes) }, "torrents/topPrio", url.Values{"hashes": {joined}}},
+			{"BottomTorrentPriority", func() error { return c.BottomTorrentPriority(ctx, hashes) }, "torrents/bottomPrio", url.Values{"hashes": {joined}}},
+			{"ToggleTorrentSequentialDownload", func() error { return c.ToggleTorrentSequentialDownload(ctx, hashes) }, "torrents/toggleSequentialDownload",
+				url.Values{"hashes": {joined}}},
+			{"ToggleTorrentFirstLastPiecePriority", func() error { return c.ToggleTorrentFirstLastPiecePriority(ctx, hashes) }, "torrents/toggleFirstLastPiecePrio",
+				url.Values{"hashes": {joined}}},
+			{"SetTorrentForceStart", func() error { return c.SetTorrentForceStart(ctx, hashes, true) }, "torrents/setForceStart", url.Values{"hashes": {joined}}},
+			{"SetTorrentSuperSeeding", func() error { return c.SetTorrentSuperSeeding(ctx, hashes, true) }, "torrents/setSuperSeeding", url.Values{"hashes": {joined}}},
+			{"SetTorrentAutoManagement", func() error { return c.SetTorrentAutoManagement(ctx, hashes, true) }, "torrents/setAutoManagement",
+				url.Values{"hashes": {joined}}},
+			{"AddTorrentTrackers", func() error {
+				return c.AddTorrentTrackers(ctx, hashes, [][]string{{"http://t/1", "http://t/2"}, {"http://t/3"}})
+			},
+				"torrents/addTrackers", url.Values{"hash": {joined}, "urls": {"http://t/1\nhttp://t/2\n\nhttp://t/3"}}},
+			{"RemoveTorrentTrackers", func() error { return c.RemoveTorrentTrackers(ctx, hashes, []string{"http://t/1", "http://t/2"}) }, "torrents/removeTrackers",
+				url.Values{"hash": {joined}, "urls": {"http://t/1|http://t/2"}}},
+			{"AddTorrentPeers", func() error {
+				_, err := c.AddTorrentPeers(ctx, hashes, []string{"192.0.2.1:1", "[2001:db8::1]:2"})
+				return err
+			},
+				"torrents/addPeers", url.Values{"hashes": {joined}, "peers": {"192.0.2.1:1|[2001:db8::1]:2"}}},
+			{"GetTorrentDownloadLimits", func() error { _, err := c.GetTorrentDownloadLimits(ctx, hashes); return err }, "torrents/downloadLimit",
+				url.Values{"hashes": {joined}}},
+			{"SetTorrentDownloadLimit", func() error { return c.SetTorrentDownloadLimit(ctx, hashes, SpeedFromBytes(1024)) }, "torrents/setDownloadLimit",
+				url.Values{"hashes": {joined}}},
+			{"GetTorrentUploadLimits", func() error { _, err := c.GetTorrentUploadLimits(ctx, hashes); return err }, "torrents/uploadLimit", url.Values{"hashes": {joined}}},
+			{"SetTorrentUploadLimit", func() error { return c.SetTorrentUploadLimit(ctx, hashes, SpeedFromBytes(1024)) }, "torrents/setUploadLimit",
+				url.Values{"hashes": {joined}}},
+			{"SetTorrentShareLimits", func() error { return c.SetTorrentShareLimits(ctx, hashes, ShareLimits{}) }, "torrents/setShareLimits", url.Values{"hashes": {joined}}},
+			{"SetTorrentLocation", func() error { return c.SetTorrentLocation(ctx, hashes, "/l") }, "torrents/setLocation", url.Values{"hashes": {joined}}},
+			{"SetTorrentCategory", func() error { return c.SetTorrentCategory(ctx, hashes, "c") }, "torrents/setCategory", url.Values{"hashes": {joined}}},
+			{"DeleteCategories", func() error { return c.DeleteCategories(ctx, []string{"a", "b c"}) }, "torrents/removeCategories", url.Values{"categories": {"a\nb c"}}},
+			{"CreateTags", func() error { return c.CreateTags(ctx, []string{"a", "b c"}) }, "torrents/createTags", url.Values{"tags": {"a,b c"}}},
+			{"DeleteTags", func() error { return c.DeleteTags(ctx, []string{"a", "b c"}) }, "torrents/deleteTags", url.Values{"tags": {"a,b c"}}},
+			{"AddTorrentTags", func() error { return c.AddTorrentTags(ctx, hashes, []string{"a", "b c"}) }, "torrents/addTags",
+				url.Values{"hashes": {joined}, "tags": {"a,b c"}}},
+			{"RemoveTorrentTags", func() error { return c.RemoveTorrentTags(ctx, hashes, []string{"a", "b c"}) }, "torrents/removeTags",
+				url.Values{"hashes": {joined}, "tags": {"a,b c"}}},
+			{"ClearTorrentTags", func() error { return c.ClearTorrentTags(ctx, hashes) }, "torrents/removeTags", url.Values{"hashes": {joined}, "tags": {""}}},
+			{"SetTorrentTags", func() error { return c.SetTorrentTags(ctx, hashes, []string{"a", "b c"}) }, "torrents/setTags",
+				url.Values{"hashes": {joined}, "tags": {"a,b c"}}},
+			{"GetTorrentContents", func() error { _, err := c.GetTorrentContents(ctx, h1, []int{0, 3}); return err }, "torrents/files", url.Values{"indexes": {"0|3"}}},
+			{"SetTorrentFilePriority", func() error { return c.SetTorrentFilePriority(ctx, h1, []int{0, 3}, FilePriorityHigh) }, "torrents/filePrio",
+				url.Values{"id": {"0|3"}}},
+			{"SetTorrentComment", func() error { return c.SetTorrentComment(ctx, hashes, "x") }, "torrents/setComment", url.Values{"hashes": {joined}}},
+			{"AddTorrentWebSeeds", func() error { return c.AddTorrentWebSeeds(ctx, h1, []*url.URL{seed1, seed2}) }, "torrents/addWebSeeds",
+				url.Values{"urls": {"http://s.example/1|http://s.example/2"}}},
+			{"RemoveTorrentWebSeeds", func() error { return c.RemoveTorrentWebSeeds(ctx, h1, []*url.URL{seed1, seed2}) }, "torrents/removeWebSeeds",
+				url.Values{"urls": {"http://s.example/1|http://s.example/2"}}},
+			{"SetTorrentSavePath", func() error { return c.SetTorrentSavePath(ctx, hashes, "/s") }, "torrents/setSavePath", url.Values{"id": {joined}}},
+			{"SetTorrentDownloadPath", func() error { return c.SetTorrentDownloadPath(ctx, hashes, "/d") }, "torrents/setDownloadPath", url.Values{"id": {joined}}},
+			{"AddNewTorrents", func() error { _, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnet1, magnet2}, nil); return err }, "torrents/add",
+				url.Values{"urls": {magnet1.String() + "\n" + magnet2.String()}}},
+			{"BanPeers", func() error { return c.BanPeers(ctx, []string{"192.0.2.1:1", "192.0.2.2:2"}) }, "transfer/banPeers",
+				url.Values{"peers": {"192.0.2.1:1|192.0.2.2:2"}}},
+			{"InstallSearchPlugins", func() error { return c.InstallSearchPlugins(ctx, []string{"http://p.example/a.py", "/p/b.py"}) }, "search/installPlugin",
+				url.Values{"sources": {"http://p.example/a.py|/p/b.py"}}},
+			{"UninstallSearchPlugins", func() error { return c.UninstallSearchPlugins(ctx, []string{"a", "b"}) }, "search/uninstallPlugin", url.Values{"names": {"a|b"}}},
+			{"SetSearchPluginsEnabled", func() error { return c.SetSearchPluginsEnabled(ctx, []string{"a", "b"}, true) }, "search/enablePlugin", url.Values{"names": {"a|b"}}},
+			{"LoadClientData", func() error { _, err := c.LoadClientData(ctx, []string{"a", "b"}); return err }, "clientdata/load", url.Values{"keys": {`["a","b"]`}}},
+		} {
+			lock.Lock()
+			captured = nil
+			lock.Unlock()
+			if err := tc.call(); err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+				continue
+			}
+			lock.Lock()
+			requests := captured
+			lock.Unlock()
+			if len(requests) != 1 || requests[0].Get("method") != tc.method {
+				t.Errorf("%s: requests %v, want one %s", tc.name, requests, tc.method)
+				continue
+			}
+			for key, want := range tc.want {
+				if got := requests[0][key]; !slices.Equal(got, want) {
+					t.Errorf("%s: %s = %q, want %q", tc.name, key, got, want)
+				}
+			}
+		}
+		// StartSearch: the plugins of a search
+		lock.Lock()
+		captured = nil
+		lock.Unlock()
+		_, _ = c.StartSearch(ctx, "p", []string{"a", "b"}, SearchCategoryAll) // the answer is no job: only the form counts
+		lock.Lock()
+		defer lock.Unlock()
+		if len(captured) != 1 || captured[0].Get("plugins") != "a|b" {
+			t.Errorf("StartSearch: requests %v, want plugins a|b", captured)
 		}
 	})
 
@@ -4028,13 +4471,16 @@ func TestOffline(t *testing.T) {
 
 	t.Run("login_without_session_cookie", func(t *testing.T) {
 		// the server accepts the login of a valid session without checking the credentials (every v5
-		// version): the client sends its logins without the session cookie
+		// version): the client sends its logins without the session cookie. A successful Login ends the session
+		// it replaced (auth/logout with the old cookie only), and a rejection (401) is confirmed by a request
+		// without session (the 403 of a missing session)
 		var (
 			lock         sync.Mutex
 			password     = "old-pa55"
 			sessions     = map[string]bool{}
+			opened       int
 			loginCookies []string
-			seenCookies  []string
+			seenCookies  []string // other requests: "<scope/action> <Cookie header>"
 		)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			lock.Lock()
@@ -4048,7 +4494,8 @@ func TestOffline(t *testing.T) {
 				case validSession:
 					_, _ = io.WriteString(w, "Ok.")
 				case r.PostFormValue("password") == password:
-					sid := fmt.Sprintf("sid%d", len(sessions)+1)
+					opened++
+					sid := fmt.Sprintf("sid%d", opened)
 					sessions[sid] = true
 					http.SetCookie(w, &http.Cookie{Name: "SID", Value: sid, Path: "/"})
 					_, _ = io.WriteString(w, "Ok.")
@@ -4057,10 +4504,15 @@ func TestOffline(t *testing.T) {
 				}
 				return
 			}
-			seenCookies = append(seenCookies, r.Header.Get("Cookie"))
+			seenCookies = append(seenCookies, strings.TrimPrefix(r.URL.Path, "/api/v2/")+" "+r.Header.Get("Cookie"))
 			if !validSession {
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = io.WriteString(w, "Forbidden")
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/auth/logout") {
+				delete(sessions, cookie.Value)
+				http.SetCookie(w, &http.Cookie{Name: "SID", Path: "/", MaxAge: -1}) // as the server: the cookie expires
 				return
 			}
 			_, _ = io.WriteString(w, "v5.3.1")
@@ -4088,7 +4540,8 @@ func TestOffline(t *testing.T) {
 		if _, err = c.GetApplicationVersion(ctx); err != nil {
 			t.Errorf("request on the still valid session: %v", err)
 		}
-		// the password is back: the new session replaces the old one in the jar
+		// the password is back: the new session replaces the old one in the jar, the old one is ended on the server
+		// (the answer of its logout, expiring the session cookie, is not stored: the jar keeps the new session)
 		lock.Lock()
 		password = "old-pa55"
 		lock.Unlock()
@@ -4100,8 +4553,12 @@ func TestOffline(t *testing.T) {
 		}
 		lock.Lock()
 		defer lock.Unlock()
-		if !slices.Equal(loginCookies, []string{"", "", ""}) || !slices.Equal(seenCookies, []string{"SID=sid1", "SID=sid1", "SID=sid2"}) {
-			t.Errorf("cookies sent: logins %q, other requests %q", loginCookies, seenCookies)
+		wantSeen := []string{"app/version SID=sid1", "app/webapiVersion ", "app/version SID=sid1", "auth/logout SID=sid1", "app/version SID=sid2"}
+		if !slices.Equal(loginCookies, []string{"", "", ""}) || !slices.Equal(seenCookies, wantSeen) {
+			t.Errorf("cookies sent: logins %q, other requests %q, want %q", loginCookies, seenCookies, wantSeen)
+		}
+		if !maps.Equal(sessions, map[string]bool{"sid2": true}) {
+			t.Errorf("sessions left on the server: %v, want only the one of the last Login", sessions)
 		}
 		if c.loginClient.Jar != nil || c.client.Jar == nil || c.loginClient.Transport != c.client.Transport {
 			t.Error("the login client must be the client without its jar")
@@ -4109,23 +4566,32 @@ func TestOffline(t *testing.T) {
 	})
 
 	t.Run("login_keeps_other_cookies", func(t *testing.T) {
-		// A4: a reverse proxy requiring its own access cookie (set by the caller in the jar) on every request, in
-		// front of a server naming its session cookie otherwise than "SID" (the WebAPI\SessionCookieName setting
-		// of qBittorrent ≤ 5.1): the logins carry the jar cookies but the session ones
+		// A4: a reverse proxy requiring its own access cookie (set by the caller in the jar) on every request, and
+		// setting it again in every answer, the login answers included (E2), in front of a server naming its
+		// session cookie otherwise than "SID" (the WebAPI\SessionCookieName setting of qBittorrent ≤ 5.1): the
+		// logins carry the jar cookies but the session ones. Every value is shaped like a session ID (32 base64
+		// characters): only a cookie a successful login created (not held before) is learnt as a session cookie
+		sessionID := func(seed string) string {
+			return base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%24s", seed)))
+		}
+		proxyAccess := sessionID("proxy-access")
 		var (
 			lock         sync.Mutex
 			sessions     = map[string]bool{}
+			opened       int
+			ended        []string
 			loginCookies []string
 		)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			lock.Lock()
 			defer lock.Unlock()
-			if access, err := r.Cookie("proxy_access"); err != nil || access.Value != "granted" {
+			if access, err := r.Cookie("proxy_access"); err != nil || access.Value != proxyAccess {
 				w.Header().Set(contentTypeHeader, "text/html")
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = io.WriteString(w, "<html><body>Sign in to the proxy</body></html>")
 				return
 			}
+			http.SetCookie(w, &http.Cookie{Name: "proxy_access", Value: proxyAccess, Path: "/"}) // refreshed
 			cookie, cookieErr := r.Cookie("MYSID")
 			validSession := cookieErr == nil && sessions[cookie.Value]
 			if strings.HasSuffix(r.URL.Path, "/auth/login") {
@@ -4136,7 +4602,8 @@ func TestOffline(t *testing.T) {
 				slices.Sort(names)
 				loginCookies = append(loginCookies, strings.Join(names, ","))
 				if !validSession { // a valid session is accepted without checking the credentials
-					sid := fmt.Sprintf("sid%d", len(sessions)+1)
+					opened++
+					sid := sessionID(fmt.Sprintf("sid%d", opened))
 					sessions[sid] = true
 					http.SetCookie(w, &http.Cookie{Name: "MYSID", Value: sid, Path: "/"})
 				}
@@ -4148,6 +4615,11 @@ func TestOffline(t *testing.T) {
 				writeServerError(w, http.StatusForbidden, "")
 				return
 			}
+			if strings.HasSuffix(r.URL.Path, "/auth/logout") {
+				delete(sessions, cookie.Value)
+				ended = append(ended, cookie.Value)
+				return
+			}
 			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
 			_, _ = io.WriteString(w, "v5.1.2")
 		}))
@@ -4155,7 +4627,7 @@ func TestOffline(t *testing.T) {
 		endpoint, _ := url.Parse(server.URL)
 		jar, _ := cookiejar.New(nil)
 		jar.SetCookies(endpoint, []*http.Cookie{
-			{Name: "proxy_access", Value: "granted", Path: "/"},
+			{Name: "proxy_access", Value: proxyAccess, Path: "/"},
 			{Name: "SID", Value: "stale", Path: "/"},          // default session cookie names, left out of the logins
 			{Name: "QBT_SID_8080", Value: "stale", Path: "/"}, // (qBittorrent ≤ 5.1, ≥ 5.2)
 		})
@@ -4167,19 +4639,22 @@ func TestOffline(t *testing.T) {
 		if _, err = c.GetApplicationVersion(ctx); err != nil { // automatic login
 			t.Fatalf("GetApplicationVersion through the proxy: %v", err)
 		}
-		if err = c.Login(ctx); err != nil { // MYSID was created by the first login: a session cookie
-			t.Fatalf("Login through the proxy: %v", err)
-		}
-		if _, err = c.GetApplicationVersion(ctx); err != nil {
-			t.Fatalf("GetApplicationVersion: %v", err)
+		for range 2 { // MYSID was created by the first login: a session cookie; proxy_access was held: it is not
+			if err = c.Login(ctx); err != nil {
+				t.Fatalf("Login through the proxy: %v", err)
+			}
+			if _, err = c.GetApplicationVersion(ctx); err != nil {
+				t.Fatalf("GetApplicationVersion: %v", err)
+			}
 		}
 		lock.Lock()
 		defer lock.Unlock()
-		if want := []string{"proxy_access", "proxy_access"}; !slices.Equal(loginCookies, want) {
+		if want := []string{"proxy_access", "proxy_access", "proxy_access"}; !slices.Equal(loginCookies, want) {
 			t.Errorf("cookies of the logins: %q, want %q", loginCookies, want)
 		}
-		if len(sessions) != 2 {
-			t.Errorf("%d sessions opened, want 2 (the second Login checked the credentials)", len(sessions))
+		// each Login checked the credentials (a new session), and ended the session it replaced
+		if wantEnded := []string{sessionID("sid1"), sessionID("sid2")}; opened != 3 || len(sessions) != 1 || !slices.Equal(ended, wantEnded) {
+			t.Errorf("%d sessions opened (want 3), %d left (want 1), ended %q (want %q)", opened, len(sessions), ended, wantEnded)
 		}
 	})
 
@@ -4245,6 +4720,285 @@ func TestOffline(t *testing.T) {
 		defer lock.Unlock()
 		if logins != 1 {
 			t.Errorf("%d logins reached the server, want 1", logins)
+		}
+	})
+
+	t.Run("credentials_rejection_confirmed", func(t *testing.T) {
+		// A2: a text/plain 401 to credentials is only a rejection once a request without credentials nor session
+		// cookie gets the 403 of a missing session. qBittorrent answers the same 401 to a request failing its Host
+		// header validation or its CSRF protection, and a reverse proxy written in Go (http.Error) a text/plain
+		// 401 too: the client then keeps logging in (no rejection recorded)
+		var (
+			lock   sync.Mutex
+			mode   string // "hostcheck", "goproxy", "reject" (qBittorrent ≥ 5.2 refusing the credentials) or "" (accept)
+			logins int
+			probes []string // the confirmation requests: "<path> <Cookie> <Authorization>"
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			isLogin := strings.HasSuffix(r.URL.Path, "/auth/login")
+			if isLogin {
+				logins++
+			} else if strings.HasSuffix(r.URL.Path, "/app/webapiVersion") {
+				probes = append(probes, r.URL.Path+" "+r.Header.Get("Cookie")+" "+r.Header.Get(authorizationHeader))
+			}
+			switch mode {
+			case "hostcheck": // every request, before the session and the credentials are looked at
+				writeServerError(w, http.StatusUnauthorized, "")
+			case "goproxy": // the proxy refuses every request without its cookie
+				if access, err := r.Cookie("proxy_access"); err != nil || access.Value != "granted" {
+					http.Error(w, "Unauthorized", http.StatusUnauthorized)
+					return
+				}
+				fallthrough
+			default:
+				_, password, basic := r.BasicAuth()
+				switch {
+				case isLogin && r.PostFormValue("password") != "pa55", basic && password != "pa55":
+					writeServerError(w, http.StatusUnauthorized, "") // the credentials refused
+				case isLogin:
+					http.SetCookie(w, &http.Cookie{Name: "SID", Value: "s", Path: "/"})
+					w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+					_, _ = io.WriteString(w, "Ok.")
+				case basic:
+					w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+					_, _ = io.WriteString(w, "v5.3.1")
+				default:
+					if _, err := r.Cookie("SID"); err != nil {
+						writeServerError(w, http.StatusForbidden, "") // the 403 of a missing session
+						return
+					}
+					w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+					_, _ = io.WriteString(w, "v5.3.1")
+				}
+			}
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		ctx := context.Background()
+		set := func(newMode string) (loginsBefore int) {
+			lock.Lock()
+			defer lock.Unlock()
+			mode, probes = newMode, nil
+			return logins
+		}
+		loginsSince := func(before int) int {
+			lock.Lock()
+			defer lock.Unlock()
+			return logins - before
+		}
+		for _, current := range []string{"hostcheck", "goproxy"} {
+			before := set(current)
+			jar, _ := cookiejar.New(nil)
+			password, err := New(endpoint, PasswordAuth("admin", "pa55"), WithHTTPClient(&http.Client{Jar: jar}))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			basic, err := New(endpoint, BasicAuth("admin", "pa55"), WithHTTPClient(&http.Client{Jar: jar}))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			for name, call := range map[string]func() error{
+				"Login":             func() error { return password.Login(ctx) },
+				"basic credentials": func() error { _, err := basic.GetApplicationVersion(ctx); return err },
+			} {
+				if err := call(); errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+					t.Errorf("%s: %s: %v, want a plain 401 HTTPError", current, name, err)
+				}
+			}
+			lock.Lock()
+			if len(probes) != 2 {
+				t.Errorf("%s: %d confirmation requests, want 2 (Login, basic credentials)", current, len(probes))
+			}
+			lock.Unlock()
+			// no rejection was recorded: once the cause of the 401 is gone (the Host header validation fixed, the
+			// cookie of the proxy in the jar), the automatic login goes through
+			if current == "goproxy" {
+				jar.SetCookies(endpoint, []*http.Cookie{{Name: "proxy_access", Value: "granted", Path: "/"}})
+			} else {
+				set("")
+			}
+			if _, err = password.GetApplicationVersion(ctx); err != nil || password.loginRejection != nil {
+				t.Errorf("%s: request once the 401 is gone: %v (rejection %v)", current, err, password.loginRejection)
+			}
+			if sent := loginsSince(before); sent != 2 {
+				t.Errorf("%s: %d logins, want 2 (Login, then the automatic login)", current, sent)
+			}
+		}
+		// the server refused the credentials: the request without them gets the 403 of a missing session
+		before := set("reject")
+		password, err := New(endpoint, PasswordAuth("admin", "wrong"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		basic, err := New(endpoint, BasicAuth("admin", "wrong"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for _, step := range []struct { // in order: the explicit Login first, its rejection stops the automatic login
+			name string
+			call func() error
+		}{
+			{"Login", func() error { return password.Login(ctx) }},
+			{"automatic login", func() error { _, err := password.GetApplicationVersion(ctx); return err }},
+			{"basic credentials", func() error { _, err := basic.GetApplicationVersion(ctx); return err }},
+		} {
+			if err := step.call(); !errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+				t.Errorf("reject: %s: %v, want ErrCredentialsRejected wrapping the 401 HTTPError", step.name, err)
+			}
+		}
+		if sent := loginsSince(before); sent != 1 || password.loginRejection == nil {
+			t.Errorf("reject: %d logins (want 1: the rejection stops the automatic logins), rejection %v", sent, password.loginRejection)
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		// the confirmation requests: app/webapiVersion, without credentials nor session cookie (Login, basic)
+		if want := []string{"/api/v2/app/webapiVersion  ", "/api/v2/app/webapiVersion  "}; !slices.Equal(probes, want) {
+			t.Errorf("confirmation requests %q, want %q", probes, want)
+		}
+	})
+
+	t.Run("session_cookie_learning", func(t *testing.T) {
+		// A5: only a cookie a successful login created, its value shaped like a session ID, is learnt as a session
+		// cookie (left out of the later logins): not a cookie a proxy sets on any answer (a sticky SERVERID), nor one
+		// it sets on the answer of a refused login
+		antiBot := base64.StdEncoding.EncodeToString([]byte("proxy anti-bot cookie 01")) // shaped like a session ID
+		var (
+			lock         sync.Mutex
+			password     = "wrong"
+			loginCookies []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "SERVERID", Value: "backend1", Path: "/"}) // sticky load balancing
+			if !strings.HasSuffix(r.URL.Path, "/auth/login") {
+				writeServerError(w, http.StatusForbidden, "")
+				return
+			}
+			var names []string
+			for _, sent := range r.Cookies() {
+				names = append(names, sent.Name)
+			}
+			slices.Sort(names)
+			loginCookies = append(loginCookies, strings.Join(names, ","))
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			if r.PostFormValue("password") != password {
+				http.SetCookie(w, &http.Cookie{Name: "anti_bot", Value: antiBot, Path: "/"})
+				_, _ = io.WriteString(w, "Fails.") // qBittorrent ≤ 5.1
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "MYSID", Value: base64.StdEncoding.EncodeToString(make([]byte, 24)), Path: "/"})
+			_, _ = io.WriteString(w, "Ok.")
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		if err = c.Login(ctx); !errors.Is(err, ErrCredentialsRejected) {
+			t.Fatalf("refused Login: %v", err)
+		}
+		lock.Lock()
+		password = "pa55"
+		lock.Unlock()
+		for range 2 {
+			if err = c.Login(ctx); err != nil {
+				t.Fatalf("Login: %v", err)
+			}
+		}
+		// a client whose first request is a successful login: the sticky cookie set on its answer is no session ID
+		first, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for range 2 {
+			if err = first.Login(ctx); err != nil {
+				t.Fatalf("Login: %v", err)
+			}
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if want := []string{"", "SERVERID,anti_bot", "SERVERID,anti_bot", "", "SERVERID"}; !slices.Equal(loginCookies, want) {
+			t.Errorf("cookies of the logins: %q, want %q (only MYSID left out)", loginCookies, want)
+		}
+		for _, client := range []*Client{c, first} {
+			if !client.isSessionCookie("MYSID") || client.isSessionCookie("SERVERID") || client.isSessionCookie("anti_bot") {
+				t.Errorf("session cookies learnt: %v", client.sessionCookieNames)
+			}
+		}
+	})
+
+	t.Run("relogin_releases_connections", func(t *testing.T) {
+		// E1: the 403 answered to a request on an expired session (here a 10 KiB error page of a reverse proxy, more
+		// than the 4 KiB kept as message) is read and closed before the automatic login: its connection goes back
+		// to the pool, each expiry does not leak a connection (nor its goroutines)
+		var (
+			lock     sync.Mutex
+			sessions = map[string]bool{}
+			logins   int
+			open     atomic.Int64
+		)
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			if strings.HasSuffix(r.URL.Path, "/auth/login") {
+				logins++
+				sid := fmt.Sprintf("sid%d", logins)
+				sessions[sid] = true
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: sid, Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+				return
+			}
+			if cookie, err := r.Cookie("SID"); err != nil || !sessions[cookie.Value] {
+				w.Header().Set(contentTypeHeader, "text/html") // not text/plain: taken for a missing session
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, strings.Repeat("<p>forbidden</p>", 640))
+				return
+			}
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			_, _ = io.WriteString(w, "v5.3.1")
+		}))
+		server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				open.Add(1)
+			case http.StateClosed, http.StateHijacked:
+				open.Add(-1)
+			}
+		}
+		server.Start()
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		const expiries = 20
+		for range expiries {
+			if _, err = c.GetApplicationVersion(ctx); err != nil {
+				t.Fatalf("GetApplicationVersion: %v", err)
+			}
+			lock.Lock()
+			clear(sessions) // the session expires: the next request gets the 403 page
+			lock.Unlock()
+		}
+		// the connections left open are the idle ones of the pool (how many depends on the timing: a connection goes
+		// back to the pool asynchronously): once they are closed, none is left, a leaked 403 body keeps its own busy
+		c.client.CloseIdleConnections() // the transport the requests and the logins share
+		for deadline := time.Now().Add(5 * time.Second); open.Load() > 0 && time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond) // the server sees the closed connections
+		}
+		lock.Lock()
+		sent := logins
+		lock.Unlock()
+		if connections := open.Load(); sent != expiries || connections != 0 {
+			t.Errorf("%d logins for %d expiries, %d connections still open once the idle ones are closed (the 403 answers are leaked)", sent, expiries, connections)
 		}
 	})
 
@@ -4338,6 +5092,12 @@ func TestOffline(t *testing.T) {
 		}
 		close(release)
 		holding.Wait()
+		// a context ended before any wait: the login is not sent (no login of another goroutine to wait for)
+		cancelled, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+		if err = password.Login(cancelled); !errors.Is(err, context.Canceled) || err.Error() != "login not sent: context canceled" {
+			t.Errorf("Login with a cancelled context: %v", err)
+		}
 		// the locks still work, and a context error recorded no rejection
 		if _, err = password.GetApplicationVersion(context.Background()); err != nil || password.loginRejection != nil {
 			t.Errorf("request after the waits: %v (rejection %v)", err, password.loginRejection)
@@ -4415,6 +5175,15 @@ func TestOffline(t *testing.T) {
 			v1Base32 = "3WBFL3G4PSSV7MF37AJSHWDQMLNR63I4"
 			v2Hash   = "90d4589ab160e37d52db799333641bb4d7dfd9903bed53e16b15740d3ec16ff3"
 		)
+		// B N2: libtorrent reads "magnet:?" in lower case only (url.Parse writes the scheme so, not a hand-built URL)
+		if hashes, err := MagnetURIInfoHashes(&url.URL{Scheme: "MAGNET", RawQuery: "xt=urn:btih:" + v1Hash}); err == nil {
+			t.Errorf("MagnetURIInfoHashes of an upper case scheme = %+v, libtorrent refuses it", hashes)
+		}
+		if parsed, _ := url.Parse("MAGNET:?xt=urn:btih:" + v1Hash); parsed == nil {
+			t.Error("url.Parse failed")
+		} else if hashes, err := MagnetURIInfoHashes(parsed); err != nil || hashes.V1 != v1Hash {
+			t.Errorf("MagnetURIInfoHashes of a parsed upper case scheme: %+v, %v", hashes, err)
+		}
 		for hash, want := range map[string]string{
 			v1Hash:                    "magnet:?xt=urn:btih:" + v1Hash,
 			strings.ToUpper(v1Hash):   "magnet:?xt=urn:btih:" + strings.ToUpper(v1Hash),

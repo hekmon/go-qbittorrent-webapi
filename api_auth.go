@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 )
 
 /*
@@ -26,9 +27,13 @@ var ErrNoLoginSession = errors.New("the authentication mode of the client has no
 // qBittorrent v5 version: a login refused by the server (Login, or the automatic login of PasswordAuth: a 401
 // HTTPError on qBittorrent ≥ 5.2, the "Fails." answer of qBittorrent ≤ 5.1), every request needing an
 // automatic login once the credentials were rejected (see PasswordAuth), and the 401 answered to the Basic
-// credentials of BasicAuth. Only a 401 of qBittorrent (text/plain) is a rejection: the 401 of a reverse proxy
-// is a plain HTTPError. Match it with errors.Is; when the server answered a 401, errors.As also finds the
-// HTTPError.
+// credentials of BasicAuth. A 401 is only a rejection once confirmed: qBittorrent answers the same text/plain
+// 401 to a request failing its Host header validation or its CSRF protection (every version), and so do some
+// reverse proxies requiring their own authentication. The client then sends a request without credentials nor
+// session cookie (app/webapiVersion, which never counts towards the server ban), and only the 403 of a missing
+// session confirms that the server checked the credentials and refused them; any other answer leaves a plain
+// 401 HTTPError (and so does the 401 page of a reverse proxy, which is not text/plain). Match it with errors.Is;
+// when the server answered a 401, errors.As also finds the HTTPError.
 var ErrCredentialsRejected = errors.New("the server rejected the credentials")
 
 // Login opens a cookie session on the server with the credentials of the client (auth/login). It checks the
@@ -36,7 +41,10 @@ var ErrCredentialsRejected = errors.New("the server rejected the credentials")
 // session without checking them), so it fails with ErrCredentialsRejected as soon as the server no longer
 // accepts the credentials, e.g. after a change of the WebUI password. A server bypassing authentication for
 // the client (see NoAuth) checks nothing: it accepts any credentials and opens a session. A successful Login
-// replaces the session of the client (the previous one expires on the server after the WebUI session timeout).
+// replaces the session of the client and ends the replaced one on the server (a best-effort auth/logout carrying
+// its cookie, whose outcome is ignored): the server would keep it until the WebUI session timeout, and
+// qBittorrent ≥ 5.3 keeps 15 sessions at most (WebUI\SessionsCountLimit), dropping the least recently used one,
+// e.g. the session of a browser tab or of another program, when a login opens one more.
 //   - PasswordAuth: you do not need to call it, the client logs in automatically on the first request and when
 //     the session expires. Login always sends a request, even after a rejected login: once the server rejected
 //     the credentials (here or in an automatic login), the automatic logins fail without any request until a
@@ -55,11 +63,11 @@ func (c *Client) Login(ctx context.Context) (err error) {
 		return
 	}
 	if err = c.loginLock.acquire(ctx); err != nil {
-		err = fmt.Errorf("waiting for the login in progress failed: %w", err)
+		err = fmt.Errorf("login not sent: %w", err)
 		return
 	}
 	defer c.loginLock.release()
-	return c.loginLocked(ctx)
+	return c.loginLocked(ctx, true)
 }
 
 // renewLogin logs in again after a 403, unless a login succeeded since the request was sent (logins is
@@ -67,10 +75,11 @@ func (c *Client) Login(ctx context.Context) (err error) {
 // Once the server rejected the credentials, it returns that rejection without any request (the credentials
 // never change, retrying them would only bring the server ban of the client IP closer): the goroutines that
 // waited for the rejected attempt get its outcome, and so do the later requests until Login succeeds. The
-// wait for the login of another goroutine ends with ctx.
+// wait for the login of another goroutine ends with ctx. The session the login replaces is dead (the 403 of a
+// missing session): it is not ended.
 func (c *Client) renewLogin(ctx context.Context, logins uint64) (err error) {
 	if err = c.loginLock.acquire(ctx); err != nil {
-		err = fmt.Errorf("waiting for the login in progress failed: %w", err)
+		err = fmt.Errorf("login not sent: %w", err)
 		return
 	}
 	defer c.loginLock.release()
@@ -81,7 +90,7 @@ func (c *Client) renewLogin(ctx context.Context, logins uint64) (err error) {
 		err = fmt.Errorf("credentials rejected by an earlier login, not retried (call Login to retry): %w", c.loginRejection)
 		return
 	}
-	return c.loginLocked(ctx)
+	return c.loginLocked(ctx, false)
 }
 
 // loginsDone returns the number of successful logins so far.
@@ -90,15 +99,16 @@ func (c *Client) loginsDone() uint64 {
 }
 
 // loginLocked performs the login, loginLock must be held. It records a rejection of the credentials
-// (ErrCredentialsRejected: a text/plain 401, or the "Fails." answer of qBittorrent ≤ 5.1) in loginRejection
-// and clears it on success; the other errors (network, context, unexpected answers, the 401 of a reverse
-// proxy) are not recorded. A login is never redirected (redirectPolicy): the answer always comes from the URL
-// the credentials were sent to, and it is sent without the session cookies (requestSend).
+// (ErrCredentialsRejected: a confirmed text/plain 401, or the "Fails." answer of qBittorrent ≤ 5.1) in
+// loginRejection and clears it on success; the other errors (network, context, unexpected answers, an unconfirmed
+// 401) are not recorded. A login is never redirected (redirectPolicy): the answer always comes from the URL the
+// credentials were sent to, and it is sent without the session cookies (requestSend). Once it succeeded, the
+// client takes over the session it opened (adoptLoginSession), ending the session it replaced when endReplaced.
 //
 // The request carries no Origin (nor Referer) header: the CSRF protection of every v5 server accepts a request
 // with neither, while an Origin must match the Host header the server receives, which a reverse proxy may
 // rewrite (e.g. nginx proxy_set_header Host $proxy_host): the server would answer 401 to valid credentials.
-func (c *Client) loginLocked(ctx context.Context) (err error) {
+func (c *Client) loginLocked(ctx context.Context, endReplaced bool) (err error) {
 	// Build request
 	req, err := c.requestBuild(ctx, "POST", authenticationAPIName, "login", map[string]string{
 		"username": c.auth.user,
@@ -108,10 +118,10 @@ func (c *Client) loginLocked(ctx context.Context) (err error) {
 		err = fmt.Errorf("building request failed: %w", err)
 		return
 	}
-	// execute auth request (a 401 is ErrCredentialsRejected, see requestAttempt)
+	// execute auth request (a confirmed 401 is ErrCredentialsRejected, see requestAttempt): its error names the
+	// API method, it is returned as is (the automatic login wraps it in the error of the request needing it)
 	var output string
 	if err = c.requestExecute(req, &output, false); err != nil {
-		err = fmt.Errorf("executing request failed: %w", err)
 		if errors.Is(err, ErrCredentialsRejected) {
 			c.loginRejection = err
 		}
@@ -120,16 +130,56 @@ func (c *Client) loginLocked(ctx context.Context) (err error) {
 	switch output {
 	case "", expectedSuccessResponse:
 	case loginFailureResponse:
-		err = fmt.Errorf("%w (the server answered %q)", ErrCredentialsRejected, output)
+		err = fmt.Errorf("%s: %w (the server answered %q)", apiMethod(req.URL), ErrCredentialsRejected, output)
 		c.loginRejection = err
 		return
 	default:
-		err = fmt.Errorf("unexpected server response: %s", output)
+		err = fmt.Errorf("%s: unexpected server response %q", apiMethod(req.URL), output)
 		return
 	}
 	c.loginRejection = nil
 	c.loginCount.Add(1)
+	c.adoptLoginSession(ctx, endReplaced)
 	return
+}
+
+// adoptLoginSession takes over the session a successful login opened (loginLock held), from the cookies of the
+// login (lastLogin). It learns the name of its cookie when the server names it otherwise than isSessionCookie
+// expects (the WebAPI\SessionCookieName setting of qBittorrent ≤ 5.1): a cookie the login created (the jar did not
+// hold it), its value shaped like a session ID (isSessionID), so that a cookie a reverse proxy sets on an answer
+// never becomes a session cookie (left out of the requests sent without session). When endReplaced, it ends the
+// session the login replaced (a session cookie of the jar the login set to another value): the server keeps a
+// session until the WebUI session timeout, and qBittorrent ≥ 5.3 drops the least recently used one beyond 15.
+func (c *Client) adoptLoginSession(ctx context.Context, endReplaced bool) {
+	login := c.lastLogin
+	c.lastLogin = loginCookies{}
+	for _, cookie := range login.set {
+		oldValue, held := login.held[cookie.Name]
+		if !held && isSessionID(cookie.Value) && !c.isSessionCookie(cookie.Name) {
+			c.sessionCookieLock.Lock()
+			c.sessionCookieNames[cookie.Name] = true
+			c.sessionCookieLock.Unlock()
+		}
+		if endReplaced && held && oldValue != cookie.Value && c.isSessionCookie(cookie.Name) {
+			c.endSession(ctx, cookie.Name, oldValue)
+		}
+	}
+}
+
+// endSession sends a best-effort auth/logout of the session whose cookie is name=value, a session the client no
+// longer uses (its outcome is ignored, ctx bounds it). It goes through the client of the logins, without
+// credentials, with that cookie and the other cookies of the jar but the session ones: never redirected, and the
+// cookies of its answer (the server expires the session cookie) are not stored, the jar holding the new session.
+func (c *Client) endSession(ctx context.Context, name, value string) {
+	req, err := c.requestBuild(ctx, "POST", authenticationAPIName, "logout", nil, nil)
+	if err != nil {
+		return
+	}
+	c.addJarCookies(req)
+	req.AddCookie(&http.Cookie{Name: name, Value: value})
+	if response, err := c.loginClient.Do(req); err == nil {
+		drainAndClose(response.Body)
+	}
 }
 
 // Logout ends the cookie session of the client on the server (auth/logout).
@@ -138,7 +188,9 @@ func (c *Client) loginLocked(ctx context.Context) (err error) {
 //   - APIKeyAuth: returns ErrNoLoginSession (an API key session has no end: delete or rotate the key instead).
 //
 // Logout without a session succeeds (nothing to end: a client that sent no request yet, an expired session, a
-// second Logout): the server answers it with the 403 of a missing session, which Logout does not return.
+// second Logout): the server answers it with the 403 of a missing session, which Logout does not return (nor a
+// 403 whose body is not text/plain, the error page of a reverse proxy hiding it, taken for a missing session as
+// by PasswordAuth).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#logout
 func (c *Client) Logout(ctx context.Context) (err error) {
 	if c.auth.mode == authModeAPIKey {
@@ -153,8 +205,7 @@ func (c *Client) Logout(ctx context.Context) (err error) {
 	}
 	// execute deauth request (without automatic login: no session is no session to end)
 	if err = c.requestExecute(req, nil, false); err != nil {
-		var httpErr HTTPError
-		if errors.As(err, &httpErr) && httpErr.isMissingSession() {
+		if errors.As(err, new(missingSessionError)) {
 			err = nil
 			return
 		}

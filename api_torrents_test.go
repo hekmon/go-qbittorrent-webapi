@@ -1356,19 +1356,15 @@ func TestTorrentsDomain(t *testing.T) {
 			}
 		}
 
-		// add peers (the torrent is stopped: the server refuses to connect, which shows up as failed)
+		// add peers: two valid peers, each one counted added (libtorrent took it, a stopped torrent connects once
+		// started) or failed (libtorrent refused it); a 400 (no valid peer) would be a bug
 		peersResults, err := c.AddTorrentPeers(ctx, []string{testHash}, []string{"127.0.0.1:12345", "127.0.0.2:12346"})
 		if err != nil {
-			if isHTTPStatus(err, http.StatusBadRequest) {
-				t.Logf("fake peers rejected by server, skipping: %v", err)
-			} else {
-				t.Fatalf("AddTorrentPeers: %v", err)
-			}
+			t.Fatalf("AddTorrentPeers: %v", err)
+		}
+		if result, found := peersResults[testHash]; !found || len(peersResults) != 1 || result.Added+result.Failed != 2 {
+			t.Fatalf("AddTorrentPeers: unexpected results %+v", peersResults)
 		} else {
-			result, found := peersResults[testHash]
-			if !found || len(peersResults) != 1 || result.Added+result.Failed != 2 {
-				t.Fatalf("AddTorrentPeers: unexpected results %+v", peersResults)
-			}
 			t.Logf("AddTorrentPeers results: %+v", result)
 		}
 
@@ -1650,13 +1646,18 @@ func TestTorrentsDomain(t *testing.T) {
 			t.Fatalf("torrent without its tags: %+v", ti)
 		}
 		// an empty list would remove every tag (the server reads it so): refused
-		for _, none := range [][]string{nil, {}, {""}, {" ", ""}} {
+		for _, none := range [][]string{nil, {}, {""}, {"", ""}} {
 			if err := c.RemoveTorrentTags(ctx, []string{hash}, none); err == nil {
 				t.Errorf("RemoveTorrentTags(%q): expected an error", none)
 			}
 		}
+		// a blank tag is sent: the server trims it, removing the empty tag changes nothing
+		if err := c.RemoveTorrentTags(ctx, []string{hash}, []string{" ", ""}); err != nil {
+			t.Errorf("RemoveTorrentTags with a blank tag: %v", err)
+		}
+		time.Sleep(time.Second) // the tags removed asynchronously would be gone by now
 		if ti, ok := waitTorrent(t, c, ctx, hash, hasTags(tags), 0); !ok {
-			t.Errorf("tags removed by a refused RemoveTorrentTags: %+v", ti)
+			t.Errorf("tags removed by a refused RemoveTorrentTags or a blank tag: %+v", ti)
 		}
 		if err := c.RemoveTorrentTags(ctx, []string{hash}, tags[:1]); err != nil {
 			t.Fatalf("RemoveTorrentTags: %v", err)
@@ -1909,6 +1910,101 @@ func TestTorrentsDomain(t *testing.T) {
 		}
 	})
 
+	// ── queue positions and recheck, read back (E7) ────────
+	t.Run("queue_and_recheck", func(t *testing.T) {
+		stamp := strconv.FormatInt(time.Now().UnixNano(), 10)
+		// the queue positions need the torrent queueing (enabled by default)
+		prefs, err := c.GetApplicationPreferences(ctx)
+		if err != nil || prefs.QueueingEnabled == nil {
+			t.Fatalf("GetApplicationPreferences: %v", err)
+		}
+		if !*prefs.QueueingEnabled {
+			if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{QueueingEnabled: Bool(true)}); err != nil {
+				t.Fatalf("enabling the queueing: %v", err)
+			}
+			defer func() {
+				if err := c.SetApplicationPreferences(ctx, ApplicationPreferences{QueueingEnabled: Bool(false)}); err != nil {
+					t.Errorf("restoring the queueing: %v", err)
+				}
+			}()
+		}
+		// three incomplete torrents (stopped ones keep a queue position): moves of the last one
+		var hashes []string
+		defer func() { _ = c.DeleteTorrents(ctx, hashes, true) }()
+		for _, name := range []string{"a", "b", "c"} {
+			data, hash := generatedTorrentFile("qbtapi-queue-" + name + "-" + stamp)
+			if _, err := c.AddNewTorrents(ctx, map[string][]byte{name + ".torrent": data}, nil, &AddNewTorrentsOptions{
+				Stopped: Bool(true), SavePath: String(serverScratchDir),
+			}); err != nil {
+				t.Fatalf("AddNewTorrents (%s): %v", name, err)
+			}
+			hashes = append(hashes, hash)
+		}
+		positions := func() map[string]int {
+			t.Helper()
+			list, err := c.GetTorrentList(ctx, &TorrentListFilters{Hashes: hashes})
+			if err != nil {
+				t.Fatalf("GetTorrentList: %v", err)
+			}
+			listed := make(map[string]int, len(list))
+			for _, ti := range list {
+				listed[ti.Hash] = ti.Priority
+			}
+			return listed
+		}
+		// waitPositions polls the positions (the server applies the moves asynchronously) until accept holds
+		waitPositions := func(label string, accept func(map[string]int) bool) map[string]int {
+			t.Helper()
+			for deadline := time.Now().Add(torrentStateTimeout); ; time.Sleep(200 * time.Millisecond) {
+				if current := positions(); accept(current) {
+					return current
+				} else if time.Now().After(deadline) {
+					t.Fatalf("%s: queue positions %v", label, current)
+				}
+			}
+		}
+		first, second, last := hashes[0], hashes[1], hashes[2]
+		start := waitPositions("added", func(p map[string]int) bool { return len(p) == 3 && p[first] > 0 && p[second] > 0 && p[last] > 0 })
+		if err := c.TopTorrentPriority(ctx, []string{last}); err != nil {
+			t.Fatalf("TopTorrentPriority: %v", err)
+		}
+		waitPositions("TopTorrentPriority", func(p map[string]int) bool { return p[last] == 1 && p[first] > 1 && p[second] > 1 })
+		if err := c.BottomTorrentPriority(ctx, []string{last}); err != nil {
+			t.Fatalf("BottomTorrentPriority: %v", err)
+		}
+		bottom := waitPositions("BottomTorrentPriority", func(p map[string]int) bool {
+			return p[last] >= start[last] && p[last] > p[first] && p[last] > p[second]
+		})
+		if err := c.IncreaseTorrentPriority(ctx, []string{last}); err != nil {
+			t.Fatalf("IncreaseTorrentPriority: %v", err)
+		}
+		waitPositions("IncreaseTorrentPriority", func(p map[string]int) bool { return p[last] == bottom[last]-1 })
+		if err := c.DecreaseTorrentPriority(ctx, []string{last}); err != nil {
+			t.Fatalf("DecreaseTorrentPriority: %v", err)
+		}
+		waitPositions("DecreaseTorrentPriority", func(p map[string]int) bool { return p[last] == bottom[last] })
+		// a torrent added in seed mode without its files is in error (missingFiles) until a recheck finds out
+		// that it has nothing
+		data, rechecked := generatedTorrentFile("qbtapi-recheck-" + stamp)
+		hashes = append(hashes, rechecked)
+		if _, err := c.AddNewTorrents(ctx, map[string][]byte{"recheck.torrent": data}, nil, &AddNewTorrentsOptions{
+			Stopped: Bool(true), SkipChecking: Bool(true), SavePath: String(serverScratchDir),
+		}); err != nil {
+			t.Fatalf("AddNewTorrents (seed mode): %v", err)
+		}
+		if ti, ok := waitTorrent(t, c, ctx, rechecked, func(ti TorrentInfo) bool { return ti.State == TorrentStateMissingFiles }, torrentStateTimeout); !ok {
+			t.Fatalf("torrent added in seed mode without files: %+v, want missingFiles", ti)
+		}
+		if err := c.RecheckTorrents(ctx, []string{rechecked}); err != nil {
+			t.Fatalf("RecheckTorrents: %v", err)
+		}
+		if ti, ok := waitTorrent(t, c, ctx, rechecked, func(ti TorrentInfo) bool {
+			return ti.State != TorrentStateMissingFiles && !isTorrentChecking(ti.State) && ti.Progress == 0
+		}, torrentStateTimeout); !ok {
+			t.Errorf("RecheckTorrents: %+v, want checked (no file: no progress, no missingFiles error)", ti)
+		}
+	})
+
 	// ── names with "+" (read endpoints are POST: qBittorrent ≤ 5.3.0 turns the "+" of a query into spaces) ──
 	t.Run("plus_in_filters", func(t *testing.T) {
 		data, hash := generatedTorrentFile("qbtapi-plus-" + strconv.FormatInt(time.Now().UnixNano(), 10))
@@ -1938,9 +2034,16 @@ func TestTorrentsDomain(t *testing.T) {
 				t.Errorf("GetTorrentList by %s with a +: %d torrents (%v)", label, len(list), err)
 			}
 		}
-		// an empty hash filter matches no torrent (the server would list them all)
-		if list, err := c.GetTorrentList(ctx, &TorrentListFilters{Hashes: []string{}}); err != nil || list == nil || len(list) != 0 {
-			t.Errorf("GetTorrentList with an empty hash filter: %d torrents (%v)", len(list), err)
+		// a hash filter without any hash matches no torrent (the server would list them all), e.g. the empty
+		// InfoHashV2 of a v1 torrent (the server splits the list on "|" and skips the empty parts)
+		listed, err := c.GetTorrentList(ctx, &TorrentListFilters{Hashes: []string{hash}})
+		if err != nil || len(listed) != 1 || listed[0].InfoHashV2 != "" {
+			t.Fatalf("GetTorrentList (v1 torrent): %v (%v)", listed, err)
+		}
+		for _, hashes := range [][]string{{}, {listed[0].InfoHashV2}, {"", "|"}} {
+			if list, err := c.GetTorrentList(ctx, &TorrentListFilters{Hashes: hashes}); err != nil || list == nil || len(list) != 0 {
+				t.Errorf("GetTorrentList with the hash filter %q: %d torrents (%v)", hashes, len(list), err)
+			}
 		}
 	})
 
@@ -2426,15 +2529,15 @@ func testUndocumentedTorrentEndpoints(t *testing.T, c *Client, ctx context.Conte
 	}
 
 	// download file (qBittorrent ≥ 5.3): the stopped torrent has no data
-	content, err := c.DownloadTorrentFile(ctx, hash, 0)
+	content, err := c.DownloadTorrentContentFile(ctx, hash, 0)
 	if content != nil {
 		content.Close()
 	}
 	switch {
 	case atLeast53 && !isHTTPStatus(err, http.StatusConflict):
-		t.Fatalf("DownloadTorrentFile (incomplete file): expected a 409 HTTPError, got %v", err)
+		t.Fatalf("DownloadTorrentContentFile (incomplete file): expected a 409 HTTPError, got %v", err)
 	case !atLeast53:
-		expectMissing("DownloadTorrentFile", err)
+		expectMissing("DownloadTorrentContentFile", err)
 	}
 
 	// metadata endpoints (qBittorrent ≥ 5.2, see the metadata scenario)
@@ -2643,43 +2746,6 @@ func testTorrentMetadataScenario(t *testing.T, c *Client, ctx context.Context, a
 		t.Errorf("GetTorrentPiecesAvailability (running): %d values (err: %v), want %d", len(availability), err, meta.Info.PiecesNum)
 	}
 
-	// reannounce a single tracker (the tracker of the setup): it starts announcing or reschedules its next
-	// announce (qBittorrent 5.2 defers it, see escaped_tracker_urls_announced): best effort
-	trackers, err := c.GetTorrentTrackers(ctx, hash)
-	if err != nil {
-		t.Fatalf("GetTorrentTrackers: %v", err)
-	}
-	var target *TorrentTracker
-	for i := 3; i < len(trackers); i++ {
-		if !trackers[i].Updating && trackers[i].URL == fixtureTrackerURL {
-			target = &trackers[i]
-			break
-		}
-	}
-	if target == nil {
-		t.Logf("no idle tracker to reannounce to, skipping the single tracker reannounce check")
-	} else {
-		if err = c.ReannounceTorrents(ctx, []string{hash}, []string{target.URL}); err != nil {
-			t.Fatalf("ReannounceTorrents (single tracker): %v", err)
-		}
-		reannounced := false
-		for attempt := 0; attempt < 10 && !reannounced; attempt++ {
-			time.Sleep(200 * time.Millisecond)
-			after, err := c.GetTorrentTrackers(ctx, hash)
-			if err != nil {
-				t.Fatalf("GetTorrentTrackers (after reannounce): %v", err)
-			}
-			for _, tracker := range after {
-				if tracker.URL == target.URL && (tracker.Updating || !tracker.NextAnnounce.Equal(target.NextAnnounce)) {
-					reannounced = true
-				}
-			}
-		}
-		if !reannounced {
-			t.Logf("ReannounceTorrents (single tracker): no visible change on %s", target.URL)
-		}
-	}
-
 	// file download (qBittorrent ≥ 5.3), streamed: the content the seeder has
 	readFile := func(label string, open func() (io.ReadCloser, error)) []byte {
 		t.Helper()
@@ -2696,26 +2762,26 @@ func testTorrentMetadataScenario(t *testing.T, c *Client, ctx context.Context, a
 	}
 	files := fixtureSeeded.metainfo(t).files
 	if atLeast53 {
-		byIndex := readFile("DownloadTorrentFile", func() (io.ReadCloser, error) { return c.DownloadTorrentFile(ctx, hash, 0) })
+		byIndex := readFile("DownloadTorrentContentFile", func() (io.ReadCloser, error) { return c.DownloadTorrentContentFile(ctx, hash, 0) })
 		if want := fixtureContent(files[0].path, files[0].size); !bytes.Equal(byIndex, want) {
-			t.Fatalf("DownloadTorrentFile: %d bytes starting with %x, want the %d bytes of %s", len(byIndex), byIndex[:min(len(byIndex), 8)], len(want), files[0].path)
+			t.Fatalf("DownloadTorrentContentFile: %d bytes starting with %x, want the %d bytes of %s", len(byIndex), byIndex[:min(len(byIndex), 8)], len(want), files[0].path)
 		}
-		byPath := readFile("DownloadTorrentFileByPath", func() (io.ReadCloser, error) {
-			return c.DownloadTorrentFileByPath(ctx, hash, contents[1].Path)
+		byPath := readFile("DownloadTorrentContentFileByPath", func() (io.ReadCloser, error) {
+			return c.DownloadTorrentContentFileByPath(ctx, hash, contents[1].Path)
 		})
 		if want := fixtureContent(files[1].path, files[1].size); contents[1].Path != files[1].path || !bytes.Equal(byPath, want) {
-			t.Fatalf("DownloadTorrentFileByPath(%s): %d bytes, want the %d bytes of %s", contents[1].Path, len(byPath), len(want), files[1].path)
+			t.Fatalf("DownloadTorrentContentFileByPath(%s): %d bytes, want the %d bytes of %s", contents[1].Path, len(byPath), len(want), files[1].path)
 		}
-		if _, err = c.DownloadTorrentFile(ctx, hash, 99); !isHTTPStatus(err, http.StatusConflict) {
-			t.Errorf("DownloadTorrentFile (out of bounds): expected a 409 HTTPError, got %v", err)
+		if _, err = c.DownloadTorrentContentFile(ctx, hash, 99); !isHTTPStatus(err, http.StatusConflict) {
+			t.Errorf("DownloadTorrentContentFile (out of bounds): expected a 409 HTTPError, got %v", err)
 		}
-		if _, err = c.DownloadTorrentFileByPath(ctx, hash, "12"); err == nil {
-			t.Error("DownloadTorrentFileByPath with a numeric path: expected an error")
+		if _, err = c.DownloadTorrentContentFileByPath(ctx, hash, "12"); err == nil {
+			t.Error("DownloadTorrentContentFileByPath with a numeric path: expected an error")
 		}
 	} else {
-		_, err = c.DownloadTorrentFile(ctx, hash, 0)
+		_, err = c.DownloadTorrentContentFile(ctx, hash, 0)
 		if !isHTTPStatus(err, http.StatusNotFound) {
-			t.Fatalf("DownloadTorrentFile: expected a 404 HTTPError before qBittorrent 5.3, got %v", err)
+			t.Fatalf("DownloadTorrentContentFile: expected a 404 HTTPError before qBittorrent 5.3, got %v", err)
 		}
 	}
 
@@ -2898,6 +2964,22 @@ func testEscapedTrackerURLsAnnounced(t *testing.T, c *Client, ctx context.Contex
 				t.Errorf("ReannounceTorrents(%s): tracker %s announced to too (%v, before: %v)", target, other, counts, before)
 			}
 		}
+	}
+	// E7: without tracker URLs, every tracker is announced to (at once from qBittorrent 5.3 on, older servers keep
+	// the minimum interval between two announces of a tracker: 5 minutes)
+	if serverVersionAtLeast(t, c, ctx, 5, 3) {
+		before := counts
+		if err := c.ReannounceTorrents(ctx, []string{hash}, nil); err != nil {
+			t.Fatalf("ReannounceTorrents (every tracker): %v", err)
+		}
+		waitAnnounces("reannounce every tracker", func(counts map[string]int) bool {
+			for _, target := range targets {
+				if counts[target] <= before[target] {
+					return false
+				}
+			}
+			return true
+		})
 	}
 	// the trackers of a magnet fetched for its metadata: a percent-encoded tracker URL with "&" and "+" in its
 	// query, and a tracker URL with a raw non ASCII character (the library escapes it; no "&" in it, it is not

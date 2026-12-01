@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -138,9 +139,11 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 	}
 	httpClient.CheckRedirect = redirectPolicy(httpClient.CheckRedirect)
 	c.client = &httpClient
-	// the logins are sent without the session cookies (see requestSend): the same client, without its jar
+	// the logins (and the requests sent without session with them: credentialsRefused, endSession) are sent without
+	// the session cookies (see requestSend): the same client, without its jar, never redirected (see redirectPolicy)
 	loginClient := httpClient
 	loginClient.Jar = nil
+	loginClient.CheckRedirect = redirectPolicy(nil)
 	c.loginClient = &loginClient
 	return
 }
@@ -162,12 +165,21 @@ func validateEndpoint(endpoint *url.URL) (err error) {
 		err = errors.New("user info is refused (the HTTP client would send it as Basic credentials with every request): pass the credentials as the auth argument")
 		return
 	}
-	if strings.HasSuffix(strings.TrimRight(endpoint.Path, "/"), apiPathSuffix) {
+	// the API path ending the endpoint path, or followed by an API scope, in any case ("/api/v2/.", "/API/V2",
+	// "/api/v2/auth/login"); a reverse proxy may serve the WebUI under another path starting with it ("/api/v2/qbt")
+	cleaned := strings.ToLower(path.Clean("/"+endpoint.Path)) + "/"
+	if strings.HasSuffix(cleaned, apiPathSuffix+"/") || slices.ContainsFunc(apiScopes, func(scope string) bool {
+		return strings.Contains(cleaned, apiPathSuffix+"/"+scope+"/")
+	}) {
 		err = fmt.Errorf("the endpoint is the URL of the WebUI, without %q (the client appends the API paths to it)", apiPathSuffix)
 		return
 	}
 	return
 }
+
+// apiScopes are the scopes of the API paths ("/api/v2/<scope>/<action>").
+var apiScopes = []string{applicationAPIName, authenticationAPIName, clientDataAPIName, logAPIName, rssAPIName,
+	searchAPIName, syncAPIName, torrentCreatorAPIName, torrentsAPIName, transferAPIName}
 
 // redactedURL returns rawURL without its user info, query and fragment (they may carry a token): scheme,
 // host and path only. A URL that does not parse is cut before its query.
@@ -184,9 +196,10 @@ func redactedURL(rawURL string) string {
 
 // redirectPolicy returns the CheckRedirect of the HTTP client of a Client: the redirects are refused, unless the
 // client given to WithHTTPClient has its own policy (userPolicy), which then applies to every request but the
-// logins. A login is never redirected: the Go HTTP client turns a redirected POST into a GET without its form
-// (a 301 or 302 answered by an http → https proxy) or sends the credentials again to the redirect target (307,
-// 308), and a refusal of that other request must not be taken for a rejection of the credentials.
+// logins. A login is never redirected (nor the other requests of the client of the logins, which refuses every
+// redirect: redirectPolicy(nil)): the Go HTTP client turns a redirected POST into a GET without its form (a 301 or
+// 302 answered by an http → https proxy) or sends the credentials again to the redirect target (307, 308), and a
+// refusal of that other request must not be taken for a rejection of the credentials.
 func redirectPolicy(userPolicy func(*http.Request, []*http.Request) error) (policy func(*http.Request, []*http.Request) error) {
 	policy = func(req *http.Request, via []*http.Request) error {
 		if userPolicy != nil && !isLoginRequest(via[0].URL) {
@@ -211,9 +224,9 @@ type ClientOption func(*Client)
 //   - Redirects: when httpClient has no CheckRedirect, the redirects are refused with an error naming the target.
 //     Its own CheckRedirect applies to every request but the logins, which are never redirected.
 //   - Timeout: an http.Client Timeout also bounds the reading of the body, which the streamed downloads
-//     (DownloadTorrentFile, DownloadTorrentFileByPath) leave to the caller: a download lasting longer is cut.
-//     Prefer bounding each call with its context, and the wait for the answer with the ResponseHeaderTimeout of
-//     an http.Transport.
+//     (DownloadTorrentContentFile, DownloadTorrentContentFileByPath) leave to the caller: a download lasting
+//     longer is cut. Prefer bounding each call with its context, and the wait for the answer with the
+//     ResponseHeaderTimeout of an http.Transport.
 //   - Idle connections: every v5 server closes a connection idle for 7 seconds, and a POST sent on a connection
 //     the server is closing fails with an EOF (the Go HTTP client does not retry it). Set the IdleConnTimeout of
 //     its http.Transport below 7 seconds (the default client uses 5; http.DefaultTransport keeps them 90).
@@ -258,8 +271,12 @@ type Client struct {
 	// loginRejection (guarded by loginLock) is the error of the last login whose credentials the server
 	// rejected, nil once a login succeeds: while it is set, the automatic logins return it without a request
 	loginRejection error
-	// sessionCookieNames (guarded by loginLock: only the logins use it) are the names of the cookies the login
-	// answers created, the session cookies of a server naming them otherwise than isSessionCookie expects
+	// lastLogin (guarded by loginLock) holds the cookies of the login in progress (see requestSend)
+	lastLogin loginCookies
+	// sessionCookieNames (guarded by sessionCookieLock: written by the successful logins, read by every request
+	// sent without session, see isSessionCookie) are the names of the session cookies the logins created, when the
+	// server names them otherwise than isSessionCookie expects
+	sessionCookieLock  sync.Mutex
 	sessionCookieNames map[string]bool
 	// sync/torrentPeers: the server keeps a single peers sync state per session, whatever the torrent. peersLock
 	// serializes the requests; peersHash (guarded by it) is the torrent of the last one, when it was a successful
@@ -375,13 +392,13 @@ func (a Auth) apiKey() string {
 // from qBittorrent (not text/plain: a reverse proxy replacing the error pages) is taken for a missing session.
 //
 // Concurrent requests hitting the 403 trigger a single login and share its outcome. Once the server rejected
-// the credentials (ErrCredentialsRejected: the text/plain 401 HTTPError of qBittorrent ≥ 5.2, or the "Fails."
-// answer of qBittorrent ≤ 5.1; another 401, e.g. the page of a reverse proxy, is a plain HTTPError), the
-// automatic logins stop: every request needing one fails with that rejection (ErrCredentialsRejected too)
-// without sending a login, since each failed login counts towards the server ban of the client IP (WebUI "ban
-// client after consecutive failures", 5 failures by default). An explicit Login call always sends a login and,
-// if it succeeds, resumes the automatic logins. Network and context errors of a login are not kept: the next
-// request logs in again.
+// the credentials (ErrCredentialsRejected: the 401 HTTPError of qBittorrent ≥ 5.2 once confirmed, or the
+// "Fails." answer of qBittorrent ≤ 5.1; another 401, e.g. of a reverse proxy or of the Host header validation of
+// the server, is a plain HTTPError, see ErrCredentialsRejected), the automatic logins stop: every request
+// needing one fails with that rejection (ErrCredentialsRejected too) without sending a login, since each failed
+// login counts towards the server ban of the client IP (WebUI "ban client after consecutive failures", 5 failures
+// by default). An explicit Login call always sends a login and, if it succeeds, resumes the automatic logins.
+// Network and context errors of a login are not kept: the next request logs in again.
 func PasswordAuth(user, password string) Auth {
 	return Auth{mode: authModePassword, user: user, secret: &password}
 }
@@ -399,10 +416,10 @@ func APIKeyAuth(key string) Auth {
 // BasicAuth sends the WebUI credentials with every request (`Authorization: Basic ...`, qBittorrent ≥ 5.2).
 // The server opens a cookie session for them, reused by the following requests while it is valid (the server
 // does not check the credentials again then: Login does). There is no automatic login: wrong credentials fail
-// with ErrCredentialsRejected, wrapping the text/plain 401 HTTPError of the server (each one counts towards
-// the server ban of the client IP, WebUI "ban client after consecutive failures"; another 401, e.g. the page
-// of a reverse proxy, is a plain HTTPError), and older servers (which ignore the header) answer 403. A server
-// bypassing authentication for the client (see NoAuth) accepts any credentials.
+// with ErrCredentialsRejected, wrapping the 401 HTTPError of the server once confirmed (each one counts towards
+// the server ban of the client IP, WebUI "ban client after consecutive failures"; another 401, e.g. of a reverse
+// proxy, is a plain HTTPError, see ErrCredentialsRejected), and older servers (which ignore the header) answer
+// 403. A server bypassing authentication for the client (see NoAuth) accepts any credentials.
 func BasicAuth(user, password string) Auth {
 	return Auth{mode: authModeBasic, user: user, secret: &password}
 }

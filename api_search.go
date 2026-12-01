@@ -75,6 +75,11 @@ const (
 // SearchCategoryAll.
 // The server returns a 409 Conflict HTTPError when Python is not available or when too many searches are
 // running.
+//
+// On qBittorrent ≤ 5.2 the search jobs belong to the WebUI session that started them: a new session (Login, the
+// automatic login of PasswordAuth after the session expired, another Client, a server restart) does not see
+// them (a 404 HTTPError for their IDs, no job in GetSearchStatuses), and they are stopped and deleted when the
+// session ends (Logout, expiry). qBittorrent ≥ 5.3 keeps them for every session.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#start-search
 func (c *Client) StartSearch(ctx context.Context, pattern string, plugins []string, category string) (jobID int, err error) {
 	if strings.TrimSpace(pattern) == "" {
@@ -513,12 +518,13 @@ func (c *Client) UpdateSearchPlugins(ctx context.Context) (err error) {
 
 // DownloadSearchResult adds the torrent of a search result (SearchResult.FileURL) to the server, downloaded
 // through the search plugin that found it (pluginName, the result's engine plugin) unless torrentURL is a
-// magnet link (added directly). The torrent is added asynchronously with the default options: the server
-// reports no download or add error, list the torrents to check the result.
+// magnet link (added directly, pluginName unused: it may be empty). The torrent is added asynchronously with the
+// default options: the server reports no download or add error, list the torrents to check the result.
 // Not documented in the wiki (qBittorrent ≥ 5.0).
 func (c *Client) DownloadSearchResult(ctx context.Context, torrentURL, pluginName string) (err error) {
-	if torrentURL == "" || pluginName == "" {
-		err = errors.New("torrentURL and pluginName can't be empty")
+	isMagnet := len(torrentURL) >= len(magnetURIScheme+":") && strings.EqualFold(torrentURL[:len(magnetURIScheme+":")], magnetURIScheme+":")
+	if torrentURL == "" || (pluginName == "" && !isMagnet) { // the server reads "magnet:" in any case here
+		err = errors.New("torrentURL can't be empty, nor pluginName unless torrentURL is a magnet link")
 		return
 	}
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "downloadTorrent", map[string]string{
