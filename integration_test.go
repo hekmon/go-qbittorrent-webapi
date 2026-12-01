@@ -328,6 +328,32 @@ func requireSeeder(t *testing.T) string {
 	return seeder
 }
 
+// generatedBitTorrentV2File returns a .torrent file of a single 16 bytes file in the BitTorrent v2 format
+// (BEP 52, no data exists for it anywhere) and its info hashes: hybrid (the v1 keys too) or v2 only.
+func generatedBitTorrentV2File(name string, hybrid bool) (data []byte, hashes InfoHashes) {
+	content := []byte(strings.Repeat("v", 16))
+	piecesRoot := sha256.Sum256(content) // the merkle root of a file of a single 16 KiB block: the hash of the block
+	piece := sha1.Sum(content)
+	bencoded := func(s string) string { return strconv.Itoa(len(s)) + ":" + s }
+	info := "d" + bencoded("file tree") + "d" + bencoded(name) + "d" + bencoded("") + "d" + bencoded("length") + "i16e" +
+		bencoded("pieces root") + bencoded(string(piecesRoot[:])) + "eee"
+	if hybrid {
+		info += bencoded("length") + "i16e"
+	}
+	info += bencoded("meta version") + "i2e" + bencoded("name") + bencoded(name) + bencoded("piece length") + "i16384e"
+	if hybrid {
+		info += bencoded("pieces") + bencoded(string(piece[:]))
+	}
+	info += "e"
+	v2 := sha256.Sum256([]byte(info))
+	hashes.V2 = hex.EncodeToString(v2[:])
+	if hybrid {
+		v1 := sha1.Sum([]byte(info))
+		hashes.V1 = hex.EncodeToString(v1[:])
+	}
+	return []byte("d" + bencoded("info") + info + "e"), hashes
+}
+
 // generatedTorrentFile returns a .torrent file of a single 16 bytes file (no data exists for it anywhere) and
 // its info hash: the bytes testdata/fixture_server.py serves at /generated/<name>.torrent.
 func generatedTorrentFile(name string) (data []byte, hash string) {

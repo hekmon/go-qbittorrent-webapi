@@ -26,7 +26,7 @@ const (
 */
 
 // AddRSSFolder adds a new RSS folder at the given path (`folder\sub-folder`). An existing path or a missing
-// parent folder gives a 409 HTTPError.
+// parent folder gives a 409 HTTPError. qBittorrent 5.0.0 to 5.0.3 trim the path.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-folder
 func (c *Client) AddRSSFolder(ctx context.Context, path string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "addFolder", map[string]string{
@@ -54,7 +54,7 @@ type AddRSSFeedOptions struct {
 }
 
 // AddRSSFeed adds a new RSS feed. options can be nil (the feed is added at the root, named by its URL).
-// An existing path or URL gives a 409 HTTPError.
+// An existing path or URL gives a 409 HTTPError. qBittorrent 5.0.0 to 5.0.3 trim the URL and the path.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-feed
 func (c *Client) AddRSSFeed(ctx context.Context, url string, options *AddRSSFeedOptions) (err error) {
 	if url == "" {
@@ -93,12 +93,12 @@ func (c *Client) AddRSSFeed(ctx context.Context, url string, options *AddRSSFeed
 	Remove item
 */
 
-// DeleteRSSItem deletes the folder or feed at the given path (rss/removeItem). An unknown path gives a 409
-// HTTPError.
+// DeleteRSSItem deletes the folder or feed at the given path (rss/removeItem). An unknown path, or the root
+// folder (an empty path), gives a 409 HTTPError. qBittorrent 5.0.0 to 5.0.3 trim the path.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-item
-func (c *Client) DeleteRSSItem(ctx context.Context, path string) (err error) {
+func (c *Client) DeleteRSSItem(ctx context.Context, itemPath string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "removeItem", map[string]string{
-		"path": path,
+		"path": itemPath,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -114,8 +114,9 @@ func (c *Client) DeleteRSSItem(ctx context.Context, path string) (err error) {
 	Move item
 */
 
-// MoveRSSItem moves or renames a folder or feed. An unknown item, an existing destination or a missing
-// destination folder gives a 409 HTTPError.
+// MoveRSSItem moves or renames a folder or feed. An unknown item, the root folder (an empty itemPath), an
+// existing or empty destination or a missing destination folder gives a 409 HTTPError. qBittorrent 5.0.0 to
+// 5.0.3 trim both paths.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#move-item
 func (c *Client) MoveRSSItem(ctx context.Context, itemPath, destPath string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "moveItem", map[string]string{
@@ -481,7 +482,8 @@ func (ra RSSArticle) MarshalJSON() ([]byte, error) {
 
 // MarkRSSItemAsRead marks the articles of the RSS folder or feed itemPath as read, or only the article
 // articleID (RSSArticle.ID) of the feed itemPath when articleID is not empty (an empty articleID marks the
-// whole item). An unknown item or article is silently ignored by the server.
+// whole item). An empty itemPath is the root folder: every article of every feed is marked as read. An unknown
+// item or article is silently ignored by the server.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#mark-as-read
 func (c *Client) MarkRSSItemAsRead(ctx context.Context, itemPath, articleID string) (err error) {
 	params := map[string]string{
@@ -505,7 +507,8 @@ func (c *Client) MarkRSSItemAsRead(ctx context.Context, itemPath, articleID stri
 	Refresh item
 */
 
-// RefreshRSSItem refreshes a folder or feed. An unknown item is silently ignored by the server.
+// RefreshRSSItem refreshes a folder or feed (an empty itemPath, the root folder, refreshes every feed). An
+// unknown item is silently ignored by the server.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#refresh-item
 func (c *Client) RefreshRSSItem(ctx context.Context, itemPath string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "refreshItem", map[string]string{
@@ -570,7 +573,7 @@ func (legacy rssRuleLegacyKeys) torrentParams() (params *RSSTorrentParams) {
 	if savePath, isString := legacy.SavePath.value.(string); isString {
 		built.SavePath, set = String(savePath), true
 		if savePath != "" { // a save path disables Automatic Torrent Management
-			built.UseAutoTMM = Bool(false)
+			built.AutoTMM = Bool(false)
 		}
 	}
 	if category, isString := legacy.AssignedCategory.value.(string); isString {
@@ -673,9 +676,9 @@ type RSSTorrentParams struct {
 	SkipChecking             *bool                 `json:"skip_checking,omitempty"`       // Skip the hash check (qBittorrent ≤ 5.2, still accepted by qBittorrent ≥ 5.3 when SeedMode is absent)
 	SeedMode                 *bool                 `json:"seed_mode,omitempty"`           // Add in seed mode, skipping the hash check (qBittorrent ≥ 5.3)
 	ContentLayout            *ContentLayout        `json:"content_layout,omitempty"`      // Content layout, nil for the global setting
-	UseAutoTMM               *bool                 `json:"use_auto_tmm,omitempty"`        // Use Automatic Torrent Management, nil for the global setting
-	UploadLimit              *Speed                `json:"-"`                             // Upload speed limit. UnlimitedSpeedLimit() if unlimited (-1 on the wire, a zero Speed is sent as -1 too), at most 2147483647 bytes/s
-	DownloadLimit            *Speed                `json:"-"`                             // Download speed limit. UnlimitedSpeedLimit() if unlimited (-1 on the wire, a zero Speed is sent as -1 too), at most 2147483647 bytes/s
+	AutoTMM                  *bool                 `json:"use_auto_tmm,omitempty"`        // Use Automatic Torrent Management, nil for the global setting
+	UploadSpeedLimit         *Speed                `json:"-"`                             // Upload speed limit. UnlimitedSpeedLimit() if unlimited (-1 on the wire, a zero Speed is sent as -1 too), at most 2147483647 bytes/s
+	DownloadSpeedLimit       *Speed                `json:"-"`                             // Download speed limit. UnlimitedSpeedLimit() if unlimited (-1 on the wire, a zero Speed is sent as -1 too), at most 2147483647 bytes/s
 	RatioLimit               *float64              `json:"ratio_limit,omitempty"`         // Share ratio limit. NoRatioLimit means no limit, GlobalRatioLimit means use the global limit.
 	SeedingTimeLimit         *time.Duration        `json:"-"`                             // Seeding time limit (minutes on the wire). NoSeedingTimeLimit means no limit, GlobalSeedingTimeLimit means use the global limit.
 	InactiveSeedingTimeLimit *time.Duration        `json:"-"`                             // Inactive seeding time limit (minutes on the wire). NoSeedingTimeLimit means no limit, GlobalSeedingTimeLimit means use the global limit.
@@ -702,8 +705,8 @@ func (rtp *RSSTorrentParams) UnmarshalJSON(data []byte) (err error) {
 	if err = json.Unmarshal(data, &tmp); err != nil {
 		return
 	}
-	rtp.UploadLimit = optionalSpeedFromLimit(tmp.UploadLimit)
-	rtp.DownloadLimit = optionalSpeedFromLimit(tmp.DownloadLimit)
+	rtp.UploadSpeedLimit = optionalSpeedFromLimit(tmp.UploadLimit)
+	rtp.DownloadSpeedLimit = optionalSpeedFromLimit(tmp.DownloadLimit)
 	rtp.SeedingTimeLimit = optionalMinutesToDuration(tmp.SeedingTimeLimit)
 	rtp.InactiveSeedingTimeLimit = optionalMinutesToDuration(tmp.InactiveSeedingTimeLimit)
 	return
@@ -721,8 +724,8 @@ func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
 		InactiveSeedingTimeLimit *int64 `json:"inactive_seeding_time_limit,omitempty"` // Inactive seeding time limit (minutes)
 	}{
 		mask:                     mask(rtp),
-		UploadLimit:              optionalSpeedToLimit(rtp.UploadLimit, speedLimitUnlimitedParameter),
-		DownloadLimit:            optionalSpeedToLimit(rtp.DownloadLimit, speedLimitUnlimitedParameter),
+		UploadLimit:              optionalSpeedToLimit(rtp.UploadSpeedLimit, speedLimitUnlimitedParameter),
+		DownloadLimit:            optionalSpeedToLimit(rtp.DownloadSpeedLimit, speedLimitUnlimitedParameter),
 		SeedingTimeLimit:         optionalDurationToMinutes(rtp.SeedingTimeLimit),
 		InactiveSeedingTimeLimit: optionalDurationToMinutes(rtp.InactiveSeedingTimeLimit),
 	}
@@ -730,16 +733,29 @@ func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
 }
 
 // SetRSSAutoDownloadingRule creates or updates an auto-downloading rule. Its torrent options are
-// rule.TorrentParams (nil: the server defaults).
+// rule.TorrentParams (nil: the server defaults). An empty ruleName is not refused: the server creates (or
+// updates) a rule named "" (qBittorrent 5.0.0 to 5.0.3 trim the name first). TorrentParams are checked as by
+// AddNewTorrents: a tag containing "," (the server drops it when the rule adds a torrent) and a category with a
+// line break are refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-auto-downloading-rule
 func (c *Client) SetRSSAutoDownloadingRule(ctx context.Context, ruleName string, rule RSSAutoDownloadingRule) (err error) {
 	if rule.TorrentParams != nil {
-		for name, limit := range map[string]*Speed{"UploadLimit": rule.TorrentParams.UploadLimit, "DownloadLimit": rule.TorrentParams.DownloadLimit} {
+		for name, limit := range map[string]*Speed{"UploadSpeedLimit": rule.TorrentParams.UploadSpeedLimit, "DownloadSpeedLimit": rule.TorrentParams.DownloadSpeedLimit} {
 			if limit == nil {
 				continue
 			}
 			if _, err = speedLimitParameter(*limit); err != nil {
 				err = fmt.Errorf("invalid TorrentParams.%s: %w", name, err)
+				return
+			}
+		}
+		if err = validateTags(rule.TorrentParams.Tags); err != nil {
+			err = fmt.Errorf("invalid TorrentParams.Tags: %w", err)
+			return
+		}
+		if rule.TorrentParams.Category != nil {
+			if err = validateCategoryName(*rule.TorrentParams.Category); err != nil {
+				err = fmt.Errorf("invalid TorrentParams.Category: %w", err)
 				return
 			}
 		}
@@ -768,7 +784,8 @@ func (c *Client) SetRSSAutoDownloadingRule(ctx context.Context, ruleName string,
 */
 
 // RenameRSSAutoDownloadingRule renames an existing auto-downloading rule. The server reports no error: an
-// unknown rule or an existing new name is silently ignored (read the rules back to check).
+// unknown rule or an existing new name is silently ignored (read the rules back to check). qBittorrent 5.0.0
+// to 5.0.3 trim both names.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#rename-auto-downloading-rule
 func (c *Client) RenameRSSAutoDownloadingRule(ctx context.Context, ruleName, newRuleName string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "renameRule", map[string]string{
@@ -790,7 +807,7 @@ func (c *Client) RenameRSSAutoDownloadingRule(ctx context.Context, ruleName, new
 */
 
 // DeleteRSSAutoDownloadingRule deletes an auto-downloading rule (rss/removeRule). An unknown rule is silently
-// ignored by the server.
+// ignored by the server. qBittorrent 5.0.0 to 5.0.3 trim the name.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-auto-downloading-rule
 func (c *Client) DeleteRSSAutoDownloadingRule(ctx context.Context, ruleName string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", rssAPIName, "removeRule", map[string]string{
@@ -829,7 +846,10 @@ func (c *Client) GetRSSAutoDownloadingRules(ctx context.Context) (rules map[stri
 */
 
 // GetRSSArticlesMatchingRule returns the articles matching a rule, their titles grouped by feed name
-// (rss/matchingArticles).
+// (rss/matchingArticles): the name of the feed (the last segment of its path), not its URL nor its path, so
+// two feeds of the rule with the same name in different folders share one key (the last one replacing the
+// other). The feeds without a match are left out, the Enabled flag of the rule is ignored, and an unknown rule
+// gives an empty map, not an error.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-all-articles-matching-a-rule
 func (c *Client) GetRSSArticlesMatchingRule(ctx context.Context, ruleName string) (articles map[string][]string, err error) {
 	// POST: qBittorrent ≤ 5.3.0 turns the "+" of a query string into spaces
@@ -851,7 +871,7 @@ func (c *Client) GetRSSArticlesMatchingRule(ctx context.Context, ruleName string
 */
 
 // SetRSSFeedURL changes the URL of the feed at feedPath. An unknown feed or a URL already used by another
-// feed gives a 409 HTTPError.
+// feed gives a 409 HTTPError. qBittorrent 5.0.0 to 5.0.3 trim the path and the URL.
 // Not documented in the wiki (qBittorrent ≥ 5.0).
 func (c *Client) SetRSSFeedURL(ctx context.Context, feedPath, feedURL string) (err error) {
 	if feedPath == "" || feedURL == "" {

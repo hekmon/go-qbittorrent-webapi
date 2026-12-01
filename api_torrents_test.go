@@ -40,7 +40,7 @@ var torrentSortKeys = []TorrentSortKey{
 	TorrentSortKeyConnectionsLimit, TorrentSortKeyContentPath, TorrentSortKeyCreatedBy, TorrentSortKeyCreationDate,
 	TorrentSortKeyDownloadPath, TorrentSortKeyDownloadSpeedLimit, TorrentSortKeyDownloadSpeed, TorrentSortKeyDownloaded,
 	TorrentSortKeyDownloadedSession, TorrentSortKeyETA, TorrentSortKeyFirstLastPiecePriority, TorrentSortKeyForceStart,
-	TorrentSortKeyHasMetadata, TorrentSortKeyHash, TorrentSortKeyInfohashV1, TorrentSortKeyInfohashV2, TorrentSortKeyPrivate,
+	TorrentSortKeyHasMetadata, TorrentSortKeyHash, TorrentSortKeyInfoHashV1, TorrentSortKeyInfoHashV2, TorrentSortKeyPrivate,
 	TorrentSortKeyLastActivity, TorrentSortKeyMagnetURI, TorrentSortKeyMaxRatio, TorrentSortKeyMaxSeedingTime,
 	TorrentSortKeyMaxInactiveSeedingTime, TorrentSortKeyName, TorrentSortKeyNumComplete, TorrentSortKeyNumIncomplete,
 	TorrentSortKeyNumLeeches, TorrentSortKeyNumSeeds, TorrentSortKeyPieceSize, TorrentSortKeyPiecesHave, TorrentSortKeyPiecesNum,
@@ -148,7 +148,7 @@ func fileContents(t *testing.T, c *Client, ctx context.Context, hash string) (by
 	}
 	byPath = make(map[string]TorrentContent, len(contents))
 	for _, content := range contents {
-		byPath[content.Name] = content
+		byPath[content.Path] = content
 	}
 	return
 }
@@ -401,8 +401,8 @@ func TestTorrentsDomain(t *testing.T) {
 			if ti.ETA != InfiniteETA {
 				t.Errorf("magnet: expected infinite ETA for a stopped torrent, got %v", ti.ETA)
 			}
-			if ti.InfohashV1 != knownHash {
-				t.Errorf("magnet: infohash_v1 = %q", ti.InfohashV1)
+			if ti.InfoHashV1 != knownHash {
+				t.Errorf("magnet: infohash_v1 = %q", ti.InfoHashV1)
 			}
 			if ti.TrackersCount != 0 {
 				t.Errorf("magnet: trackers_count = %d, want 0", ti.TrackersCount)
@@ -426,20 +426,20 @@ func TestTorrentsDomain(t *testing.T) {
 		if props.SavePath == "" {
 			t.Fatal("GetTorrentGenericProperties (magnet) returned empty save path")
 		}
-		if props.AdditionDate.IsZero() {
+		if props.AddedOn.IsZero() {
 			t.Fatal("GetTorrentGenericProperties (magnet) returned zero addition date")
 		}
-		if props.Hash != testHash || props.Name == "" || props.InfohashV1 != testHash {
-			t.Errorf("magnet properties identity not decoded: hash=%q name=%q infohash_v1=%q", props.Hash, props.Name, props.InfohashV1)
+		if props.Hash != testHash || props.Name == "" || props.InfoHashV1 != testHash {
+			t.Errorf("magnet properties identity not decoded: hash=%q name=%q infohash_v1=%q", props.Hash, props.Name, props.InfoHashV1)
 		}
-		if !props.DownloadLimit.IsUnlimited() || !props.UploadLimit.IsUnlimited() {
-			t.Errorf("magnet properties: limits should be unlimited (-1 on the wire): dl=%v up=%v", props.DownloadLimit, props.UploadLimit)
+		if !props.DownloadSpeedLimit.IsUnlimited() || !props.UploadSpeedLimit.IsUnlimited() {
+			t.Errorf("magnet properties: limits should be unlimited (-1 on the wire): dl=%v up=%v", props.DownloadSpeedLimit, props.UploadSpeedLimit)
 		}
 		if props.DownloadSpeedAverage.IsUnlimited() || props.DownloadSpeedAverage.Bytes() != 0 || props.UploadSpeedAverage.IsUnlimited() || props.UploadSpeedAverage.Bytes() != 0 {
 			t.Errorf("magnet properties: average speeds should be 0 (-1 on the wire): dl=%v up=%v", props.DownloadSpeedAverage, props.UploadSpeedAverage)
 		}
-		if !props.CompletionDate.IsZero() || !props.LastSeen.IsZero() {
-			t.Errorf("magnet properties: never timestamps should be zero: completion=%v last_seen=%v", props.CompletionDate, props.LastSeen)
+		if !props.CompletionOn.IsZero() || !props.SeenComplete.IsZero() {
+			t.Errorf("magnet properties: never timestamps should be zero: completion=%v last_seen=%v", props.CompletionOn, props.SeenComplete)
 		}
 		if !props.HasMetadata && (props.TotalSize != 0 || props.PieceSize != 0 || !props.CreationDate.IsZero()) {
 			t.Errorf("magnet properties: metadata-less sentinels: total_size=%v piece_size=%v creation_date=%v", props.TotalSize, props.PieceSize, props.CreationDate)
@@ -580,12 +580,12 @@ func TestTorrentsDomain(t *testing.T) {
 			if atLeast53 && ti.ShareLimitsMode != ShareLimitsModeMatchAny {
 				t.Errorf("ShareLimitsMode option: got %q, want %q", ti.ShareLimitsMode, ShareLimitsModeMatchAny)
 			}
-			if !ti.HasMetadata || ti.InfohashV1 != testHash || ti.TrackersCount == 0 || ti.Comment == "" {
-				t.Errorf("new list fields not decoded: has_metadata=%v infohash_v1=%q trackers_count=%d comment=%q", ti.HasMetadata, ti.InfohashV1, ti.TrackersCount, ti.Comment)
+			if !ti.HasMetadata || ti.InfoHashV1 != testHash || ti.TrackersCount == 0 || ti.Comment == "" {
+				t.Errorf("new list fields not decoded: has_metadata=%v infohash_v1=%q trackers_count=%d comment=%q", ti.HasMetadata, ti.InfoHashV1, ti.TrackersCount, ti.Comment)
 			}
 			// the info hashes computed locally from the .torrent file are the ones the server reports
-			if hashes, err := TorrentFileInfoHashes(data); err != nil || hashes.V1 != ti.InfohashV1 || hashes.V2 != ti.InfohashV2 || hashes.TorrentID() != ti.Hash {
-				t.Errorf("TorrentFileInfoHashes: %+v (%v), the server reports %q / %q / %q", hashes, err, ti.InfohashV1, ti.InfohashV2, ti.Hash)
+			if hashes, err := TorrentFileInfoHashes(data); err != nil || hashes.V1 != ti.InfoHashV1 || hashes.V2 != ti.InfoHashV2 || hashes.TorrentID() != ti.Hash {
+				t.Errorf("TorrentFileInfoHashes: %+v (%v), the server reports %q / %q / %q", hashes, err, ti.InfoHashV1, ti.InfoHashV2, ti.Hash)
 			}
 			if atLeast52 && (ti.PieceSize == 0 || ti.PiecesNum <= 0 || ti.CreatedBy == "" || ti.CreationDate.IsZero() || ti.ConnectionsLimit == 0) {
 				t.Errorf("qBittorrent ≥ 5.2 list fields not decoded: piece_size=%v pieces_num=%d created_by=%q creation_date=%v connections_limit=%d",
@@ -676,7 +676,7 @@ func TestTorrentsDomain(t *testing.T) {
 			t.Fatal("expected at least one file in torrent contents")
 		}
 		for i, f := range contents {
-			if f.Name == "" {
+			if f.Path == "" {
 				t.Fatalf("content[%d]: Name is empty", i)
 			}
 			if f.Size.Bytes() <= 0 {
@@ -796,8 +796,8 @@ func TestTorrentsDomain(t *testing.T) {
 		if ti, _ := waitTorrent(t, c, ctx, testHash, nil, 0); ti == nil || !ti.DownloadSpeedLimit.IsUnlimited() || !ti.UploadSpeedLimit.IsUnlimited() {
 			t.Fatalf("list speed limits (after reset): expected unlimited, got %+v", ti)
 		}
-		if propsLimits, err := c.GetTorrentGenericProperties(ctx, testHash); err != nil || !propsLimits.DownloadLimit.IsUnlimited() || !propsLimits.UploadLimit.IsUnlimited() {
-			t.Fatalf("properties speed limits (after reset): expected unlimited, got %v / %v (err: %v)", propsLimits.DownloadLimit, propsLimits.UploadLimit, err)
+		if propsLimits, err := c.GetTorrentGenericProperties(ctx, testHash); err != nil || !propsLimits.DownloadSpeedLimit.IsUnlimited() || !propsLimits.UploadSpeedLimit.IsUnlimited() {
+			t.Fatalf("properties speed limits (after reset): expected unlimited, got %v / %v (err: %v)", propsLimits.DownloadSpeedLimit, propsLimits.UploadSpeedLimit, err)
 		}
 
 		// share limits (set, read back, reset to global)
@@ -805,8 +805,8 @@ func TestTorrentsDomain(t *testing.T) {
 			RatioLimit:               Float64(2),
 			SeedingTimeLimit:         Duration(time.Hour),
 			InactiveSeedingTimeLimit: Duration(NoSeedingTimeLimit),
-			Action:                   ShareLimitActionEnableSuperSeeding.Ptr(),
-			Mode:                     ShareLimitsModeMatchAll.Ptr(),
+			ShareLimitAction:         ShareLimitActionEnableSuperSeeding.Ptr(),
+			ShareLimitsMode:          ShareLimitsModeMatchAll.Ptr(),
 		}
 		if err := c.SetTorrentShareLimits(ctx, []string{testHash}, limits); err != nil {
 			t.Fatalf("SetTorrentShareLimits: %v", err)
@@ -829,10 +829,10 @@ func TestTorrentsDomain(t *testing.T) {
 			// TorrentInfo.ShareLimits gives back what was set (the action and mode only where the server has them)
 			wantLimits := limits
 			if !atLeast52 {
-				wantLimits.Action = nil
+				wantLimits.ShareLimitAction = nil
 			}
 			if !atLeast53 {
-				wantLimits.Mode = nil
+				wantLimits.ShareLimitsMode = nil
 			}
 			if got := ti.ShareLimits(); !reflect.DeepEqual(got, wantLimits) {
 				t.Errorf("TorrentInfo.ShareLimits: got %+v, want %+v", got, wantLimits)
@@ -1427,7 +1427,7 @@ func TestTorrentsDomain(t *testing.T) {
 				}
 				var got []string
 				for _, content := range contents {
-					got = append(got, content.Name)
+					got = append(got, content.Path)
 				}
 				if !slices.Equal(got, want) {
 					t.Errorf("%s, ContentLayout=%s: files %q, want %q", fixture.name, layout, got, want)
@@ -1458,13 +1458,13 @@ func TestTorrentsDomain(t *testing.T) {
 			t.Fatalf("parsing magnet link: %v", err)
 		}
 		t.Cleanup(func() { _ = c.DeleteTorrents(ctx, []string{magnetHash, fileHash}, true) })
-		// Forced (qBittorrent ≥ 5.1) starts the magnet ignoring the queue: it only looks for metadata
-		if _, err = c.AddNewTorrents(ctx, nil, []*url.URL{magnet}, &AddNewTorrentsOptions{Forced: Bool(true)}); err != nil {
+		// ForceStart (qBittorrent ≥ 5.1) starts the magnet ignoring the queue: it only looks for metadata
+		if _, err = c.AddNewTorrents(ctx, nil, []*url.URL{magnet}, &AddNewTorrentsOptions{ForceStart: Bool(true)}); err != nil {
 			t.Fatalf("AddNewTorrents (forced magnet): %v", err)
 		}
 		ti, ok := waitTorrent(t, c, ctx, magnetHash, func(ti TorrentInfo) bool { return ti.ForceStart == atLeast51 }, torrentStateTimeout)
 		if !ok {
-			t.Fatalf("Forced option: expected ForceStart=%v, got %+v", atLeast51, ti)
+			t.Fatalf("ForceStart option: expected ForceStart=%v, got %+v", atLeast51, ti)
 		}
 		if err = c.StopTorrents(ctx, []string{magnetHash}); err != nil {
 			t.Fatalf("StopTorrents (magnet): %v", err)
@@ -1520,6 +1520,201 @@ func TestTorrentsDomain(t *testing.T) {
 		}
 		if _, stillThere := waitTorrent(t, c, ctx, testHash, nil, 0); stillThere {
 			t.Fatal("URL torrent still present after deletion")
+		}
+	})
+
+	// ── file names, invalid files and magnet forms ──────────
+	t.Run("add_file_names_and_sources", func(t *testing.T) {
+		suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+		var hashes []string
+		files := map[string][]byte{}
+		// T1 / B1: names the server splits on ";" (two of them collided, one torrent dropped); B5 / D-1: the
+		// server ignores the names (no extension, an upper case one)
+		for index, name := range []string{"show; part 1.torrent", "show; part 2.torrent", "UPPER.TORRENT", "no extension"} {
+			data, hash := generatedTorrentFile("qbtapi-names-" + strconv.Itoa(index) + "-" + suffix)
+			files[name] = data
+			hashes = append(hashes, hash)
+		}
+		t.Cleanup(func() { _ = c.DeleteTorrents(ctx, hashes, true) })
+		if _, err := c.AddNewTorrents(ctx, files, nil, &AddNewTorrentsOptions{Stopped: Bool(true)}); err != nil {
+			t.Fatalf("AddNewTorrents (file names): %v", err)
+		}
+		for _, hash := range hashes {
+			if _, ok := waitTorrent(t, c, ctx, hash, nil, torrentStateTimeout); !ok {
+				t.Errorf("torrent %s of the files %q not added", hash, slices.Sorted(maps.Keys(files)))
+			}
+		}
+		// B2 / D-3: a file that is not a torrent is refused before any request: the server would add the magnet
+		// before answering a 415 for the file
+		_, magnetHash := generatedTorrentFile("qbtapi-invalid-file-" + suffix)
+		magnet, _ := url.Parse("magnet:?xt=urn:btih:" + magnetHash)
+		hashes = append(hashes, magnetHash)
+		if _, err := c.AddNewTorrents(ctx, map[string][]byte{"garbage.torrent": []byte("this is not a torrent")}, []*url.URL{magnet},
+			&AddNewTorrentsOptions{Stopped: Bool(true)}); err == nil || isHTTPStatus(err, http.StatusUnsupportedMediaType) {
+			t.Errorf("AddNewTorrents with an invalid file: %v, want a local error", err)
+		}
+		time.Sleep(time.Second) // the magnet would be listed at once
+		if _, added := waitTorrent(t, c, ctx, magnetHash, nil, 0); added {
+			t.Error("the magnet sent with an invalid file was added")
+		}
+		// B3: the forms of the xt parameter libtorrent reads (a numbered and an upper case name)
+		for index, form := range []string{"xt.1", "XT"} {
+			_, hash := generatedTorrentFile("qbtapi-magnet-form-" + strconv.Itoa(index) + "-" + suffix)
+			hashes = append(hashes, hash)
+			formMagnet, err := url.Parse("magnet:?" + form + "=urn:btih:" + hash)
+			if err != nil {
+				t.Fatalf("parsing the magnet: %v", err)
+			}
+			if ids, err := MagnetURIInfoHashes(formMagnet); err != nil || ids.TorrentID() != hash {
+				t.Errorf("MagnetURIInfoHashes(%s) = %+v, %v", formMagnet, ids, err)
+			}
+			if _, err = c.AddNewTorrents(ctx, nil, []*url.URL{formMagnet}, &AddNewTorrentsOptions{Stopped: Bool(true)}); err != nil {
+				t.Errorf("AddNewTorrents (%s): %v", formMagnet, err)
+			} else if _, ok := waitTorrent(t, c, ctx, hash, nil, torrentStateTimeout); !ok {
+				t.Errorf("magnet %s not added", formMagnet)
+			}
+		}
+		if err := c.DeleteTorrents(ctx, hashes, true); err != nil {
+			t.Fatalf("DeleteTorrents: %v", err)
+		}
+	})
+
+	// ── v2 and hybrid torrents: the ID rules (T2, D-2) ──────
+	t.Run("hybrid_torrent_ids", func(t *testing.T) {
+		build, err := c.GetBuildInfo(ctx)
+		if err != nil {
+			t.Fatalf("GetBuildInfo: %v", err)
+		}
+		libtorrent2 := !strings.HasPrefix(build.LibTorrent, "1.")
+		suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+		hybrid, hybridHashes := generatedBitTorrentV2File("qbtapi-hybrid-"+suffix, true)
+		v2Only, v2Hashes := generatedBitTorrentV2File("qbtapi-v2-"+suffix, false)
+		if local, err := TorrentFileInfoHashes(hybrid); err != nil || local != hybridHashes {
+			t.Fatalf("TorrentFileInfoHashes of the hybrid torrent: %+v, %v; want %+v", local, err, hybridHashes)
+		}
+		t.Cleanup(func() {
+			_ = c.DeleteTorrents(ctx, []string{hybridHashes.V1, hybridHashes.TorrentID(), v2Hashes.TorrentID()}, true)
+		})
+		result, err := c.AddNewTorrents(ctx, map[string][]byte{"hybrid.torrent": hybrid}, nil, &AddNewTorrentsOptions{Stopped: Bool(true)})
+		if err != nil {
+			t.Fatalf("AddNewTorrents (hybrid): %v", err)
+		}
+		// libtorrent ≥ 2.0: the truncated v2 hash; libtorrent 1.2: the v1 hash, no v2 hash at all
+		wantID, wantV2 := hybridHashes.TorrentID(), hybridHashes.V2
+		if !libtorrent2 {
+			wantID, wantV2 = hybridHashes.V1, ""
+		}
+		ti, ok := waitTorrent(t, c, ctx, wantID, nil, torrentStateTimeout)
+		if !ok {
+			t.Fatalf("hybrid torrent not listed under %s (libtorrent %s)", wantID, build.LibTorrent)
+		}
+		if ti.Hash != wantID || ti.InfoHashV1 != hybridHashes.V1 || ti.InfoHashV2 != wantV2 {
+			t.Errorf("hybrid torrent on libtorrent %s: hash %s, v1 %q, v2 %q; want %s, %q, %q", build.LibTorrent, ti.Hash, ti.InfoHashV1, ti.InfoHashV2,
+				wantID, hybridHashes.V1, wantV2)
+		}
+		if atLeast52 && !slices.Equal(result.AddedTorrentIDs, []string{wantID}) {
+			t.Errorf("AddedTorrentIDs of the hybrid torrent: %q, want %q", result.AddedTorrentIDs, wantID)
+		}
+		// a v2-only torrent: refused by libtorrent 1.2 (a 415 after the local check)
+		_, err = c.AddNewTorrents(ctx, map[string][]byte{"v2.torrent": v2Only}, nil, &AddNewTorrentsOptions{Stopped: Bool(true)})
+		switch {
+		case libtorrent2 && err != nil:
+			t.Errorf("AddNewTorrents (v2 only, libtorrent %s): %v", build.LibTorrent, err)
+		case libtorrent2:
+			if ti, ok := waitTorrent(t, c, ctx, v2Hashes.TorrentID(), nil, torrentStateTimeout); !ok || ti.InfoHashV1 != "" || ti.InfoHashV2 != v2Hashes.V2 {
+				t.Errorf("v2-only torrent not listed under %s with its v2 hash only: %+v", v2Hashes.TorrentID(), ti)
+			}
+		case !isHTTPStatus(err, http.StatusUnsupportedMediaType):
+			t.Errorf("AddNewTorrents (v2 only, libtorrent %s): %v, want a 415 HTTPError", build.LibTorrent, err)
+		}
+		if err = c.DeleteTorrents(ctx, []string{wantID, v2Hashes.TorrentID()}, true); err != nil {
+			t.Fatalf("DeleteTorrents: %v", err)
+		}
+	})
+
+	// ── tags: removing none is refused, clearing removes them all (the tags stay defined) ──
+	t.Run("tags_remove_and_clear", func(t *testing.T) {
+		data, hash := generatedTorrentFile("qbtapi-tags-clear-" + strconv.FormatInt(time.Now().UnixNano(), 10))
+		tags := []string{"qbtapi-clear-1", "qbtapi-clear-2"}
+		t.Cleanup(func() {
+			_ = c.DeleteTorrents(ctx, []string{hash}, true)
+			_ = c.DeleteTags(ctx, tags)
+		})
+		if _, err := c.AddNewTorrents(ctx, map[string][]byte{"tags.torrent": data}, nil, &AddNewTorrentsOptions{Stopped: Bool(true), Tags: tags}); err != nil {
+			t.Fatalf("AddNewTorrents: %v", err)
+		}
+		hasTags := func(want []string) func(TorrentInfo) bool {
+			return func(ti TorrentInfo) bool { return slices.Equal(slices.Sorted(slices.Values(ti.Tags)), want) }
+		}
+		if ti, ok := waitTorrent(t, c, ctx, hash, hasTags(tags), torrentStateTimeout); !ok {
+			t.Fatalf("torrent without its tags: %+v", ti)
+		}
+		// an empty list would remove every tag (the server reads it so): refused
+		for _, none := range [][]string{nil, {}, {""}, {" ", ""}} {
+			if err := c.RemoveTorrentTags(ctx, []string{hash}, none); err == nil {
+				t.Errorf("RemoveTorrentTags(%q): expected an error", none)
+			}
+		}
+		if ti, ok := waitTorrent(t, c, ctx, hash, hasTags(tags), 0); !ok {
+			t.Errorf("tags removed by a refused RemoveTorrentTags: %+v", ti)
+		}
+		if err := c.RemoveTorrentTags(ctx, []string{hash}, tags[:1]); err != nil {
+			t.Fatalf("RemoveTorrentTags: %v", err)
+		}
+		if ti, ok := waitTorrent(t, c, ctx, hash, hasTags(tags[1:]), torrentStateTimeout); !ok {
+			t.Errorf("RemoveTorrentTags(%q): tags %q", tags[:1], ti.Tags)
+		}
+		if err := c.ClearTorrentTags(ctx, []string{hash}); err != nil {
+			t.Fatalf("ClearTorrentTags: %v", err)
+		}
+		if ti, ok := waitTorrent(t, c, ctx, hash, hasTags(nil), torrentStateTimeout); !ok {
+			t.Errorf("ClearTorrentTags: tags %q left", ti.Tags)
+		}
+		if defined, err := c.GetTags(ctx); err != nil || !slices.Contains(defined, tags[0]) || !slices.Contains(defined, tags[1]) {
+			t.Errorf("tags no longer defined after ClearTorrentTags: %q (%v)", defined, err)
+		}
+	})
+
+	// ── removing a tracker from every torrent: "*" (N4) ─────
+	t.Run("remove_trackers_all_torrents", func(t *testing.T) {
+		data, hash := generatedTorrentFile("qbtapi-trackers-all-" + strconv.FormatInt(time.Now().UnixNano(), 10))
+		t.Cleanup(func() { _ = c.DeleteTorrents(ctx, []string{hash}, true) })
+		if _, err := c.AddNewTorrents(ctx, map[string][]byte{"trackers.torrent": data}, nil, &AddNewTorrentsOptions{Stopped: Bool(true)}); err != nil {
+			t.Fatalf("AddNewTorrents: %v", err)
+		}
+		if _, ok := waitTorrent(t, c, ctx, hash, nil, torrentStateTimeout); !ok {
+			t.Fatal("torrent not added")
+		}
+		const extra = "http://127.0.0.1:1/qbtapi-all-torrents/announce"
+		if err := c.AddTorrentTrackers(ctx, []string{hash}, [][]string{{extra}}); err != nil {
+			t.Fatalf("AddTorrentTrackers: %v", err)
+		}
+		hasTracker := func() bool {
+			trackers, err := c.GetTorrentTrackers(ctx, hash)
+			if err != nil {
+				t.Fatalf("GetTorrentTrackers: %v", err)
+			}
+			return slices.ContainsFunc(trackers, func(tracker TorrentTracker) bool { return tracker.URL == extra })
+		}
+		for deadline := time.Now().Add(torrentStateTimeout); !hasTracker(); time.Sleep(200 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("tracker not added")
+			}
+		}
+		err := c.RemoveTorrentTrackers(ctx, []string{AllTorrents}, []string{extra})
+		if !atLeast51 {
+			if !isHTTPStatus(err, http.StatusNotFound) {
+				t.Errorf("RemoveTorrentTrackers(AllTorrents) on qBittorrent 5.0: %v, want a 404 HTTPError", err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("RemoveTorrentTrackers(AllTorrents): %v", err)
+		}
+		for deadline := time.Now().Add(torrentStateTimeout); hasTracker(); time.Sleep(200 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("RemoveTorrentTrackers(AllTorrents): the tracker is still there")
+			}
 		}
 	})
 
@@ -1790,8 +1985,8 @@ func validateTorrentGenericProperties(t *testing.T, props TorrentGenericProperti
 	if props.SavePath == "" {
 		t.Fatalf("%s: SavePath is empty", label)
 	}
-	if props.AdditionDate.IsZero() {
-		t.Fatalf("%s: AdditionDate is zero", label)
+	if props.AddedOn.IsZero() {
+		t.Fatalf("%s: AddedOn is zero", label)
 	}
 	if props.CreationDate.IsZero() {
 		t.Fatalf("%s: CreationDate is zero", label)
@@ -2246,7 +2441,8 @@ func testUndocumentedTorrentEndpoints(t *testing.T, c *Client, ctx context.Conte
 	if !atLeast52 {
 		_, err = c.FetchTorrentMetadata(ctx, "magnet:?xt=urn:btih:"+hash, "")
 		expectMissing("FetchTorrentMetadata", err)
-		_, err = c.ParseTorrentMetadata(ctx, map[string][]byte{"test.torrent": []byte("d4:infode")})
+		parsed, _ := generatedTorrentFile("qbtapi-parse-missing") // a valid file: the library checks it before sending
+		_, err = c.ParseTorrentMetadata(ctx, map[string][]byte{"test.torrent": parsed})
 		expectMissing("ParseTorrentMetadata", err)
 		_, err = c.SaveTorrentMetadata(ctx, hash)
 		expectMissing("SaveTorrentMetadata", err)
@@ -2269,7 +2465,7 @@ func testTorrentMetadataScenario(t *testing.T, c *Client, ctx context.Context, a
 	checkMetadata := func(label string, meta TorrentMetadata, fixture fixtureTorrent) {
 		t.Helper()
 		want := fixture.metainfo(t)
-		if meta.Hash != fixture.hash || meta.InfohashV1 != fixture.hash || meta.InfohashV2 != "" || meta.Info == nil {
+		if meta.Hash != fixture.hash || meta.InfoHashV1 != fixture.hash || meta.InfoHashV2 != "" || meta.Info == nil {
 			t.Fatalf("%s: unexpected metadata %+v (want the fixture %s)", label, meta, fixture.name)
 		}
 		info := meta.Info
@@ -2409,7 +2605,7 @@ func testTorrentMetadataScenario(t *testing.T, c *Client, ctx context.Context, a
 	}
 	for i, file := range contents {
 		if file.Priority != priorities[i] {
-			t.Errorf("FilePriorities: file %d %s has priority %v, want %v", i, file.Name, file.Priority, priorities[i])
+			t.Errorf("FilePriorities: file %d %s has priority %v, want %v", i, file.Path, file.Priority, priorities[i])
 		}
 	}
 	if got, err := c.GetTorrentSSLParameters(ctx, hash); err != nil || !sameSSLParameters(got, sslParams) {
@@ -2505,10 +2701,10 @@ func testTorrentMetadataScenario(t *testing.T, c *Client, ctx context.Context, a
 			t.Fatalf("DownloadTorrentFile: %d bytes starting with %x, want the %d bytes of %s", len(byIndex), byIndex[:min(len(byIndex), 8)], len(want), files[0].path)
 		}
 		byPath := readFile("DownloadTorrentFileByPath", func() (io.ReadCloser, error) {
-			return c.DownloadTorrentFileByPath(ctx, hash, contents[1].Name)
+			return c.DownloadTorrentFileByPath(ctx, hash, contents[1].Path)
 		})
-		if want := fixtureContent(files[1].path, files[1].size); contents[1].Name != files[1].path || !bytes.Equal(byPath, want) {
-			t.Fatalf("DownloadTorrentFileByPath(%s): %d bytes, want the %d bytes of %s", contents[1].Name, len(byPath), len(want), files[1].path)
+		if want := fixtureContent(files[1].path, files[1].size); contents[1].Path != files[1].path || !bytes.Equal(byPath, want) {
+			t.Fatalf("DownloadTorrentFileByPath(%s): %d bytes, want the %d bytes of %s", contents[1].Path, len(byPath), len(want), files[1].path)
 		}
 		if _, err = c.DownloadTorrentFile(ctx, hash, 99); !isHTTPStatus(err, http.StatusConflict) {
 			t.Errorf("DownloadTorrentFile (out of bounds): expected a 409 HTTPError, got %v", err)
@@ -2540,7 +2736,7 @@ func testTorrentMetadataScenario(t *testing.T, c *Client, ctx context.Context, a
 		if fetched, err = c.FetchTorrentMetadata(ctx, magnet, ""); err != nil {
 			t.Fatalf("FetchTorrentMetadata (magnet): %v", err)
 		}
-		if fetched.Hash != hash || fetched.InfohashV1 != hash {
+		if fetched.Hash != hash || fetched.InfoHashV1 != hash {
 			t.Fatalf("FetchTorrentMetadata (magnet): unexpected hashes %+v", fetched)
 		}
 		if fetched.Info != nil {

@@ -96,7 +96,7 @@ type LogFilters struct {
 	Info        *bool // Include info messages (default: true)
 	Warning     *bool // Include warning messages (default: true)
 	Critical    *bool // Include critical messages (default: true)
-	LastKnownID *int  // Exclude messages with "message id" <= last_known_id (default: -1)
+	LastKnownID *int  // Exclude messages with "message id" <= last_known_id (default: -1; a 32 bits int for the server)
 }
 
 func (lf LogFilters) getLowLevelRepr() (params map[string]string) {
@@ -119,11 +119,17 @@ func (lf LogFilters) getLowLevelRepr() (params map[string]string) {
 	return
 }
 
-// GetLog returns the qBittorrent log entries. filters are optional and can be nil.
+// GetLog returns the qBittorrent log entries. filters are optional and can be nil. The server reads
+// LastKnownID as a 32 bits int (a bigger one as -1, every entry): a value out of that range is refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-log
 func (c *Client) GetLog(ctx context.Context, filters *LogFilters) (entries []LogEntry, err error) {
 	var params map[string]string
 	if filters != nil {
+		if filters.LastKnownID != nil {
+			if err = checkInt32Parameter("LastKnownID", int64(*filters.LastKnownID)); err != nil {
+				return
+			}
+		}
 		params = filters.getLowLevelRepr()
 	}
 	req, err := c.requestBuild(ctx, "GET", logAPIName, "main", params, nil)
@@ -184,7 +190,7 @@ func (ple PeerLogEntry) MarshalJSON() ([]byte, error) {
 
 // PeerLogFilters contains optional filters for the GetPeerLog request.
 type PeerLogFilters struct {
-	LastKnownID *int // Exclude messages with "message id" <= last_known_id (default: -1)
+	LastKnownID *int // Exclude messages with "message id" <= last_known_id (default: -1; a 32 bits int for the server)
 }
 
 func (plf PeerLogFilters) getLowLevelRepr() (params map[string]string) {
@@ -195,11 +201,17 @@ func (plf PeerLogFilters) getLowLevelRepr() (params map[string]string) {
 	return
 }
 
-// GetPeerLog returns the peer log entries. filters are optional and can be nil.
+// GetPeerLog returns the peer log entries. filters are optional and can be nil. The server reads LastKnownID
+// as a 32 bits int (a bigger one as -1, every entry): a value out of that range is refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-peer-log
 func (c *Client) GetPeerLog(ctx context.Context, filters *PeerLogFilters) (entries []PeerLogEntry, err error) {
 	var params map[string]string
 	if filters != nil {
+		if filters.LastKnownID != nil {
+			if err = checkInt32Parameter("LastKnownID", int64(*filters.LastKnownID)); err != nil {
+				return
+			}
+		}
 		params = filters.getLowLevelRepr()
 	}
 	req, err := c.requestBuild(ctx, "GET", logAPIName, "peers", params, nil)

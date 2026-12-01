@@ -177,7 +177,7 @@ func TestTransferDomain(t *testing.T) {
 			}
 		}()
 		kib := func(n float64) Speed { return Speed{cunits.Speed{Bits: cunits.ImportInBytes(n * 1024)}} }
-		want := SpeedLimits{UploadLimit: kib(100), DownloadLimit: UnlimitedSpeedLimit(), AlternativeUploadLimit: kib(30), AlternativeDownloadLimit: kib(40)}
+		want := SpeedLimits{UploadSpeedLimit: kib(100), DownloadSpeedLimit: UnlimitedSpeedLimit(), AlternativeUploadSpeedLimit: kib(30), AlternativeDownloadSpeedLimit: kib(40)}
 		if err := c.SetSpeedLimits(ctx, want); err != nil {
 			t.Fatalf("SetSpeedLimits: %v", err)
 		}

@@ -29,6 +29,7 @@ func exampleClient() (ctx context.Context, client *qbtapi.Client) {
 
 // README: "Usage".
 func Example() {
+	ctx := context.Background() // bound the calls of a long running program with deadlines (context.WithTimeout)
 	// Parse endpoint
 	endpoint, err := url.Parse("http://127.0.0.1:8080")
 	if err != nil {
@@ -39,19 +40,19 @@ func Example() {
 		panic(err)
 	}
 	defer func() {
-		// Logout when done to clear the session on the server side
-		if err = client.Logout(context.TODO()); err != nil {
+		// Logout when done to clear the session on the server side (no error without a session)
+		if err = client.Logout(ctx); err != nil {
 			panic(err)
 		}
 	}()
 
 	// Get versions
-	appVersion, err := client.GetApplicationVersion(context.TODO())
+	appVersion, err := client.GetApplicationVersion(ctx)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("qBittorrent application version: %s\n", appVersion)
-	apiVersion, err := client.GetAPIVersion(context.TODO())
+	apiVersion, err := client.GetAPIVersion(ctx)
 	if err != nil {
 		panic(err)
 	}
@@ -60,19 +61,19 @@ func Example() {
 	if !appVersion.AtLeast(qbtapi.MinSupportedQBittorrentVersion) { // compares the numbers, not the strings
 		fmt.Println("this qBittorrent is older than the oldest supported release")
 	}
-	buildInfos, err := client.GetBuildInfo(context.TODO())
+	buildInfos, err := client.GetBuildInfo(ctx)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("qBittorrent build info: %+v\n", buildInfos)
 
 	// App prefs (only the fields set are sent: the others keep their value)
-	appPrefs, err := client.GetApplicationPreferences(context.TODO())
+	appPrefs, err := client.GetApplicationPreferences(ctx)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("default save path: %s, queueing: %t\n", *appPrefs.SavePath, *appPrefs.QueueingEnabled)
-	err = client.SetApplicationPreferences(context.TODO(), qbtapi.ApplicationPreferences{
+	err = client.SetApplicationPreferences(ctx, qbtapi.ApplicationPreferences{
 		QueueingEnabled: qbtapi.Bool(true),
 	})
 	if err != nil {
@@ -81,7 +82,7 @@ func Example() {
 	fmt.Println("Prefs set.")
 
 	// Torrents listing
-	torrents, err := client.GetTorrentList(context.TODO(), &qbtapi.TorrentListFilters{
+	torrents, err := client.GetTorrentList(ctx, &qbtapi.TorrentListFilters{
 		State: qbtapi.FilterStateActive.Ptr(),
 	})
 	if err != nil {
@@ -102,7 +103,7 @@ func Example() {
 		panic(err)
 	}
 	const exampleTag = "qbtapi-example" // marks the torrents added here
-	result, err := client.AddNewTorrents(context.TODO(), files, []*url.URL{trURL}, &qbtapi.AddNewTorrentsOptions{
+	result, err := client.AddNewTorrents(ctx, files, []*url.URL{trURL}, &qbtapi.AddNewTorrentsOptions{
 		Stopped:       qbtapi.Bool(true),
 		ContentLayout: qbtapi.ContentLayoutSubfolder.Ptr(),
 		Tags:          []string{exampleTag},
@@ -115,7 +116,7 @@ func Example() {
 	time.Sleep(3 * time.Second) // the torrent added by URL is downloaded asynchronously
 
 	// Delete the torrents added above (and only them), with their files
-	torrents, err = client.GetTorrentList(context.TODO(), &qbtapi.TorrentListFilters{Tag: qbtapi.String(exampleTag)})
+	torrents, err = client.GetTorrentList(ctx, &qbtapi.TorrentListFilters{Tag: qbtapi.String(exampleTag)})
 	if err != nil {
 		panic(err)
 	}
@@ -124,11 +125,11 @@ func Example() {
 		hashes[index] = torrent.Hash
 	}
 	if len(hashes) > 0 {
-		if err = client.DeleteTorrents(context.TODO(), hashes, true); err != nil {
+		if err = client.DeleteTorrents(ctx, hashes, true); err != nil {
 			panic(err)
 		}
 	}
-	if err = client.DeleteTags(context.TODO(), []string{exampleTag}); err != nil {
+	if err = client.DeleteTags(ctx, []string{exampleTag}); err != nil {
 		panic(err)
 	}
 	fmt.Printf("Deleted %d torrents\n", len(hashes))
@@ -179,7 +180,7 @@ func Example_shareLimits() {
 		RatioLimit:               qbtapi.Float64(2),
 		SeedingTimeLimit:         qbtapi.Duration(48 * time.Hour),
 		InactiveSeedingTimeLimit: qbtapi.Duration(qbtapi.NoSeedingTimeLimit),
-		Action:                   qbtapi.ShareLimitActionStop.Ptr(), // qBittorrent >= 5.2
+		ShareLimitAction:         qbtapi.ShareLimitActionStop.Ptr(), // qBittorrent >= 5.2
 	}
 	if err := client.SetTorrentShareLimits(ctx, []string{hash}, limits); err != nil {
 		panic(err)
@@ -220,13 +221,21 @@ func Example_incrementalSync() {
 	ctx, client := exampleClient()
 
 	var state qbtapi.MainData
-	for range time.Tick(2 * time.Second) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done(): // the program stops polling
+			return
+		case <-ticker.C:
+		}
 		pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second) // a frozen server fails the poll
 		delta, err := client.SyncMainData(pollCtx, &state)
 		cancel()
 		if err != nil {
-			fmt.Println("poll failed:", err) // e.g. the server restarts: the next poll asks for a full update
-			time.Sleep(5 * time.Second)      // back off a little
+			// the state is unchanged: the next poll asks again for the changes since its last response (a server
+			// that lost it, e.g. after a restart, answers a full update)
+			fmt.Println("poll failed:", err)
 			continue
 		}
 		for hash := range delta.Torrents {
@@ -246,7 +255,10 @@ func Example_clientOptions() {
 		panic(err)
 	}
 
-	customHTTP := &http.Client{Timeout: 30 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 30 * time.Second // a frozen server fails the call (a streamed download is not cut)
+	transport.IdleConnTimeout = 5 * time.Second        // the server closes the connections idle for 7 seconds
+	customHTTP := &http.Client{Transport: transport}
 	client, err := qbtapi.New(endpoint, qbtapi.PasswordAuth("admin", "password"),
 		qbtapi.WithHTTPClient(customHTTP),
 		qbtapi.WithUserAgent("my-app/1.0"),

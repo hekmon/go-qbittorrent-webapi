@@ -54,6 +54,16 @@ func Bits(value cunits.Bits) *cunits.Bits {
 	return &value
 }
 
+// checkInt32Parameter refuses a parameter value the server reads as a 32 bits int (QString::toInt,
+// Utils::String::parseInt): out of that range the conversion fails and the server silently reads 0 or its
+// default instead (e.g. 0, "every job", for a search job ID).
+func checkInt32Parameter(name string, value int64) (err error) {
+	if value < math.MinInt32 || value > math.MaxInt32 {
+		err = fmt.Errorf("%s %d is out of the range the server reads (a 32 bits integer: %d to %d)", name, value, math.MinInt32, math.MaxInt32)
+	}
+	return
+}
+
 // isASCIIControl reports whether r is an ASCII control character (a line break, a tab, NUL, DEL, ...).
 func isASCIIControl(r rune) bool {
 	return r < ' ' || r == 0x7f
@@ -119,7 +129,7 @@ func (s Speed) IsUnlimited() bool {
 }
 
 // Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model (e.g.
-// AddNewTorrentsOptions.UploadLimit).
+// AddNewTorrentsOptions.UploadSpeedLimit).
 func (s Speed) Ptr() *Speed {
 	return &s
 }

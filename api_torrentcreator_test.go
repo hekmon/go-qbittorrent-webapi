@@ -47,8 +47,10 @@ func TestTorrentCreatorDomain(t *testing.T) {
 		}
 		encoded := encodedKeys(t, task)
 		want := raw[0].(map[string]any)
-		if trackers, _ := want["trackers"].([]any); len(trackers) == 1 && trackers[0] == "" {
-			delete(want, "trackers") // the server sends [""] for no tracker: decoded as nil, not encoded
+		for _, key := range []string{"trackers", "urlSeeds"} {
+			if urls, _ := want[key].([]any); len(urls) == 1 && urls[0] == "" {
+				delete(want, key) // the server sends [""] for no tracker (no web seed): decoded as nil, not encoded
+			}
 		}
 		if !atLeast53 {
 			for _, key := range []string{"timeAdded", "timeStarted", "timeFinished"} {
@@ -117,7 +119,7 @@ func TestTorrentCreatorDomain(t *testing.T) {
 			Source:       String("qbtapi-source"),
 			Trackers: [][]string{{"http://tracker1.example/announce"}, {"http://tracker2.example/announce",
 				"http://tracker3.example/caf\u00e9/announce?x=1|2", "http://tracker4.example/a%2Bb/announce"}},
-			URLSeeds: []string{"http://seed.example/file", "http://seed.example/my file"},
+			WebSeeds: []string{"http://seed.example/file", "http://seed.example/my file"},
 		}
 		// the URLs the server stores: qBittorrent ≥ 5.2 decodes their percent-escapes once more (the library
 		// escapes the characters a URI cannot contain, the given "%2B" is decoded), 5.0 and 5.1 do not
@@ -141,7 +143,7 @@ func TestTorrentCreatorDomain(t *testing.T) {
 		task := waitTask(t, taskID)
 		if task.Status != TorrentCreatorTaskFinished || task.ID != taskID || task.SourcePath != source || !task.Private ||
 			task.Comment != "qbtapi comment" || task.PieceSize.Bytes() != pieceSize || task.TimeFinished.Before(task.TimeAdded) ||
-			!reflect.DeepEqual(task.Trackers, storedTrackers) || !reflect.DeepEqual(task.URLSeeds, storedSeeds) {
+			!reflect.DeepEqual(task.Trackers, storedTrackers) || !reflect.DeepEqual(task.WebSeeds, storedSeeds) {
 			t.Fatalf("finished task: %+v", task)
 		}
 		if atLeast53 != (task.IgnoreDotfiles != nil) {
@@ -262,7 +264,7 @@ func TestTorrentCreatorDomain(t *testing.T) {
 				t.Errorf("%s: added torrent IDs %v, want [%s]", format, result.AddedTorrentIDs, id)
 			}
 			torrent, found := waitTorrent(t, c, ctx, id, nil, torrentStateTimeout)
-			if !found || torrent.Hash != id || torrent.InfohashV1 != hashes.V1 || torrent.InfohashV2 != hashes.V2 {
+			if !found || torrent.Hash != id || torrent.InfoHashV1 != hashes.V1 || torrent.InfoHashV2 != hashes.V2 {
 				t.Errorf("%s: the server identifies the torrent %+v as %+v", format, hashes, torrent)
 			} else if magnetHashes, err := MagnetURIInfoHashes(torrent.MagnetURI); err != nil || magnetHashes != hashes {
 				t.Errorf("%s: info hashes of the magnet URI %s: %+v (%v), want %+v", format, torrent.MagnetURI, magnetHashes, err, hashes)

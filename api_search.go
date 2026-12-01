@@ -118,11 +118,26 @@ func (c *Client) StartSearch(ctx context.Context, pattern string, plugins []stri
 	Stop search
 */
 
-// StopSearch stops a running search job. An unknown job gives a 404 HTTPError.
+// searchJobIDParameter encodes a search job ID: the server reads it as a 32 bits int, and reads a bigger one
+// as 0 (every job for search/status, no job for the others).
+func searchJobIDParameter(id int) (encoded string, err error) {
+	if err = checkInt32Parameter("search job ID", int64(id)); err != nil {
+		return
+	}
+	encoded = strconv.Itoa(id)
+	return
+}
+
+// StopSearch stops a running search job (its results stay available until DeleteSearch). An unknown job gives
+// a 404 HTTPError; stopping a job already stopped succeeds.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#stop-search
 func (c *Client) StopSearch(ctx context.Context, id int) (err error) {
+	encodedID, err := searchJobIDParameter(id)
+	if err != nil {
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "stop", map[string]string{
-		"id": strconv.Itoa(id),
+		"id": encodedID,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -166,21 +181,29 @@ type SearchJob struct {
 }
 
 // GetSearchStatus returns the status of the search job id. An unknown job gives a 404 HTTPError. The server
-// gives every job a positive ID: id must be positive (the server reads 0 as "every job", see GetSearchStatuses).
+// gives every job a positive ID of 32 bits: id must be positive (the server reads 0 as "every job", see
+// GetSearchStatuses) and at most 2147483647 (the server reads a bigger one as 0).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-search-status
 func (c *Client) GetSearchStatus(ctx context.Context, id int) (job SearchJob, err error) {
 	if id <= 0 {
 		err = fmt.Errorf("search job ID must be positive (got %d)", id)
 		return
 	}
+	encodedID, err := searchJobIDParameter(id)
+	if err != nil {
+		return
+	}
 	jobs, err := c.getSearchStatuses(ctx, map[string]string{
-		"id": strconv.Itoa(id),
+		"id": encodedID,
 	})
 	if err != nil {
 		return
 	}
-	if len(jobs) != 1 {
-		err = fmt.Errorf("expected the status of 1 search job, the server returned %d", len(jobs))
+	if len(jobs) != 1 || jobs[0].ID != id {
+		err = fmt.Errorf("expected the status of the search job %d, the server returned %d jobs", id, len(jobs))
+		if len(jobs) == 1 {
+			err = fmt.Errorf("expected the status of the search job %d, the server returned the job %d", id, jobs[0].ID)
+		}
 		return
 	}
 	job = jobs[0]
@@ -226,8 +249,8 @@ type SearchResult struct {
 	FileName       string      `json:"fileName"`   // Name of the file
 	FileSize       cunits.Bits `json:"-"`          // Size of the file (0 if unknown: the server sends -1 or 0)
 	FileURL        string      `json:"fileUrl"`    // Torrent download link (usually either .torrent file or magnet link)
-	NumLeechers    int         `json:"nbLeechers"` // Number of leechers, -1 if unknown
-	NumSeeders     int         `json:"nbSeeders"`  // Number of seeders, -1 if unknown
+	NumLeeches     int64       `json:"nbLeechers"` // Number of leechers, -1 if unknown (64 bits: the server keeps any integer the plugin prints)
+	NumSeeds       int64       `json:"nbSeeders"`  // Number of seeders, -1 if unknown (64 bits, as NumLeeches)
 	SiteURL        string      `json:"siteUrl"`    // URL of the torrent site
 	// undocumented
 	EngineName string `json:"engineName"` // Name of the plugin that found the result
@@ -273,11 +296,21 @@ func (sr SearchResult) MarshalJSON() ([]byte, error) {
 // GetSearchResults returns the results of the search job id, from offset (0 for the first result; a negative
 // offset counts from the end, e.g. -10 for the 10 last results) and at most limit of them (0, or a negative
 // limit, for every result). An offset beyond the number of results (or before the first one) gives a 409
-// HTTPError, an unknown job a 404 HTTPError. SearchResults.Total is always the total number of results.
+// HTTPError, an unknown job a 404 HTTPError. SearchResults.Total is always the total number of results. The
+// server reads the three values as 32 bits ints (a bigger one as 0): a value out of that range is refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-search-results
 func (c *Client) GetSearchResults(ctx context.Context, id, limit, offset int) (results SearchResults, err error) {
+	encodedID, err := searchJobIDParameter(id)
+	if err != nil {
+		return
+	}
+	for name, value := range map[string]int{"limit": limit, "offset": offset} {
+		if err = checkInt32Parameter(name, int64(value)); err != nil {
+			return
+		}
+	}
 	params := map[string]string{
-		"id": strconv.Itoa(id),
+		"id": encodedID,
 	}
 	// 0 is the server default of both (absent parameters read as 0)
 	if limit != 0 {
@@ -304,8 +337,12 @@ func (c *Client) GetSearchResults(ctx context.Context, id, limit, offset int) (r
 // DeleteSearch deletes a search job. An unknown job gives a 404 HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#delete-search
 func (c *Client) DeleteSearch(ctx context.Context, id int) (err error) {
+	encodedID, err := searchJobIDParameter(id)
+	if err != nil {
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", searchAPIName, "delete", map[string]string{
-		"id": strconv.Itoa(id),
+		"id": encodedID,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -387,11 +424,23 @@ func (c *Client) InstallSearchPlugins(ctx context.Context, sources []string) (er
 	Uninstall search plugin
 */
 
+// searchPluginNameWildcards are the characters the server reads as wildcards in the name of a plugin to
+// uninstall: it deletes the files of the plugins folder matching "<name>.*" (QDirIterator name filter).
+const searchPluginNameWildcards = "*?[]"
+
 // UninstallSearchPlugins uninstalls one or more search plugins by name (search/uninstallPlugin). The server
 // reports no failure (an unknown plugin is ignored, the others only show in the server log): list the plugins
-// to check (GetSearchPlugins). A name containing "|" (the separator of the list) is refused.
+// to check (GetSearchPlugins). A name containing "|" (the separator of the list) is refused, and so is a name
+// containing a wildcard ("*", "?", "[" or "]"): the server deletes the files matching "<name>.*" in its
+// plugins folder, which would remove other plugins (every v5 version).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#uninstall-search-plugin
 func (c *Client) UninstallSearchPlugins(ctx context.Context, names []string) (err error) {
+	for _, name := range names {
+		if strings.ContainsAny(name, searchPluginNameWildcards) {
+			err = fmt.Errorf("invalid names: plugin name %q contains a wildcard (%q): the server would delete the other plugins it matches", name, searchPluginNameWildcards)
+			return
+		}
+	}
 	pluginNames, err := searchPluginNamesParameter(names)
 	if err != nil {
 		err = fmt.Errorf("invalid names: %w", err)

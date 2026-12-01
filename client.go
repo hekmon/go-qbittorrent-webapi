@@ -1,6 +1,7 @@
 package qbtapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -42,9 +43,14 @@ const (
 // HTTP client (see New): a frozen server fails the call instead of blocking it forever.
 const defaultResponseHeaderTimeout = 30 * time.Second
 
+// defaultIdleConnTimeout closes the idle connections of the default HTTP client before the server does: every
+// v5 server drops a connection idle for 7 seconds (base/http/server.cpp KEEP_ALIVE_DURATION), and a POST sent on
+// a connection the server is closing fails with an EOF (the Go HTTP client only retries the idempotent requests).
+const defaultIdleConnTimeout = 5 * time.Second
+
 // New returns an initialized and ready to use Client.
 // auth is required: build it with PasswordAuth, APIKeyAuth, BasicAuth or NoAuth.
-// Use opts to customize the client behavior, e.g. WithHTTPClient or WithUserAgent.
+// Use opts to customize the client behavior, e.g. WithHTTPClient or WithUserAgent (a nil option is ignored).
 // New sends no request: the first request authenticates (PasswordAuth logs in then).
 //
 // apiEndpoint is the URL the WebUI is served at (e.g. http://127.0.0.1:8080, or https://example.com/qbittorrent
@@ -59,8 +65,9 @@ const defaultResponseHeaderTimeout = 30 * time.Second
 // The default HTTP client waits at most 30 seconds for the response headers of each request
 // (http.Transport.ResponseHeaderTimeout): a frozen server makes the call fail instead of blocking forever. It
 // does not bound the upload of a request body (e.g. large .torrent files) nor the reading of a response body
-// (the streamed downloads are not cut). Bound every call with a context deadline anyway, and use
-// WithHTTPClient to choose other limits.
+// (the streamed downloads are not cut). It closes the connections idle for 5 seconds, before the server drops
+// them (7 seconds). Bound every call with a context deadline anyway, and use WithHTTPClient to choose other
+// limits.
 func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err error) {
 	// handle url
 	if apiEndpoint == nil {
@@ -69,6 +76,11 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 	}
 	copiedURL, err := url.Parse(apiEndpoint.String())
 	if err != nil {
+		// the error of url.Parse quotes the URL, whose query or user info may carry a secret: keep its cause only
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		err = fmt.Errorf("parsing API endpoint URL failed: %w", err)
 		return
 	}
@@ -85,17 +97,28 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 	defaultClient := cleanhttp.DefaultPooledClient() // a new transport, owned by this client
 	if transport, isTransport := defaultClient.Transport.(*http.Transport); isTransport {
 		transport.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+		transport.IdleConnTimeout = defaultIdleConnTimeout
 	}
+	apiKey := auth.apiKey()
+	endpointQuery := copiedURL.RawQuery
+	copiedURL.RawQuery = ""
 	c = &Client{
-		url:       copiedURL,
-		client:    defaultClient,
-		userAgent: userAgentValue,
-		auth:      auth,
-		apiKey:    auth.apiKey,
+		url:                copiedURL,
+		endpointQuery:      &endpointQuery,
+		client:             defaultClient,
+		userAgent:          userAgentValue,
+		auth:               auth,
+		apiKey:             &apiKey,
+		rotationLock:       newSemaphore(),
+		loginLock:          newSemaphore(),
+		sessionCookieNames: map[string]bool{},
+		peersLock:          newSemaphore(),
 	}
 	// apply options
 	for _, opt := range opts {
-		opt(c)
+		if opt != nil { // e.g. an option variable set only in some configurations
+			opt(c)
+		}
 	}
 	if c.client == nil {
 		c = nil
@@ -115,7 +138,7 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 	}
 	httpClient.CheckRedirect = redirectPolicy(httpClient.CheckRedirect)
 	c.client = &httpClient
-	// the logins are sent without the session cookie (see requestSend): the same client, without its jar
+	// the logins are sent without the session cookies (see requestSend): the same client, without its jar
 	loginClient := httpClient
 	loginClient.Jar = nil
 	c.loginClient = &loginClient
@@ -176,19 +199,24 @@ func redirectPolicy(userPolicy func(*http.Request, []*http.Request) error) (poli
 	return
 }
 
-// ClientOption configures a Client.
+// ClientOption configures a Client (New ignores a nil one).
 type ClientOption func(*Client)
 
 // WithHTTPClient replaces the default HTTP client with a custom one (New returns an error for a nil one).
 // New keeps a shallow copy of httpClient (it is never modified, its later changes are not seen) and adapts it:
 //   - Cookie jar: when httpClient has none, the copy gets its own. A jar set on httpClient is used as is: the
 //     Clients sharing a jar share their server sessions (and with them the sync states of SyncMainData and
-//     SyncTorrentPeers, see their documentation).
+//     SyncTorrentPeers, see their documentation). Its other cookies (e.g. the access cookie of a reverse proxy)
+//     are sent with every request, the logins included (they only leave out the session cookies of qBittorrent).
 //   - Redirects: when httpClient has no CheckRedirect, the redirects are refused with an error naming the target.
 //     Its own CheckRedirect applies to every request but the logins, which are never redirected.
 //   - Timeout: an http.Client Timeout also bounds the reading of the body, which the streamed downloads
 //     (DownloadTorrentFile, DownloadTorrentFileByPath) leave to the caller: a download lasting longer is cut.
-//     Prefer bounding each call with its context.
+//     Prefer bounding each call with its context, and the wait for the answer with the ResponseHeaderTimeout of
+//     an http.Transport.
+//   - Idle connections: every v5 server closes a connection idle for 7 seconds, and a POST sent on a connection
+//     the server is closing fails with an EOF (the Go HTTP client does not retry it). Set the IdleConnTimeout of
+//     its http.Transport below 7 seconds (the default client uses 5; http.DefaultTransport keeps them 90).
 func WithHTTPClient(httpClient *http.Client) ClientOption {
 	return func(c *Client) {
 		c.client = httpClient
@@ -207,31 +235,65 @@ func WithUserAgent(userAgent string) ClientOption {
 // Client is a stateful object giving access to the qBittorrent Web API of one server endpoint.
 // It must be created with New. It is safe for concurrent use by multiple goroutines.
 type Client struct {
-	url         *url.URL
-	client      *http.Client
-	loginClient *http.Client // client without cookie jar of the logins (see requestSend)
-	userAgent   string
-	auth        Auth // never modified after New (the API key in use is apiKey)
-	// API key in use (APIKeyAuth): replaced by RotateAPIKey
+	url *url.URL // the endpoint, without its query
+	// the query of the endpoint (it may carry a token): a pointer to a string, which fmt prints as an address
+	// when it reaches a Client by reflection (a Client printed by value, as a field of another struct), whatever
+	// the verb (a bad verb such as %s prints a pointer to a struct, the URL, one level deep)
+	endpointQuery *string
+	client        *http.Client
+	loginClient   *http.Client // client without cookie jar of the logins (see requestSend)
+	userAgent     string
+	auth          Auth // never modified after New (the API key in use is apiKey)
+	// API key in use (APIKeyAuth): replaced by RotateAPIKey. A pointer to a string, as the endpoint query
 	apiKeyLock sync.RWMutex
-	apiKey     string
+	apiKey     *string
 	// rotationLock serializes RotateAPIKey (request and key swap): the client ends up with the key of the
 	// last rotation the server performed, and each rotation authenticates with the key of the previous one
-	rotationLock sync.Mutex
+	rotationLock semaphore
 	// cookie logins (PasswordAuth): loginLock serializes them, loginCount counts the successful ones (read
 	// without the lock, incremented with it) so that the goroutines hitting a 403 at the same time trigger a
 	// single login
-	loginLock  sync.Mutex
+	loginLock  semaphore
 	loginCount atomic.Uint64
 	// loginRejection (guarded by loginLock) is the error of the last login whose credentials the server
 	// rejected, nil once a login succeeds: while it is set, the automatic logins return it without a request
 	loginRejection error
+	// sessionCookieNames (guarded by loginLock: only the logins use it) are the names of the cookies the login
+	// answers created, the session cookies of a server naming them otherwise than isSessionCookie expects
+	sessionCookieNames map[string]bool
 	// sync/torrentPeers: the server keeps a single peers sync state per session, whatever the torrent. peersLock
 	// serializes the requests; peersHash (guarded by it) is the torrent of the last one, when it was a successful
 	// SyncTorrentPeers ("" otherwise: none yet, failed, or a GetTorrentPeersDelta call): SyncTorrentPeers asks
 	// for a full update unless its torrent is peersHash
-	peersLock sync.Mutex
+	peersLock semaphore
 	peersHash string
+}
+
+// semaphore is a lock whose wait ends with the context of the caller (a sync.Mutex waits forever): a 1-slot
+// channel, holding the token while the lock is held. Create it with newSemaphore.
+type semaphore chan struct{}
+
+func newSemaphore() semaphore {
+	return make(semaphore, 1)
+}
+
+// acquire takes the lock, or returns the error of ctx (wrapping context.Canceled or
+// context.DeadlineExceeded) when ctx ends first.
+func (s semaphore) acquire(ctx context.Context) (err error) {
+	if err = ctx.Err(); err != nil {
+		return
+	}
+	select {
+	case s <- struct{}{}:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	return
+}
+
+// release gives the lock back (it must be held).
+func (s semaphore) release() {
+	<-s
 }
 
 // String describes the client without revealing any secret: the endpoint without its query, and the
@@ -254,13 +316,13 @@ func (c *Client) Format(state fmt.State, verb rune) {
 func (c *Client) currentAPIKey() string {
 	c.apiKeyLock.RLock()
 	defer c.apiKeyLock.RUnlock()
-	return c.apiKey
+	return *c.apiKey
 }
 
 func (c *Client) setAPIKey(key string) {
 	c.apiKeyLock.Lock()
 	defer c.apiKeyLock.Unlock()
-	c.apiKey = key
+	c.apiKey = &key
 }
 
 /*
@@ -278,12 +340,32 @@ const (
 )
 
 // Auth selects how a Client authenticates against the server. Its content is private: build it with
-// PasswordAuth, APIKeyAuth, BasicAuth or NoAuth. Printing it (String, GoString) never reveals the secrets.
+// PasswordAuth, APIKeyAuth, BasicAuth or NoAuth. Printing it with fmt never reveals the secrets, whatever the
+// verb, also as a field of another struct (String and GoString print the mode and the user name only).
 type Auth struct {
-	mode     authMode
-	user     string
-	password string
-	apiKey   string
+	mode authMode
+	user string
+	// secret is the password (PasswordAuth, BasicAuth) or the API key (APIKeyAuth), nil for NoAuth. fmt cannot
+	// call the methods of an Auth it reaches by reflection (an unexported field of the caller's struct): it then
+	// prints the address of a pointer to a string, never the string, whatever the verb (unlike a pointer to a
+	// struct, which a bad verb such as %s prints one level deep)
+	secret *string
+}
+
+// password returns the password of PasswordAuth and BasicAuth ("" otherwise).
+func (a Auth) password() string {
+	if a.secret == nil || (a.mode != authModePassword && a.mode != authModeBasic) {
+		return ""
+	}
+	return *a.secret
+}
+
+// apiKey returns the API key of APIKeyAuth ("" otherwise).
+func (a Auth) apiKey() string {
+	if a.secret == nil || a.mode != authModeAPIKey {
+		return ""
+	}
+	return *a.secret
 }
 
 // PasswordAuth authenticates with a cookie session opened by auth/login (every qBittorrent v5 version).
@@ -293,14 +375,15 @@ type Auth struct {
 // from qBittorrent (not text/plain: a reverse proxy replacing the error pages) is taken for a missing session.
 //
 // Concurrent requests hitting the 403 trigger a single login and share its outcome. Once the server rejected
-// the credentials (ErrCredentialsRejected: a 401 HTTPError, or the "Fails." answer of qBittorrent ≤ 5.1), the
+// the credentials (ErrCredentialsRejected: the text/plain 401 HTTPError of qBittorrent ≥ 5.2, or the "Fails."
+// answer of qBittorrent ≤ 5.1; another 401, e.g. the page of a reverse proxy, is a plain HTTPError), the
 // automatic logins stop: every request needing one fails with that rejection (ErrCredentialsRejected too)
 // without sending a login, since each failed login counts towards the server ban of the client IP (WebUI "ban
 // client after consecutive failures", 5 failures by default). An explicit Login call always sends a login and,
 // if it succeeds, resumes the automatic logins. Network and context errors of a login are not kept: the next
 // request logs in again.
 func PasswordAuth(user, password string) Auth {
-	return Auth{mode: authModePassword, user: user, password: password}
+	return Auth{mode: authModePassword, user: user, secret: &password}
 }
 
 // APIKeyAuth authenticates every request with the WebUI API key (`Authorization: Bearer <key>`, qBittorrent ≥ 5.2).
@@ -310,22 +393,26 @@ func PasswordAuth(user, password string) Auth {
 // poll SyncMainData and SyncTorrentPeers from one of them only (the merged states of the others can miss
 // changes, see SyncMainData and SyncTorrentPeers).
 func APIKeyAuth(key string) Auth {
-	return Auth{mode: authModeAPIKey, apiKey: key}
+	return Auth{mode: authModeAPIKey, secret: &key}
 }
 
 // BasicAuth sends the WebUI credentials with every request (`Authorization: Basic ...`, qBittorrent ≥ 5.2).
 // The server opens a cookie session for them, reused by the following requests while it is valid (the server
 // does not check the credentials again then: Login does). There is no automatic login: wrong credentials fail
-// with ErrCredentialsRejected, wrapping the 401 HTTPError of the server (each one counts towards the server
-// ban of the client IP, WebUI "ban client after consecutive failures"), and older servers (which ignore the
-// header) answer 403.
+// with ErrCredentialsRejected, wrapping the text/plain 401 HTTPError of the server (each one counts towards
+// the server ban of the client IP, WebUI "ban client after consecutive failures"; another 401, e.g. the page
+// of a reverse proxy, is a plain HTTPError), and older servers (which ignore the header) answer 403. A server
+// bypassing authentication for the client (see NoAuth) accepts any credentials.
 func BasicAuth(user, password string) Auth {
-	return Auth{mode: authModeBasic, user: user, password: password}
+	return Auth{mode: authModeBasic, user: user, secret: &password}
 }
 
 // NoAuth sends no credentials, for servers that bypass authentication for the client (WebUI options
 // "bypass authentication for clients on localhost" or "in whitelisted IP subnets"). If the server does
-// require authentication, requests fail with a 403 HTTPError.
+// require authentication, requests fail with a 403 HTTPError. The server still opens a session for the client
+// and sets its cookie, which the client keeps: once the bypass is turned off, the requests keep working until
+// that session ends (after the WebUI session timeout without any request, a Logout or a server restart), then
+// fail with a 403 HTTPError.
 func NoAuth() Auth {
 	return Auth{mode: authModeNone}
 }
@@ -337,17 +424,17 @@ func (a Auth) validate() (err error) {
 		if a.user == "" {
 			return errors.New("user can't be empty")
 		}
-		if a.password == "" {
+		if a.password() == "" {
 			return errors.New("password can't be empty")
 		}
 		if a.mode == authModeBasic && strings.Contains(a.user, ":") {
 			return errors.New("user can't contain ':' with basic auth")
 		}
 	case authModeAPIKey:
-		if a.apiKey == "" {
+		if a.apiKey() == "" {
 			return errors.New("API key can't be empty")
 		}
-		if strings.ContainsFunc(a.apiKey, func(r rune) bool { return r == ' ' || isASCIIControl(r) }) {
+		if strings.ContainsFunc(a.apiKey(), func(r rune) bool { return r == ' ' || isASCIIControl(r) }) {
 			return errors.New("API key can't contain spaces or control characters")
 		}
 	case authModeNone:

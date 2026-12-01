@@ -41,6 +41,7 @@ import (
 )
 
 func main() {
+	ctx := context.Background() // bound the calls of a long running program with deadlines (context.WithTimeout)
 	// Parse endpoint
 	endpoint, err := url.Parse("http://127.0.0.1:8080")
 	if err != nil {
@@ -51,19 +52,19 @@ func main() {
 		panic(err)
 	}
 	defer func() {
-		// Logout when done to clear the session on the server side
-		if err = client.Logout(context.TODO()); err != nil {
+		// Logout when done to clear the session on the server side (no error without a session)
+		if err = client.Logout(ctx); err != nil {
 			panic(err)
 		}
 	}()
 
 	// Get versions
-	appVersion, err := client.GetApplicationVersion(context.TODO())
+	appVersion, err := client.GetApplicationVersion(ctx)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("qBittorrent application version: %s\n", appVersion)
-	apiVersion, err := client.GetAPIVersion(context.TODO())
+	apiVersion, err := client.GetAPIVersion(ctx)
 	if err != nil {
 		panic(err)
 	}
@@ -72,19 +73,19 @@ func main() {
 	if !appVersion.AtLeast(qbtapi.MinSupportedQBittorrentVersion) { // compares the numbers, not the strings
 		fmt.Println("this qBittorrent is older than the oldest supported release")
 	}
-	buildInfos, err := client.GetBuildInfo(context.TODO())
+	buildInfos, err := client.GetBuildInfo(ctx)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("qBittorrent build info: %+v\n", buildInfos)
 
 	// App prefs (only the fields set are sent: the others keep their value)
-	appPrefs, err := client.GetApplicationPreferences(context.TODO())
+	appPrefs, err := client.GetApplicationPreferences(ctx)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("default save path: %s, queueing: %t\n", *appPrefs.SavePath, *appPrefs.QueueingEnabled)
-	err = client.SetApplicationPreferences(context.TODO(), qbtapi.ApplicationPreferences{
+	err = client.SetApplicationPreferences(ctx, qbtapi.ApplicationPreferences{
 		QueueingEnabled: qbtapi.Bool(true),
 	})
 	if err != nil {
@@ -93,7 +94,7 @@ func main() {
 	fmt.Println("Prefs set.")
 
 	// Torrents listing
-	torrents, err := client.GetTorrentList(context.TODO(), &qbtapi.TorrentListFilters{
+	torrents, err := client.GetTorrentList(ctx, &qbtapi.TorrentListFilters{
 		State: qbtapi.FilterStateActive.Ptr(),
 	})
 	if err != nil {
@@ -114,7 +115,7 @@ func main() {
 		panic(err)
 	}
 	const exampleTag = "qbtapi-example" // marks the torrents added here
-	result, err := client.AddNewTorrents(context.TODO(), files, []*url.URL{trURL}, &qbtapi.AddNewTorrentsOptions{
+	result, err := client.AddNewTorrents(ctx, files, []*url.URL{trURL}, &qbtapi.AddNewTorrentsOptions{
 		Stopped:       qbtapi.Bool(true),
 		ContentLayout: qbtapi.ContentLayoutSubfolder.Ptr(),
 		Tags:          []string{exampleTag},
@@ -127,7 +128,7 @@ func main() {
 	time.Sleep(3 * time.Second) // the torrent added by URL is downloaded asynchronously
 
 	// Delete the torrents added above (and only them), with their files
-	torrents, err = client.GetTorrentList(context.TODO(), &qbtapi.TorrentListFilters{Tag: qbtapi.String(exampleTag)})
+	torrents, err = client.GetTorrentList(ctx, &qbtapi.TorrentListFilters{Tag: qbtapi.String(exampleTag)})
 	if err != nil {
 		panic(err)
 	}
@@ -136,11 +137,11 @@ func main() {
 		hashes[index] = torrent.Hash
 	}
 	if len(hashes) > 0 {
-		if err = client.DeleteTorrents(context.TODO(), hashes, true); err != nil {
+		if err = client.DeleteTorrents(ctx, hashes, true); err != nil {
 			panic(err)
 		}
 	}
-	if err = client.DeleteTags(context.TODO(), []string{exampleTag}); err != nil {
+	if err = client.DeleteTags(ctx, []string{exampleTag}); err != nil {
 		panic(err)
 	}
 	fmt.Printf("Deleted %d torrents\n", len(hashes))
@@ -160,7 +161,7 @@ The snippets of this README are compiled as the examples of [`example_test.go`](
 | Password | `qbtapi.PasswordAuth(user, password)` | every v5 | Cookie session: the client logs in by itself on the first request and again when the session expires. |
 | API key | `qbtapi.APIKeyAuth(key)` | ≥ 5.2 | Every request carries `Authorization: Bearer <key>`. No login. |
 | Basic | `qbtapi.BasicAuth(user, password)` | ≥ 5.2 | Every request carries `Authorization: Basic ...`. No login. |
-| None | `qbtapi.NoAuth()` | every v5 | No credentials, for servers that bypass authentication for the client (localhost or whitelisted subnet). |
+| None | `qbtapi.NoAuth()` | every v5 | No credentials, for servers that bypass authentication for the client (localhost or whitelisted subnet). The server still opens a session for it: once the bypass is removed, its requests keep working until that session ends. |
 
 ```go
 // pick one
@@ -176,13 +177,14 @@ if err != nil {
 fmt.Println(client) // never prints the password or the key
 ```
 
-- A wrong password or wrong Basic credentials fail with `qbtapi.ErrCredentialsRejected` on every version (match it with `errors.Is`; on qBittorrent ≥ 5.2 it wraps the `401` `qbtapi.HTTPError` of the server, older servers answer the login with `Fails.`). A wrong or deleted API key, and an older server that ignores the API key or Basic header, give a `403` `qbtapi.HTTPError`. Every failed password or Basic attempt counts towards the server ban of your IP ("ban client after consecutive failures"). With `PasswordAuth`, once the server rejected the password the client stops logging in automatically: the requests fail with that rejection (`ErrCredentialsRejected`), without a new attempt, until an explicit `client.Login(ctx)` succeeds.
-- `Login` always checks the credentials, even while the session is valid (the server would accept the login of a valid session without checking them): call it to find out whether the server still accepts them, e.g. after a change of the WebUI password. Changing `WebUIUsername` or `WebUIPassword` through the preferences does not change the `Auth` of a client: its next login is rejected.
-- `Login` and `Logout` are only needed with `PasswordAuth` (and `Logout` is still useful with `BasicAuth` or `NoAuth` to end the server session). With `APIKeyAuth` (both) and `NoAuth` (`Login`) they return `qbtapi.ErrNoLoginSession` without contacting the server.
+- A wrong password or wrong Basic credentials fail with `qbtapi.ErrCredentialsRejected` on every version (match it with `errors.Is`; on qBittorrent ≥ 5.2 it wraps the `401` `qbtapi.HTTPError` of the server, older servers answer the login with `Fails.`). Only a `401` of qBittorrent (`text/plain`) is a rejection: the `401` page of a reverse proxy is a plain `HTTPError`. A wrong or deleted API key, and an older server that ignores the API key or Basic header, give a `403` `qbtapi.HTTPError`. Every failed password or Basic attempt counts towards the server ban of your IP ("ban client after consecutive failures"). With `PasswordAuth`, once the server rejected the password the client stops logging in automatically: the requests fail with that rejection (`ErrCredentialsRejected`), without a new attempt, until an explicit `client.Login(ctx)` succeeds.
+- `Login` checks the credentials, even while the session is valid (the server would accept the login of a valid session without checking them): call it to find out whether the server still accepts them, e.g. after a change of the WebUI password. A server that bypasses authentication for your address (localhost or whitelisted subnet) checks nothing: it accepts any credentials. Changing `WebUIUsername` or `WebUIPassword` through the preferences does not change the `Auth` of a client: its next login is rejected.
+- `Login` and `Logout` are only needed with `PasswordAuth` (and `Logout` is still useful with `BasicAuth` or `NoAuth` to end the server session). With `APIKeyAuth` (both) and `NoAuth` (`Login`) they return `qbtapi.ErrNoLoginSession` without contacting the server. `Logout` without a session (no request sent yet, an expired session, a second `Logout`) succeeds.
+- The logins carry the cookies of the cookie jar but the session ones: a reverse proxy requiring its own cookie (put in the jar of the `http.Client` given to `WithHTTPClient`) keeps working.
 - The endpoint is the WebUI URL (`http` or `https`, without `/api/v2`). Credentials in it (`http://user:password@host`) are refused: pass them as the authentication mode.
 - `RotateAPIKey` creates or replaces the API key and returns it; `DeleteAPIKey` removes it (qBittorrent ≥ 5.2, any mode). A client using `APIKeyAuth` switches to the new key after `RotateAPIKey`; after `DeleteAPIKey` its requests fail with a `403`.
-- Printing an `Auth` or a `*Client` (with any `fmt` verb) never reveals the password, the key or the query of the endpoint; neither do the errors. `ApplicationPreferences`, `Cookie` and `TorrentSSLParameters` print their secrets as `[redacted]` (their JSON encoding is unchanged).
-- A `Client` is safe for concurrent use by multiple goroutines (an expired session triggers a single login).
+- Printing an `Auth` or a `*Client` with `fmt` (any verb, also as a field of your own structs) never reveals the password, the key or the query of the endpoint; neither do the errors. `ApplicationPreferences`, `Cookie` and `TorrentSSLParameters` print their secrets as `[redacted]` (their JSON encoding is unchanged), except a `Cookie` or `TorrentSSLParameters` reached through an unexported field of a struct you print: `fmt` cannot call their methods there and prints the cookie `Value` or the `PrivateKey` in clear.
+- A `Client` is safe for concurrent use by multiple goroutines (an expired session triggers a single login). A goroutine waiting for the login (or the key rotation, the peers poll) of another one gives up when its context ends.
 
 ## Optional fields
 
@@ -208,7 +210,7 @@ limits := qbtapi.ShareLimits{
 	RatioLimit:               qbtapi.Float64(2),
 	SeedingTimeLimit:         qbtapi.Duration(48 * time.Hour),
 	InactiveSeedingTimeLimit: qbtapi.Duration(qbtapi.NoSeedingTimeLimit),
-	Action:                   qbtapi.ShareLimitActionStop.Ptr(), // qBittorrent >= 5.2
+	ShareLimitAction:         qbtapi.ShareLimitActionStop.Ptr(), // qBittorrent >= 5.2
 }
 if err := client.SetTorrentShareLimits(ctx, []string{hash}, limits); err != nil {
 	panic(err)
@@ -217,7 +219,9 @@ if err := client.SetTorrentShareLimits(ctx, []string{hash}, limits); err != nil 
 
 ## Adding torrents
 
-`AddNewTorrents` takes `.torrent` file contents (`qbtapi.ReadTorrentFiles`) and URLs: http(s) URLs of `.torrent` files and magnet URIs. `qbtapi.MagnetURIFromInfoHash` builds the magnet URI of a bare info hash (v1 in hex or base32, v2 in hex), as the server does; `qbtapi.TorrentFileInfoHashes` and `qbtapi.MagnetURIInfoHashes` compute locally the info hashes of a `.torrent` file or a magnet URI, and their `TorrentID()` is the hash the server lists the torrent under:
+`AddNewTorrents` takes `.torrent` file contents (`qbtapi.ReadTorrentFiles`, whatever the file names) and URLs: http(s) URLs of `.torrent` files and magnet URIs. A file that is not a torrent (a bencoded dictionary with an info dictionary) is refused before any request. It returns `qbtapi.ErrTorrentsNotAdded` when nothing was added, and nil for a partial failure (`result.FailureCount`, qBittorrent ≥ 5.2), with one exception: a file that passes the local check but that the server cannot load gives a `415` `HTTPError` after the URLs and the files before it were added.
+
+`qbtapi.MagnetURIFromInfoHash` builds the magnet URI of a bare info hash (v1 in hex or base32, v2 in hex), as the server does; `qbtapi.TorrentFileInfoHashes` and `qbtapi.MagnetURIInfoHashes` compute locally the info hashes of a `.torrent` file or a magnet URI (as libtorrent reads it), and their `TorrentID()` is the hash a server built with libtorrent ≥ 2.0 lists the torrent under. A server built with libtorrent 1.2 (`GetBuildInfo`) knows no v2 hash: it lists a hybrid torrent under its v1 hash and refuses the v2-only ones. A hybrid torrent added from its v1 hash alone is listed under that hash until its metadata arrives, then under its truncated v2 hash (see `InfoHashes.TorrentID`):
 
 ```go
 magnet, err := qbtapi.MagnetURIFromInfoHash("dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c")
@@ -251,13 +255,21 @@ fmt.Println(len(torrents), "torrent listed")
 
 ```go
 var state qbtapi.MainData
-for range time.Tick(2 * time.Second) {
+ticker := time.NewTicker(2 * time.Second)
+defer ticker.Stop()
+for {
+	select {
+	case <-ctx.Done(): // the program stops polling
+		return
+	case <-ticker.C:
+	}
 	pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second) // a frozen server fails the poll
 	delta, err := client.SyncMainData(pollCtx, &state)
 	cancel()
 	if err != nil {
-		fmt.Println("poll failed:", err) // e.g. the server restarts: the next poll asks for a full update
-		time.Sleep(5 * time.Second)      // back off a little
+		// the state is unchanged: the next poll asks again for the changes since its last response (a server
+		// that lost it, e.g. after a restart, answers a full update)
+		fmt.Println("poll failed:", err)
 		continue
 	}
 	for hash := range delta.Torrents {
@@ -277,7 +289,10 @@ The peers of a torrent work the same way with `qbtapi.TorrentPeers` (set its `Ha
 You can customize the underlying HTTP client or the User-Agent (`github.com/hekmon/go-qbittorrent-webapi/v2` by default):
 
 ```go
-customHTTP := &http.Client{Timeout: 30 * time.Second}
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.ResponseHeaderTimeout = 30 * time.Second // a frozen server fails the call (a streamed download is not cut)
+transport.IdleConnTimeout = 5 * time.Second        // the server closes the connections idle for 7 seconds
+customHTTP := &http.Client{Transport: transport}
 client, err := qbtapi.New(endpoint, qbtapi.PasswordAuth("admin", "password"),
 	qbtapi.WithHTTPClient(customHTTP),
 	qbtapi.WithUserAgent("my-app/1.0"),
@@ -288,15 +303,15 @@ if err != nil {
 fmt.Println(client)
 ```
 
-The client uses a copy of your `http.Client` (never modified), with its own cookie jar unless yours has one, and refuses the redirects unless yours sets `CheckRedirect` (a login is never redirected): use the URL the server redirects to as the endpoint. A `Timeout` also cuts the streamed downloads (`DownloadTorrentFile`): bound those calls with their context instead.
+The client uses a copy of your `http.Client` (never modified), with its own cookie jar unless yours has one, and refuses the redirects unless yours sets `CheckRedirect` (a login is never redirected): use the URL the server redirects to as the endpoint. Prefer the timeouts of the `http.Transport` (as above) to an `http.Client` `Timeout`, which also cuts the streamed downloads (`DownloadTorrentFile`). Keep its `IdleConnTimeout` below 7 seconds (`http.DefaultTransport` keeps the idle connections 90 seconds): every v5 server closes the connections idle for 7 seconds, and a `POST` sent on a connection the server is closing fails with an `EOF`.
 
-The default HTTP client waits at most 30 seconds for the response headers of each request (`http.Transport.ResponseHeaderTimeout`), so a frozen server fails a call instead of blocking it forever; it bounds neither the upload of large `.torrent` files nor the reading of a streamed download. Bound every call with a context deadline anyway (`context.WithTimeout`). A context bounds the time of a call, not the size of its answer: the answers are read whole into memory (the streamed downloads excepted), however large the server sends them.
+The default HTTP client waits at most 30 seconds for the response headers of each request (`http.Transport.ResponseHeaderTimeout`), so a frozen server fails a call instead of blocking it forever; it bounds neither the upload of large `.torrent` files nor the reading of a streamed download. It closes the connections idle for 5 seconds. Bound every call with a context deadline anyway (`context.WithTimeout`). A context bounds the time of a call, not the size of its answer: the answers are read whole into memory (the streamed downloads excepted), however large the server sends them.
 
 ## Error handling
 
 The library returns wrapped errors, whose message names the API method of the failed request (e.g. `torrents/rename: 409 Conflict: Incorrect torrent name`, never the endpoint query). You can match two specific error types with `errors.As()`, and three sentinels with `errors.Is()`:
 
-- `qbtapi.HTTPError` — unexpected HTTP status code. `StatusCode` holds the code and `Message` the (trimmed) body returned by the server, which often explains the failure (e.g. `409 Conflict: Incorrect torrent name`). A `404` is either an unknown object (torrent hash, job, task) or a method the server version does not have (see [Supported servers](#supported-servers)).
+- `qbtapi.HTTPError` — unexpected HTTP status code. `StatusCode` holds the code and `Message` the (trimmed) body returned by the server, which often explains the failure (e.g. `409 Conflict: Incorrect torrent name`): translated in the language of the server, so match `StatusCode`, not `Message` (an answer without message carries the English status text, e.g. `Not Found`). A `404` is either an unknown object (torrent hash, job, task) or a method the server version does not have (see [Supported servers](#supported-servers)).
 - `qbtapi.InternalError(string)` — states that should never happen, i.e. a library bug (e.g. an invalid output pointer kind). An answer that does not come from the qBittorrent API (a web page of a reverse proxy or an SSO portal, an unexpected content type) is a plain error.
 - `qbtapi.ErrCredentialsRejected` — the server rejected the credentials (see [Authentication](#authentication)), on every version.
 - `qbtapi.ErrTorrentsNotAdded` — `AddNewTorrents` added none of the torrents (e.g. all of them are already there), on every version (the `409` `HTTPError` of qBittorrent ≥ 5.2 stays reachable with `errors.As`).
@@ -336,7 +351,7 @@ The suite needs no internet access: each server starts without DHT, LSD, PeX, po
 
 The summary lists the skipped tests of each version: a "version gate" (the server version lacks the feature the test covers) or "unexpected" (anything else, e.g. a missing fixture); `--strict` fails a version on an unexpected skip. A test skips for a version gate with `skipVersionGate`; every other failure condition fails the test.
 
-For each version the script sets the variables the tests read: `QBT_ADDR` (a localhost port from `QBT_MATRIX_BASE_PORT`, default 18480, +1 per version), `QBT_USER` / `QBT_PASS` (the temporary WebUI password of the container), and the optional fixtures `QBT_TEST_CREATOR_SOURCE` (a file for the torrent creator), `QBT_TEST_SEARCH_PLUGIN` / `QBT_TEST_SEARCH_PLUGIN_2` (two offline search plugins), `QBT_TEST_SMTP_SERVER` / `QBT_TEST_SMTP_SPOOL` (the SMTP sink), `QBT_TEST_TRACKER` / `QBT_TEST_TRACKER_SPOOL` (the HTTP tracker, recording the announces), `QBT_TEST_FIXTURES_URL` (the HTTP server of `.torrent` files and RSS feeds), `QBT_TEST_SEEDER` (the seeding qBittorrent instance) and `QBT_TEST_INVALID_IP_FILTER` (a file the server fails to load as an IP filter). Logs go to a new directory under `$TMPDIR` (printed at start), and the containers are removed on exit unless `-k` is given.
+For each version the script sets the variables the tests read: `QBT_ADDR` (a localhost port from `QBT_MATRIX_BASE_PORT`, default 18480, +1 per version), `QBT_USER` / `QBT_PASS` (the temporary WebUI password of the container), and the optional fixtures `QBT_TEST_CREATOR_SOURCE` (a file for the torrent creator), `QBT_TEST_SEARCH_PLUGIN` / `QBT_TEST_SEARCH_PLUGIN_2` (two offline search plugins; the slow one of the setup, `qbtapi_slow.py`, is installed from the folder of the first to stop a running search), `QBT_TEST_SMTP_SERVER` / `QBT_TEST_SMTP_SPOOL` (the SMTP sink), `QBT_TEST_TRACKER` / `QBT_TEST_TRACKER_SPOOL` (the HTTP tracker, recording the announces), `QBT_TEST_FIXTURES_URL` (the HTTP server of `.torrent` files and RSS feeds), `QBT_TEST_SEEDER` (the seeding qBittorrent instance) and `QBT_TEST_INVALID_IP_FILTER` (a file the server fails to load as an IP filter). Logs go to a new directory under `$TMPDIR` (printed at start), and the containers are removed on exit unless `-k` is given.
 
 To test against your own server instead, set `QBT_ADDR` and either `QBT_USER` + `QBT_PASS` or `QBT_API_KEY` (qBittorrent ≥ 5.2) and run `go test ./...`. The integration tests change the server state (they add and remove torrents, categories, tags, RSS items, and change then restore preferences): use a disposable server.
 
@@ -432,7 +447,7 @@ Every endpoint of qBittorrent 5.0 to 5.3 is implemented: the ones documented in 
 - [x] Edit category
 - [x] Remove categories (`DeleteCategories`)
 - [x] Add torrent tags
-- [x] Remove torrent tags
+- [x] Remove torrent tags (`RemoveTorrentTags`; `ClearTorrentTags` removes every tag)
 - [x] Get all tags
 - [x] Create tags
 - [x] Delete tags

@@ -194,7 +194,7 @@ type ServerState struct {
 	Queueing              bool   `json:"queueing"`                 // True if torrent queueing is enabled
 	UseAltSpeedLimits     bool   `json:"use_alt_speed_limits"`     // True if alternative speed limits are enabled
 	// undocumented
-	UseSubcategories bool          `json:"use_subcategories"` // True if subcategories are enabled (qBittorrent ≤ 5.1, only sent in full updates)
+	UseSubcategories bool          `json:"use_subcategories"` // True if subcategories are enabled (qBittorrent ≤ 5.1, sent in the full updates and, like the other keys, in the partial ones when it changes; qBittorrent ≥ 5.2 always uses them)
 	RefreshInterval  time.Duration `json:"-"`                 // Transfer list refresh interval (milliseconds on the wire)
 	// undocumented
 	SessionPaused bool `json:"session_state"` // True if the BitTorrent session is paused (`session_state` on the wire, qBittorrent ≥ 5.3)
@@ -579,7 +579,7 @@ type TorrentInfoDelta struct {
 	AddedOn                  *time.Time        `json:"-"`                                  // Time when the torrent was added to the client
 	AmountLeft               *cunits.Bits      `json:"-"`                                  // Amount of data left to download
 	AutoTMM                  *bool             `json:"auto_tmm,omitempty"`                 // Whether this torrent is managed by Automatic Torrent Management
-	Availability             *float64          `json:"availability,omitempty"`             // Percentage of file pieces currently available
+	Availability             *float64          `json:"availability,omitempty"`             // Distributed copies of the pieces (see TorrentInfo.Availability)
 	Category                 *string           `json:"category,omitempty"`                 // Category of the torrent
 	Comment                  *string           `json:"comment,omitempty"`                  // Torrent comment
 	Completed                *cunits.Bits      `json:"-"`                                  // Amount of transfer data completed
@@ -603,8 +603,8 @@ type TorrentInfoDelta struct {
 	HasTrackerError          *bool             `json:"has_tracker_error,omitempty"`        // True if a tracker reported an error (sync/maindata only, qBittorrent ≥ 5.2)
 	HasOtherAnnounceError    *bool             `json:"has_other_announce_error,omitempty"` // True if a tracker is not working or unreachable (sync/maindata only, qBittorrent ≥ 5.2)
 	Hash                     *string           `json:"hash,omitempty"`                     // Torrent hash (never sent by sync/maindata)
-	InfohashV1               *string           `json:"infohash_v1,omitempty"`              // BitTorrent v1 info hash
-	InfohashV2               *string           `json:"infohash_v2,omitempty"`              // BitTorrent v2 info hash
+	InfoHashV1               *string           `json:"infohash_v1,omitempty"`              // BitTorrent v1 info hash
+	InfoHashV2               *string           `json:"infohash_v2,omitempty"`              // BitTorrent v2 info hash
 	Private                  *bool             `json:"-"`                                  // True if torrent is from a private tracker (nil when `private` is null and no fallback key is sent)
 	LastActivity             *time.Time        `json:"-"`                                  // Last time when a chunk was downloaded/uploaded
 	MagnetURI                *url.URL          `json:"-"`                                  // Magnet URI corresponding to this torrent
@@ -619,7 +619,7 @@ type TorrentInfoDelta struct {
 	PieceSize                *cunits.Bits      `json:"-"`                                  // Torrent piece size (qBittorrent ≥ 5.2)
 	PiecesHave               *int              `json:"pieces_have,omitempty"`              // Number of pieces owned (qBittorrent ≥ 5.2)
 	PiecesNum                *int              `json:"pieces_num,omitempty"`               // Number of pieces of the torrent (qBittorrent ≥ 5.2, -1 while the metadata is missing)
-	Popularity               *float64          `json:"popularity,omitempty"`               // Torrent popularity (ratio per month)
+	Popularity               *float64          `json:"popularity,omitempty"`               // Torrent popularity (ratio per month, see TorrentInfo.Popularity)
 	Priority                 *int              `json:"priority,omitempty"`                 // Torrent priority (queue position)
 	Progress                 *float64          `json:"progress,omitempty"`                 // Torrent progress (percentage/100)
 	Ratio                    *float64          `json:"ratio,omitempty"`                    // Torrent share ratio
@@ -909,11 +909,11 @@ func (tid TorrentInfoDelta) ApplyTo(torrent *TorrentInfo) {
 	if tid.Hash != nil {
 		torrent.Hash = *tid.Hash
 	}
-	if tid.InfohashV1 != nil {
-		torrent.InfohashV1 = *tid.InfohashV1
+	if tid.InfoHashV1 != nil {
+		torrent.InfoHashV1 = *tid.InfoHashV1
 	}
-	if tid.InfohashV2 != nil {
-		torrent.InfohashV2 = *tid.InfohashV2
+	if tid.InfoHashV2 != nil {
+		torrent.InfoHashV2 = *tid.InfoHashV2
 	}
 	if tid.Private != nil {
 		torrent.Private = *tid.Private
@@ -1082,8 +1082,8 @@ func (ti TorrentInfo) delta() (delta TorrentInfoDelta) {
 		HasTrackerError:          &ti.HasTrackerError,
 		HasOtherAnnounceError:    &ti.HasOtherAnnounceError,
 		Hash:                     &ti.Hash,
-		InfohashV1:               &ti.InfohashV1,
-		InfohashV2:               &ti.InfohashV2,
+		InfoHashV1:               &ti.InfoHashV1,
+		InfoHashV2:               &ti.InfoHashV2,
 		Private:                  &ti.Private,
 		LastActivity:             &ti.LastActivity,
 		MagnetURI:                ti.MagnetURI,
@@ -1285,8 +1285,11 @@ func (cat Category) delta() CategoryDelta {
 // call makes the next SyncTorrentPeers of the Client a full update.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
 func (c *Client) GetTorrentPeersDelta(ctx context.Context, hash string, rid int) (delta TorrentPeersDelta, err error) {
-	c.peersLock.Lock()
-	defer c.peersLock.Unlock()
+	if err = c.peersLock.acquire(ctx); err != nil {
+		err = fmt.Errorf("waiting for the torrent peers request in progress failed: %w", err)
+		return
+	}
+	defer c.peersLock.release()
 	c.peersHash = "" // no TorrentPeers state applies this response
 	delta, err = c.torrentPeersDeltaLocked(ctx, hash, rid)
 	return
@@ -1317,7 +1320,8 @@ func (c *Client) torrentPeersDeltaLocked(ctx context.Context, hash string, rid i
 // Client was a successful SyncTorrentPeers of the same torrent, and for a full update otherwise. Polling the
 // peers of several torrents (one TorrentPeers state each) therefore costs a full update on every switch from
 // one torrent to another. Keep a single TorrentPeers state per torrent and Client: two states of the same
-// torrent polled alternately would get each other's changes. The calls of a Client are serialized.
+// torrent polled alternately would get each other's changes. The calls of a Client are serialized (the wait
+// for the call of another goroutine ends with ctx).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
 func (c *Client) SyncTorrentPeers(ctx context.Context, state *TorrentPeers) (delta TorrentPeersDelta, err error) {
 	if state == nil {
@@ -1328,8 +1332,11 @@ func (c *Client) SyncTorrentPeers(ctx context.Context, state *TorrentPeers) (del
 		err = errors.New("state hash can not be empty")
 		return
 	}
-	c.peersLock.Lock()
-	defer c.peersLock.Unlock()
+	if err = c.peersLock.acquire(ctx); err != nil {
+		err = fmt.Errorf("waiting for the torrent peers request in progress failed: %w", err)
+		return
+	}
+	defer c.peersLock.release()
 	rid := state.RID
 	if state.Hash != c.peersHash {
 		rid = 0 // the last response of the session is not one of this torrent: a full update
@@ -1408,8 +1415,8 @@ type TorrentPeer struct {
 	// undocumented
 	PeerIDClient     string      `json:"peer_id_client"` // Client name and version deduced from the peer ID
 	Connection       string      `json:"connection"`     // Connection type (e.g. BT, μTP, Web)
-	Country          string      `json:"country"`        // Country name (empty unless ShowFlags)
-	CountryCode      string      `json:"country_code"`   // Lower case ISO 3166-1 alpha-2 country code (empty unless ShowFlags)
+	Country          string      `json:"country"`        // Country name (empty unless ShowFlags; "N/A", translated, for an unknown country)
+	CountryCode      string      `json:"country_code"`   // Lower case ISO 3166-1 alpha-2 country code (empty unless ShowFlags, and for an unknown country)
 	DownloadSpeed    Speed       `json:"-"`              // Payload download speed from the peer
 	Downloaded       cunits.Bits `json:"-"`              // Data downloaded from the peer
 	Files            []string    `json:"-"`              // Files of the piece being downloaded from the peer (newline-separated on the wire; nil when none, and while the metadata is missing)
@@ -1472,7 +1479,7 @@ func (tp TorrentPeer) delta() TorrentPeerDelta {
 
 // TorrentPeerDelta is a partial TorrentPeer: nil fields were not sent (unchanged). Its JSON decoding is
 // the only place where the peer wire values are converted (TorrentPeer decodes through it).
-// qBittorrent ≥ 5.3 sends null for Country and CountryCode when the countries are not resolved: a null decodes
+// qBittorrent ≥ 5.2 sends null for Country and CountryCode when the countries are not resolved: a null decodes
 // as a pointer to an empty string (the country is cleared), unlike an absent key (nil: unchanged).
 type TorrentPeerDelta struct {
 	Client *string `json:"client,omitempty"` // Client name and version
@@ -1506,8 +1513,8 @@ func (tpd *TorrentPeerDelta) UnmarshalJSON(data []byte) (err error) {
 	tmp := struct {
 		*mask
 		// Custom unmarshaling
-		Country       optionalJSONValue `json:"country"`      // Country name, null when the countries are not resolved (qBittorrent ≥ 5.3)
-		CountryCode   optionalJSONValue `json:"country_code"` // Lower case country code, null when the countries are not resolved (qBittorrent ≥ 5.3)
+		Country       optionalJSONValue `json:"country"`      // Country name, null when the countries are not resolved (qBittorrent ≥ 5.2)
+		CountryCode   optionalJSONValue `json:"country_code"` // Lower case country code, null when the countries are not resolved (qBittorrent ≥ 5.2)
 		DownloadSpeed *int64            `json:"dl_speed"`     // Payload download speed (bytes/s)
 		Downloaded    *int64            `json:"downloaded"`   // Data downloaded (bytes)
 		Files         *string           `json:"files"`        // Newline-separated files

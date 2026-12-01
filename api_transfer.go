@@ -299,10 +299,10 @@ func (c *Client) SetAlternativeSpeedLimitsState(ctx context.Context, enabled boo
 // SpeedLimits contains the regular and the alternative global speed limits, whichever is currently applied
 // (not documented in the wiki, qBittorrent ≥ 5.3). UnlimitedSpeedLimit() means no limit (0 on the wire).
 type SpeedLimits struct {
-	UploadLimit              Speed `json:"-"` // Regular global upload speed limit
-	DownloadLimit            Speed `json:"-"` // Regular global download speed limit
-	AlternativeUploadLimit   Speed `json:"-"` // Alternative global upload speed limit
-	AlternativeDownloadLimit Speed `json:"-"` // Alternative global download speed limit
+	UploadSpeedLimit              Speed `json:"-"` // Regular global upload speed limit
+	DownloadSpeedLimit            Speed `json:"-"` // Regular global download speed limit
+	AlternativeUploadSpeedLimit   Speed `json:"-"` // Alternative global upload speed limit
+	AlternativeDownloadSpeedLimit Speed `json:"-"` // Alternative global download speed limit
 }
 
 // UnmarshalJSON implements json.Unmarshaler (limits in bytes/s, 0 for no limit).
@@ -316,10 +316,10 @@ func (sl *SpeedLimits) UnmarshalJSON(data []byte) (err error) {
 	if err = json.Unmarshal(data, &tmp); err != nil {
 		return
 	}
-	sl.UploadLimit = speedFromLimit(tmp.UpLimit)
-	sl.DownloadLimit = speedFromLimit(tmp.DlLimit)
-	sl.AlternativeUploadLimit = speedFromLimit(tmp.AltUpLimit)
-	sl.AlternativeDownloadLimit = speedFromLimit(tmp.AltDlLimit)
+	sl.UploadSpeedLimit = speedFromLimit(tmp.UpLimit)
+	sl.DownloadSpeedLimit = speedFromLimit(tmp.DlLimit)
+	sl.AlternativeUploadSpeedLimit = speedFromLimit(tmp.AltUpLimit)
+	sl.AlternativeDownloadSpeedLimit = speedFromLimit(tmp.AltDlLimit)
 	return
 }
 
@@ -330,10 +330,10 @@ func (sl SpeedLimits) MarshalJSON() ([]byte, error) {
 
 func (sl SpeedLimits) wireValues() map[string]int64 {
 	return map[string]int64{
-		"up_limit":     speedToLimit(sl.UploadLimit, 0),
-		"dl_limit":     speedToLimit(sl.DownloadLimit, 0),
-		"alt_up_limit": speedToLimit(sl.AlternativeUploadLimit, 0),
-		"alt_dl_limit": speedToLimit(sl.AlternativeDownloadLimit, 0),
+		"up_limit":     speedToLimit(sl.UploadSpeedLimit, 0),
+		"dl_limit":     speedToLimit(sl.DownloadSpeedLimit, 0),
+		"alt_up_limit": speedToLimit(sl.AlternativeUploadSpeedLimit, 0),
+		"alt_dl_limit": speedToLimit(sl.AlternativeDownloadSpeedLimit, 0),
 	}
 }
 
@@ -359,10 +359,10 @@ func (c *Client) GetSpeedLimits(ctx context.Context) (limits SpeedLimits, err er
 func (c *Client) SetSpeedLimits(ctx context.Context, limits SpeedLimits) (err error) {
 	parameters := make(map[string]string, 4)
 	for key, limit := range map[string]Speed{
-		"up_limit":     limits.UploadLimit,
-		"dl_limit":     limits.DownloadLimit,
-		"alt_up_limit": limits.AlternativeUploadLimit,
-		"alt_dl_limit": limits.AlternativeDownloadLimit,
+		"up_limit":     limits.UploadSpeedLimit,
+		"dl_limit":     limits.DownloadSpeedLimit,
+		"alt_up_limit": limits.AlternativeUploadSpeedLimit,
+		"alt_dl_limit": limits.AlternativeDownloadSpeedLimit,
 	} {
 		if parameters[key], err = speedLimitParameter(limit); err != nil {
 			err = fmt.Errorf("invalid %s: %w", key, err)

@@ -218,7 +218,7 @@ func TestSearchDomain(t *testing.T) {
 	t.Logf("search results: %d returned (status: %s, total: %d)", len(results.Results), results.Status, results.Total)
 	engines := map[string]int{}
 	for i, result := range results.Results {
-		if result.FileName == "" || result.FileURL == "" || !slices.Contains(ours, result.EngineName) || result.NumSeeders < -1 || result.NumLeechers < -1 {
+		if result.FileName == "" || result.FileURL == "" || !slices.Contains(ours, result.EngineName) || result.NumSeeds < -1 || result.NumLeeches < -1 {
 			t.Errorf("result[%d] not decoded: %+v", i, result)
 		}
 		engines[result.EngineName]++
@@ -255,10 +255,65 @@ func TestSearchDomain(t *testing.T) {
 		}
 	}
 
-	// Stop search
-	if err := c.StopSearch(ctx, jobID); err != nil && !isHTTPStatus(err, 404) {
-		t.Fatalf("StopSearch: %v", err)
+	// Stop search: a finished job is still known, stopping it succeeds (C8: no 404 accepted)
+	if err := c.StopSearch(ctx, jobID); err != nil {
+		t.Fatalf("StopSearch (finished job): %v", err)
 	}
+
+	// C8: stop a running job (the slow offline plugin of the setup, next to QBT_TEST_SEARCH_PLUGIN)
+	t.Run("stop_running_search", func(t *testing.T) {
+		source := os.Getenv("QBT_TEST_SEARCH_PLUGIN")
+		if source == "" {
+			t.Skip("set QBT_TEST_SEARCH_PLUGIN (testdata/qbtapi_dummy.py as seen by the server, next to qbtapi_slow.py) to stop a running search")
+		}
+		const slowName = "qbtapi_slow"
+		slowSource := source[:strings.LastIndex(source, "/")+1] + slowName + ".py"
+		if err := c.InstallSearchPlugins(ctx, []string{slowSource}); err != nil {
+			t.Fatalf("InstallSearchPlugins(%s): %v", slowSource, err)
+		}
+		defer func() {
+			if err := c.UninstallSearchPlugins(ctx, []string{slowName}); err != nil {
+				t.Errorf("UninstallSearchPlugins: %v", err)
+			}
+		}()
+		for deadline := time.Now().Add(30 * time.Second); !slices.Contains(pluginNames(), slowName); time.Sleep(500 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Skipf("the plugin %s was not installed (no qbtapi_slow.py next to QBT_TEST_SEARCH_PLUGIN?)", slowSource)
+			}
+		}
+		running, err := c.StartSearch(ctx, "qbtapi", []string{slowName}, SearchCategoryAll)
+		if err != nil {
+			t.Fatalf("StartSearch (slow plugin): %v", err)
+		}
+		defer func() { _ = c.DeleteSearch(ctx, running) }()
+		if job, err := c.GetSearchStatus(ctx, running); err != nil || job.Status != SearchJobStatusRunning {
+			t.Fatalf("slow search job: %+v (%v), want it running", job, err)
+		}
+		if err = c.StopSearch(ctx, running); err != nil {
+			t.Fatalf("StopSearch (running job): %v", err)
+		}
+		var job SearchJob
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+			if job, err = c.GetSearchStatus(ctx, running); err != nil {
+				t.Fatalf("GetSearchStatus (stopped job): %v", err)
+			}
+			if job.Status == SearchJobStatusStopped || time.Now().After(deadline) {
+				break
+			}
+		}
+		if job.Status != SearchJobStatusStopped || job.Total != 0 {
+			t.Errorf("stopped search job: %+v, want stopped before its result", job)
+		}
+		if err = c.StopSearch(ctx, running); err != nil {
+			t.Errorf("StopSearch (job already stopped): %v", err)
+		}
+		if err = c.DeleteSearch(ctx, running); err != nil {
+			t.Fatalf("DeleteSearch: %v", err)
+		}
+		if err = c.StopSearch(ctx, running); !isHTTPStatus(err, 404) {
+			t.Errorf("StopSearch (deleted job): expected a 404 HTTPError, got %v", err)
+		}
+	})
 
 	// Delete search
 	if err := c.DeleteSearch(ctx, jobID); err != nil {

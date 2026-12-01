@@ -454,6 +454,10 @@ func TestApplicationDomain(t *testing.T) {
 		if prefs := get(); *prefs.ScheduleFromHour != 3 || *prefs.ScheduleFromMin != 15 {
 			t.Errorf("scheduler start time: got %v:%v", *prefs.ScheduleFromHour, *prefs.ScheduleFromMin)
 		}
+		set(ApplicationPreferences{ScheduleFromHour: Int(5)}) // C9: the hour alone is ignored
+		if prefs := get(); *prefs.ScheduleFromHour != 3 || *prefs.ScheduleFromMin != 15 {
+			t.Errorf("scheduler start hour alone: got %v:%v, want 3:15 (not applied without its minute)", *prefs.ScheduleFromHour, *prefs.ScheduleFromMin)
+		}
 		// enums serialized as strings
 		removeOption := TorrentContentRemoveMoveToTrash
 		if *original.TorrentContentRemoveOption == removeOption {

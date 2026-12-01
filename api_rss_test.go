@@ -340,7 +340,7 @@ func TestRSSDomain(t *testing.T) {
 		t.Fatalf("decoding the legacy rule: %v", err)
 	}
 	wantParams := RSSTorrentParams{SavePath: String("/downloads/rss"), Category: String("rss-legacy"), Stopped: Bool(true),
-		UseAutoTMM: Bool(false), ContentLayout: ContentLayoutSubfolder.Ptr()}
+		AutoTMM: Bool(false), ContentLayout: ContentLayoutSubfolder.Ptr()}
 	if !reflect.DeepEqual(legacyRule.TorrentParams, &wantParams) {
 		t.Fatalf("legacy keys decoded into %+v, want %+v", legacyRule.TorrentParams, wantParams)
 	}
@@ -365,7 +365,7 @@ func TestRSSDomain(t *testing.T) {
 	}
 	stored := *got.TorrentParams
 	if !reflect.DeepEqual(stored.SavePath, wantParams.SavePath) || !reflect.DeepEqual(stored.Category, wantParams.Category) ||
-		!reflect.DeepEqual(stored.Stopped, wantParams.Stopped) || !reflect.DeepEqual(stored.UseAutoTMM, wantParams.UseAutoTMM) ||
+		!reflect.DeepEqual(stored.Stopped, wantParams.Stopped) || !reflect.DeepEqual(stored.AutoTMM, wantParams.AutoTMM) ||
 		!reflect.DeepEqual(stored.ContentLayout, wantParams.ContentLayout) {
 		t.Errorf("the server read the legacy keys into %+v, the library into %+v", stored, wantParams)
 	}
@@ -387,7 +387,7 @@ func TestRSSDomain(t *testing.T) {
 			Tags:             []string{"rss-a", "rss-b"},
 			Stopped:          Bool(true),
 			ContentLayout:    ContentLayoutNoSubfolder.Ptr(),
-			UploadLimit:      SpeedFromBytes(1048576).Ptr(),
+			UploadSpeedLimit: SpeedFromBytes(1048576).Ptr(),
 			RatioLimit:       Float64(2),
 			SeedingTimeLimit: Duration(90 * time.Minute),
 			OperatingMode:    TorrentOperatingModeForced.Ptr(),
@@ -402,8 +402,8 @@ func TestRSSDomain(t *testing.T) {
 	}
 	params := rules["test-rule-params"].TorrentParams
 	if params == nil || !reflect.DeepEqual(params.Tags, []string{"rss-a", "rss-b"}) || params.Stopped == nil || !*params.Stopped ||
-		params.ContentLayout == nil || *params.ContentLayout != ContentLayoutNoSubfolder || params.UploadLimit == nil ||
-		*params.UploadLimit != SpeedFromBytes(1048576) || params.DownloadLimit == nil || !params.DownloadLimit.IsUnlimited() ||
+		params.ContentLayout == nil || *params.ContentLayout != ContentLayoutNoSubfolder || params.UploadSpeedLimit == nil ||
+		*params.UploadSpeedLimit != SpeedFromBytes(1048576) || params.DownloadSpeedLimit == nil || !params.DownloadSpeedLimit.IsUnlimited() ||
 		params.RatioLimit == nil || *params.RatioLimit != 2 || params.SeedingTimeLimit == nil || *params.SeedingTimeLimit != 90*time.Minute ||
 		params.InactiveSeedingTimeLimit == nil || *params.InactiveSeedingTimeLimit != GlobalSeedingTimeLimit ||
 		params.OperatingMode == nil || *params.OperatingMode != TorrentOperatingModeForced ||
@@ -599,11 +599,11 @@ func testRSSRuleDownload(t *testing.T, c *Client, ctx context.Context, base stri
 		Category:                 String(category),
 		Tags:                     []string{tag},
 		SavePath:                 String(savePath),
-		UseAutoTMM:               Bool(false),
+		AutoTMM:                  Bool(false),
 		Stopped:                  Bool(true),
 		ContentLayout:            ContentLayoutSubfolder.Ptr(),
-		UploadLimit:              SpeedFromBytes(1048576).Ptr(),
-		DownloadLimit:            SpeedFromBytes(2097152).Ptr(),
+		UploadSpeedLimit:         SpeedFromBytes(1048576).Ptr(),
+		DownloadSpeedLimit:       SpeedFromBytes(2097152).Ptr(),
 		RatioLimit:               Float64(1.5),
 		SeedingTimeLimit:         Duration(90 * time.Minute),
 		InactiveSeedingTimeLimit: Duration(NoSeedingTimeLimit),
@@ -630,8 +630,8 @@ func testRSSRuleDownload(t *testing.T, c *Client, ctx context.Context, base stri
 		t.Errorf("added torrent: category %q, tags %v, save path %q, auto TMM %v, state %q; want %q, [%s], %q, false, stopped",
 			ti.Category, ti.Tags, ti.SavePath, ti.AutoTMM, ti.State, category, tag, savePath)
 	}
-	if ti.UploadSpeedLimit != *params.UploadLimit || ti.DownloadSpeedLimit != *params.DownloadLimit {
-		t.Errorf("added torrent: speed limits up %v, down %v; want %v, %v", ti.UploadSpeedLimit, ti.DownloadSpeedLimit, *params.UploadLimit, *params.DownloadLimit)
+	if ti.UploadSpeedLimit != *params.UploadSpeedLimit || ti.DownloadSpeedLimit != *params.DownloadSpeedLimit {
+		t.Errorf("added torrent: speed limits up %v, down %v; want %v, %v", ti.UploadSpeedLimit, ti.DownloadSpeedLimit, *params.UploadSpeedLimit, *params.DownloadSpeedLimit)
 	}
 	if ti.RatioLimit != 1.5 || ti.SeedingTimeLimit != 90*time.Minute || ti.InactiveSeedingTimeLimit != NoSeedingTimeLimit {
 		t.Errorf("added torrent: share limits ratio %v, seeding %v, inactive %v", ti.RatioLimit, ti.SeedingTimeLimit, ti.InactiveSeedingTimeLimit)
@@ -644,7 +644,7 @@ func testRSSRuleDownload(t *testing.T, c *Client, ctx context.Context, base stri
 	}
 	// the Subfolder content layout gives the single file a folder named after it
 	name := fmt.Sprintf("qbtapi-rss-%s-%d", token, next)
-	if contents := fileContents(t, c, ctx, addedHash); len(contents) != 1 || contents[name+"/"+name].Name == "" {
+	if contents := fileContents(t, c, ctx, addedHash); len(contents) != 1 || contents[name+"/"+name].Path == "" {
 		t.Errorf("added torrent: files %v, want %s/%s", slices.Sorted(maps.Keys(contents)), name, name)
 	}
 	// only that article was downloaded, and the rule records its match

@@ -232,13 +232,110 @@ func FuzzParseWireFloatLocales(f *testing.F) {
 	})
 }
 
+// referenceMagnetInfoHashes reads the info hashes of the text of a magnet URI as libtorrent 2.1 does
+// (magnet_uri.cpp parse_magnet_uri, string_util.cpp split_string, escape_string.cpp unescape_string and
+// base32decode): ok is false when libtorrent refuses the URI (or finds no info hash). conflict reports two
+// different hashes of the same version, libtorrent keeping the last one where MagnetURIInfoHashes refuses them.
+func referenceMagnetInfoHashes(magnet string) (hashes InfoHashes, ok, conflict bool) {
+	rest, isMagnet := strings.CutPrefix(magnet, "magnet:?")
+	if !isMagnet {
+		return
+	}
+	split := func(s string, separator string) (before, after string) { // split_string: the first separator
+		before, after, _ = strings.Cut(s, separator)
+		return
+	}
+	set := func(hash *string, value []byte) {
+		encoded := hex.EncodeToString(value)
+		conflict = conflict || (*hash != "" && *hash != encoded)
+		*hash = encoded
+	}
+	for rest != "" {
+		var name, value string
+		name, rest = split(rest, "=")
+		value, rest = split(rest, "&")
+		if stripped, number := split(name, "."); strings.Trim(number, "0123456789") == "" {
+			name = stripped
+		}
+		if len(name) != 2 || (name[0]|0x20) != 'x' || (name[1]|0x20) != 't' {
+			continue
+		}
+		if strings.Contains(value, "%") {
+			var unescaped []byte
+			for index := 0; index < len(value); index++ { // unescape_string: "+" is a space, %XX a byte
+				switch value[index] {
+				case '+':
+					unescaped = append(unescaped, ' ')
+				case '%':
+					decoded, err := hex.DecodeString(value[min(index+1, len(value)):min(index+3, len(value))])
+					if err != nil || len(decoded) != 1 {
+						return InfoHashes{}, false, false
+					}
+					unescaped = append(unescaped, decoded[0])
+					index += 2
+				default:
+					unescaped = append(unescaped, value[index])
+				}
+			}
+			value = string(unescaped)
+		}
+		if v1, found := strings.CutPrefix(value, "urn:btih:"); found {
+			var decoded []byte
+			var err error
+			switch len(v1) {
+			case 40:
+				decoded, err = hex.DecodeString(v1)
+			case 32: // base32decode by blocks of 8: "1" is "I", a "=" first in a block reads as "A", anywhere else
+				// it cuts the block, which then decodes to less than its 5 bytes
+				blocks := []byte(strings.ToUpper(strings.Map(func(r rune) rune {
+					if r >= 'a' && r <= 'z' {
+						return r - 'a' + 'A'
+					}
+					return r
+				}, v1)))
+				for index, char := range blocks {
+					switch {
+					case char == '1':
+						blocks[index] = 'I'
+					case char == '=' && index%8 == 0 && !strings.Contains(string(blocks[index+1:index+8]), "="):
+						blocks[index] = 'A'
+					}
+				}
+				decoded, err = base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(string(blocks))
+			default:
+				return InfoHashes{}, false, false
+			}
+			if err != nil || len(decoded) != 20 {
+				return InfoHashes{}, false, false
+			}
+			set(&hashes.V1, decoded)
+		} else if multihash, found := strings.CutPrefix(value, "urn:btmh:"); found {
+			v2, isSHA256 := strings.CutPrefix(multihash, "1220")
+			decoded, err := hex.DecodeString(v2)
+			if !isSHA256 || len(v2) != 64 || err != nil {
+				return InfoHashes{}, false, false
+			}
+			set(&hashes.V2, decoded)
+		}
+	}
+	ok = hashes.V1 != "" || hashes.V2 != ""
+	return
+}
+
 func FuzzMagnetURIInfoHashes(f *testing.F) {
 	for _, seed := range []string{"magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c",
 		"magnet:?xt=urn:btih:3WBFL3G4PSSV7MF37AJSHWDQMLNR63I4&dn=x",
 		"magnet:?xt=urn:btmh:122090d4589ab160e37d52db799333641bb4d7dfd9903bed53e16b15740d3ec16ff3",
 		"MAGNET:?XT=urn:btih:DD8255ECDC7CA55FB0BBF81323D87062DB1F6D1C&xt=urn:btmh:1220" + strings.Repeat("A", 64),
 		"magnet:?xt=urn:btih:" + strings.Repeat("0", 40) + "&xt=urn:btih:" + strings.Repeat("1", 40), "magnet:?dn=no-hash",
-		"magnet:?xt=urn:btih:%zz", "http://example.com/a.torrent", "magnet:", ":", "magnet:?xt=urn:btih:" + strings.Repeat("a", 32)} {
+		"magnet:?xt=urn:btih:%zz", "http://example.com/a.torrent", "magnet:", ":", "magnet:?xt=urn:btih:" + strings.Repeat("a", 32),
+		// the forms of libtorrent: numbered and upper case names, escaped values, base32 quirks, other multihashes
+		"magnet:?xt.1=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&xt.2=urn:btmh:1220" + strings.Repeat("b", 64),
+		"magnet:?xt.=urn%3Abtih%3Add8255ecdc7ca55fb0bbf81323d87062db1f6d1c", "magnet:?xt.1.2=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c",
+		"magnet:?xt=urn:btih:3WBFL3G4PSSV7MF37AJSHWDQMLNR6314", "magnet:?xt=urn:btih:=WBFL3G4PSSV7MF37AJSHWDQ=LNR63I4",
+		"magnet:?xt=urn:btih:3WBFL3G4PSSV7MF37AJSHWDQMLNR63I=", "magnet:?xt=urn:btmh:1114" + strings.Repeat("c", 64),
+		"magnet:?a&xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c", "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c#f",
+		"magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&xt=urn:btih:%"} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, raw string) {
@@ -247,6 +344,15 @@ func FuzzMagnetURIInfoHashes(f *testing.F) {
 			return
 		}
 		hashes, err := MagnetURIInfoHashes(magnet)
+		// B3: the hashes libtorrent reads from the text the server receives
+		switch reference, ok, conflict := referenceMagnetInfoHashes(magnet.String()); {
+		case !ok && err == nil:
+			t.Fatalf("MagnetURIInfoHashes(%q) = %+v, but libtorrent refuses %q", raw, hashes, magnet.String())
+		case ok && conflict && err == nil:
+			t.Fatalf("MagnetURIInfoHashes(%q) = %+v, expected an error for two different hashes of the same version", raw, hashes)
+		case ok && !conflict && (err != nil || hashes != reference):
+			t.Fatalf("MagnetURIInfoHashes(%q) = %+v, %v; libtorrent reads %+v from %q", raw, hashes, err, reference, magnet.String())
+		}
 		if err != nil {
 			return
 		}

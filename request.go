@@ -32,8 +32,9 @@ const (
 )
 
 func (c *Client) requestBuild(ctx context.Context, method, APIName, APIMethodName string, parameters map[string]string, body io.Reader) (request *http.Request, err error) {
-	// build URL (its query, the one of the endpoint, is kept: the parameters sent in the query follow it)
+	// build URL (the query of the endpoint is kept: the parameters sent in the query follow it)
 	requestURL := *c.url
+	requestURL.RawQuery = *c.endpointQuery
 	requestURL.Path = path.Join(requestURL.Path, apiPrefix, APIName, APIMethodName)
 	// prepare query parameters
 	var (
@@ -167,9 +168,11 @@ func (c *Client) requestAttempt(request *http.Request, output any, autoAuth bool
 		}
 		return c.requestAttempt(request, output, false)
 	case http.StatusUnauthorized:
-		// a refused login (qBittorrent ≥ 5.2), or the Basic credentials refused by the server (any request)
+		// a refused login (qBittorrent ≥ 5.2), or the Basic credentials refused by the server (any request): an
+		// answer of qBittorrent, always text/plain. Another 401 (the page of a reverse proxy requiring its own
+		// authentication) says nothing of the credentials of the client: a plain HTTPError
 		err = newHTTPError(response)
-		if c.auth.mode == authModeBasic || isLoginRequest(request.URL) {
+		if (c.auth.mode == authModeBasic || isLoginRequest(request.URL)) && isTextPlainResponse(response) {
 			err = fmt.Errorf("%w: %w", ErrCredentialsRejected, err)
 		}
 		return
@@ -210,27 +213,55 @@ func joinQuery(endpointQuery, encodedParameters string) (query string) {
 // requestSend sends one attempt of a request: a clone carrying the credentials of the auth mode (the
 // http.Client adds the cookies of the jar to the request it is given, a retry must not carry the old ones).
 //
-// A login is sent without the cookies of the jar: the server answers "Ok." to the login of a valid session
-// without checking the credentials (every v5 version), so Login could not detect credentials the server no
-// longer accepts. The cookies the server sets in its answer are stored in the jar, as the http.Client does.
+// A login (loginLock held) is sent without the session cookies of the jar (see isSessionCookie): the server
+// accepts the login of a valid session without checking the credentials (every v5 version), so Login could not
+// detect credentials the server no longer accepts. The other cookies of the jar are sent (e.g. the access
+// cookie a reverse proxy requires). The cookies the server sets in its answer are stored in the jar, as the
+// http.Client does, and the names of the ones the login created are session cookies from then on.
 func (c *Client) requestSend(request *http.Request) (response *http.Response, err error) {
 	attempt := request.Clone(request.Context())
 	switch c.auth.mode {
 	case authModeAPIKey:
 		attempt.Header.Set(authorizationHeader, bearerAuthPrefix+c.currentAPIKey())
 	case authModeBasic:
-		attempt.SetBasicAuth(c.auth.user, c.auth.password)
+		attempt.SetBasicAuth(c.auth.user, c.auth.password())
 	}
 	if !isLoginRequest(attempt.URL) {
 		return c.client.Do(attempt)
+	}
+	jarCookies := c.client.Jar.Cookies(attempt.URL)
+	held := make(map[string]bool, len(jarCookies))
+	for _, cookie := range jarCookies {
+		held[cookie.Name] = true
+		if !c.isSessionCookie(cookie.Name) {
+			attempt.AddCookie(cookie)
+		}
 	}
 	if response, err = c.loginClient.Do(attempt); err != nil {
 		return
 	}
 	if cookies := response.Cookies(); len(cookies) > 0 {
 		c.client.Jar.SetCookies(attempt.URL, cookies)
+		for _, cookie := range cookies {
+			if !held[cookie.Name] {
+				c.sessionCookieNames[cookie.Name] = true
+			}
+		}
 	}
 	return
+}
+
+// Default names of the session cookie of the server: "SID" for qBittorrent ≤ 5.1 (its WebAPI\SessionCookieName
+// setting may name it otherwise), "QBT_SID_<WebUI port>" since 5.2.
+const (
+	sessionCookieName       = "SID"
+	sessionCookieNamePrefix = "QBT_SID_"
+)
+
+// isSessionCookie reports whether a cookie of the jar is a session cookie of the server, left out of the
+// logins: a default name, or the name of a cookie an earlier login created (loginLock held).
+func (c *Client) isSessionCookie(name string) bool {
+	return name == sessionCookieName || strings.HasPrefix(name, sessionCookieNamePrefix) || c.sessionCookieNames[name]
 }
 
 func (c *Client) requestExtract(response *http.Response, output any) (err error) {
@@ -312,6 +343,11 @@ func foreignResponseError(response *http.Response) (err error) {
 // HTTPError is returned when the server answers with an unexpected HTTP status code.
 // Use errors.As() with a HTTPError value to inspect it.
 //
+// Message is the error message of the server, translated in the language of the server (its Locale
+// preference; a few messages of qBittorrent ≤ 5.1 are English only): match StatusCode, not Message. An answer
+// without a message carries the English status text ("Not Found", "Forbidden", "Bad Request"), never
+// translated; qBittorrent ≤ 5.1 answers that way to a missing parameter too.
+//
 // A 404 has two meanings: an unknown object (torrent hash, search job, task, ...) or an endpoint the server
 // does not have (a method needing a newer qBittorrent, see the "Supported servers" constants). qBittorrent ≤
 // 5.1 answers both with the bare status text (Message "Not Found"): compare the server version with the
@@ -319,7 +355,7 @@ func foreignResponseError(response *http.Response) (err error) {
 // not exist", translated in the language of the server.
 type HTTPError struct {
 	StatusCode int    // HTTP status code returned by the server
-	Message    string // Body returned by the server (trimmed, possibly empty), e.g. "Missing required parameters: url"
+	Message    string // Body returned by the server (trimmed, possibly empty), e.g. "Incorrect torrent name" (translated, see above)
 }
 
 // isHTTPStatus reports whether err wraps a HTTPError with the given status code.
@@ -352,11 +388,13 @@ func (he HTTPError) isMissingSession() bool {
 // error_page, a WAF) hides the server message. The other text/plain 403 (an AccessDenied API error such as
 // "Cannot write to directory", a banned client IP) are not.
 func isMissingSessionResponse(response *http.Response, forbidden HTTPError) bool {
-	if forbidden.isMissingSession() {
-		return true
-	}
+	return forbidden.isMissingSession() || !isTextPlainResponse(response)
+}
+
+// isTextPlainResponse reports whether a response is text/plain, as every error answer of qBittorrent.
+func isTextPlainResponse(response *http.Response) bool {
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get(contentTypeHeader))
-	return err != nil || mediaType != contentTypeHeaderTextPlain
+	return err == nil && mediaType == contentTypeHeaderTextPlain
 }
 
 // Error returns the status code, its text and the server message (e.g. "409 Conflict: Incorrect torrent name").

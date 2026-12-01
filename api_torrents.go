@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
-	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -185,8 +184,8 @@ type TorrentListFilters struct {
 	Tag         *string         // Get torrents with the given tag (empty string means "without tag"; nil parameter means "any tag")
 	Sort        *TorrentSortKey // Sort torrents by the given key (TorrentSortKeyName, TorrentSortKeyAddedOn, ...)
 	ReverseSort *bool           // Enable reverse sorting. Defaults to false.
-	Limit       *int            // Limit the number of torrents returned.
-	Offset      *int            // Set offset (if less than 0, offset from end)
+	Limit       *int            // Limit the number of torrents returned (at most 2147483647: a 32 bits int for the server)
+	Offset      *int            // Set offset (if less than 0, offset from end; a 32 bits int for the server)
 	Hashes      []string        // Filter by hashes (nil: no filter; an empty, non nil, slice matches no torrent: GetTorrentList then returns an empty list without any request, the server would read an empty `hashes` as no filter)
 	// undocumented
 	Private *bool // Only the torrents from private trackers (true) or only the public ones (false) (`private`)
@@ -244,7 +243,7 @@ const (
 	TorrentSortKeyAddedOn                  TorrentSortKey = "added_on"                    // Time when the torrent was added to the client (AddedOn)
 	TorrentSortKeyAmountLeft               TorrentSortKey = "amount_left"                 // Amount of data left to download (AmountLeft)
 	TorrentSortKeyAutoTMM                  TorrentSortKey = "auto_tmm"                    // Whether this torrent is managed by Automatic Torrent Management (AutoTMM)
-	TorrentSortKeyAvailability             TorrentSortKey = "availability"                // Percentage of file pieces currently available (Availability)
+	TorrentSortKeyAvailability             TorrentSortKey = "availability"                // Distributed copies of the pieces (Availability)
 	TorrentSortKeyCategory                 TorrentSortKey = "category"                    // Category of the torrent (Category)
 	TorrentSortKeyComment                  TorrentSortKey = "comment"                     // Torrent comment (Comment)
 	TorrentSortKeyCompleted                TorrentSortKey = "completed"                   // Amount of transfer data completed (Completed)
@@ -264,8 +263,8 @@ const (
 	TorrentSortKeyForceStart               TorrentSortKey = "force_start"                 // True if force start is enabled for this torrent (ForceStart)
 	TorrentSortKeyHasMetadata              TorrentSortKey = "has_metadata"                // True once the torrent metadata is known (HasMetadata)
 	TorrentSortKeyHash                     TorrentSortKey = "hash"                        // Torrent hash (Hash)
-	TorrentSortKeyInfohashV1               TorrentSortKey = "infohash_v1"                 // BitTorrent v1 info hash (InfohashV1)
-	TorrentSortKeyInfohashV2               TorrentSortKey = "infohash_v2"                 // BitTorrent v2 info hash (InfohashV2)
+	TorrentSortKeyInfoHashV1               TorrentSortKey = "infohash_v1"                 // BitTorrent v1 info hash (InfoHashV1)
+	TorrentSortKeyInfoHashV2               TorrentSortKey = "infohash_v2"                 // BitTorrent v2 info hash (InfoHashV2)
 	TorrentSortKeyPrivate                  TorrentSortKey = "private"                     // True if torrent is from a private tracker (Private)
 	TorrentSortKeyLastActivity             TorrentSortKey = "last_activity"               // Last time when a chunk was downloaded/uploaded (LastActivity)
 	TorrentSortKeyMagnetURI                TorrentSortKey = "magnet_uri"                  // Magnet URI corresponding to this torrent (MagnetURI)
@@ -350,6 +349,15 @@ func (c *Client) GetTorrentList(ctx context.Context, filters *TorrentListFilters
 			list = []TorrentInfo{}
 			return
 		}
+		// read as 32 bits ints by the server: a bigger value would be read as 0 (no limit, no offset)
+		for name, value := range map[string]*int{"Limit": filters.Limit, "Offset": filters.Offset} {
+			if value != nil {
+				if err = checkInt32Parameter(name, int64(*value)); err != nil {
+					err = fmt.Errorf("invalid filters: %w", err)
+					return
+				}
+			}
+		}
 		preparedFilters = filters.getLowLevelRepr()
 	}
 	// build request
@@ -380,7 +388,7 @@ type TorrentInfo struct {
 	AddedOn      time.Time   `json:"-"`            // Time when the torrent was added to the client
 	AmountLeft   cunits.Bits `json:"-"`            // Amount of data left to download
 	AutoTMM      bool        `json:"auto_tmm"`     // Whether this torrent is managed by Automatic Torrent Management
-	Availability float64     `json:"availability"` // Percentage of file pieces currently available
+	Availability float64     `json:"availability"` // Distributed copies of the pieces among the connected peers and the client (libtorrent distributed_copies, not a percentage), -1 once the torrent has all its pieces
 	Category     string      `json:"category"`     // Category of the torrent
 	// undocumented
 	Comment      string      `json:"comment"` // Torrent comment
@@ -414,11 +422,11 @@ type TorrentInfo struct {
 	HasTrackerError bool `json:"has_tracker_error"` // True if a tracker reported an error (only sent by sync/maindata, qBittorrent ≥ 5.2: always false in GetTorrentList)
 	// undocumented
 	HasOtherAnnounceError bool   `json:"has_other_announce_error"` // True if a tracker is not working or unreachable (only sent by sync/maindata, qBittorrent ≥ 5.2: always false in GetTorrentList)
-	Hash                  string `json:"hash"`                     // Torrent hash (torrent ID: the v2 info hash truncated to 40 characters for v2-only and hybrid torrents, the v1 info hash otherwise, see InfoHashes.TorrentID). Filled from the map key by MainData.Apply.
+	Hash                  string `json:"hash"`                     // Torrent hash (torrent ID: on a server built with libtorrent ≥ 2.0, the v2 info hash truncated to 40 characters for v2-only and hybrid torrents, the v1 info hash otherwise; see InfoHashes.TorrentID for libtorrent 1.2 and when it changes). Filled from the map key by MainData.Apply.
 	// undocumented
-	InfohashV1 string `json:"infohash_v1"` // BitTorrent v1 info hash (empty for v2-only torrents)
+	InfoHashV1 string `json:"infohash_v1"` // BitTorrent v1 info hash (empty for v2-only torrents)
 	// undocumented
-	InfohashV2             string        `json:"infohash_v2"`    // BitTorrent v2 info hash (empty for v1-only torrents)
+	InfoHashV2             string        `json:"infohash_v2"`    // BitTorrent v2 info hash (empty for v1-only torrents, and for every torrent on a server built with libtorrent 1.2)
 	Private                bool          `json:"-"`              // True if torrent is from a private tracker. The server sends `private` (null, decoded as false, while metadata is missing); `is_private` and `isPrivate` are accepted as fallbacks.
 	LastActivity           time.Time     `json:"-"`              // Last time when a chunk was downloaded/uploaded
 	MagnetURI              *url.URL      `json:"-"`              // Magnet URI corresponding to this torrent (use .Query() to access values), nil if the server sends none
@@ -437,10 +445,10 @@ type TorrentInfo struct {
 	// undocumented
 	PiecesNum int `json:"pieces_num"` // Number of pieces of the torrent (qBittorrent ≥ 5.2, -1 while the metadata is missing)
 	// undocumented
-	Popularity float64       `json:"popularity"`  // Torrent popularity (ratio per month)
+	Popularity float64       `json:"popularity"`  // Torrent popularity (ratio per month), not capped (unlike TorrentGenericProperties.Popularity)
 	Priority   int           `json:"priority"`    // Torrent priority (queue position). 0 if queuing is disabled or torrent is in seed mode (the wiki says -1 but the server sends 0).
 	Progress   float64       `json:"progress"`    // Torrent progress (percentage/100)
-	Ratio      float64       `json:"ratio"`       // Torrent share ratio. Max ratio value: 9999 (-1 above it).
+	Ratio      float64       `json:"ratio"`       // Torrent share ratio: capped at 9999 by qBittorrent 5.0, -1 if infinite on newer servers (data uploaded, nothing downloaded nor held)
 	RatioLimit float64       `json:"ratio_limit"` // Per-torrent configured share ratio limit. NoRatioLimit (-1) means no limit, GlobalRatioLimit (-2) means use global limit
 	Reannounce time.Duration `json:"-"`           // Time until the next tracker reannounce
 	// undocumented
@@ -508,10 +516,10 @@ func (ti TorrentInfo) ShareLimits() (limits ShareLimits) {
 		InactiveSeedingTimeLimit: Duration(ti.InactiveSeedingTimeLimit),
 	}
 	if ti.ShareLimitAction != "" {
-		limits.Action = ti.ShareLimitAction.Ptr()
+		limits.ShareLimitAction = ti.ShareLimitAction.Ptr()
 	}
 	if ti.ShareLimitsMode != "" {
-		limits.Mode = ti.ShareLimitsMode.Ptr()
+		limits.ShareLimitsMode = ti.ShareLimitsMode.Ptr()
 	}
 	return
 }
@@ -573,56 +581,56 @@ func (c *Client) GetTorrentGenericProperties(ctx context.Context, hash string) (
 // Sizes the server reports as -1 while the metadata is missing are 0.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-generic-properties
 type TorrentGenericProperties struct {
-	SavePath               string        `json:"save_path"`            // Torrent save path
-	CreationDate           time.Time     `json:"-"`                    // Torrent creation date (zero while the metadata is missing)
-	PieceSize              cunits.Bits   `json:"-"`                    // Torrent piece size (0 while the metadata is missing)
-	Comment                string        `json:"comment"`              // Torrent comment
-	TotalWasted            cunits.Bits   `json:"-"`                    // Total data wasted for torrent
-	TotalUploaded          cunits.Bits   `json:"-"`                    // Total data uploaded for torrent
-	TotalUploadedSession   cunits.Bits   `json:"-"`                    // Total data uploaded this session
-	TotalDownloaded        cunits.Bits   `json:"-"`                    // Total data downloaded for torrent
-	TotalDownloadedSession cunits.Bits   `json:"-"`                    // Total data downloaded this session
-	UploadLimit            Speed         `json:"-"`                    // Torrent upload limit. UnlimitedSpeedLimit() if unlimited (-1 on the wire).
-	DownloadLimit          Speed         `json:"-"`                    // Torrent download limit. UnlimitedSpeedLimit() if unlimited (-1 on the wire).
-	TimeElapsed            time.Duration `json:"-"`                    // Torrent elapsed time
-	SeedingTime            time.Duration `json:"-"`                    // Torrent elapsed time while complete
-	ConnectionsCount       int           `json:"nb_connections"`       // Torrent connection count
-	ConnectionsLimit       int           `json:"nb_connections_limit"` // Torrent connection count limit
-	ShareRatio             float64       `json:"share_ratio"`          // Torrent share ratio
-	AdditionDate           time.Time     `json:"-"`                    // When this torrent was added
-	CompletionDate         time.Time     `json:"-"`                    // Torrent completion date (zero if not completed yet)
-	CreatedBy              string        `json:"created_by"`           // Torrent creator
-	DownloadSpeedAverage   Speed         `json:"-"`                    // Torrent average download speed (0 while it cannot be computed yet, -1 on the wire)
-	DownloadSpeed          Speed         `json:"-"`                    // Torrent download speed
-	ETA                    time.Duration `json:"-"`                    // Torrent ETA. InfiniteETA if the torrent will never complete.
-	LastSeen               time.Time     `json:"-"`                    // Last seen complete date (zero if never)
-	Peers                  int           `json:"peers"`                // Number of peers connected to
-	PeersTotal             int           `json:"peers_total"`          // Number of peers in the swarm
-	PiecesHave             int           `json:"pieces_have"`          // Number of pieces owned
-	PiecesNum              int           `json:"pieces_num"`           // Number of pieces of the torrent (-1 while the metadata is missing)
-	Reannounce             time.Duration `json:"-"`                    // Duration until the next announce
-	Seeds                  int           `json:"seeds"`                // Number of seeds connected to
-	SeedsTotal             int           `json:"seeds_total"`          // Number of seeds in the swarm
-	TotalSize              cunits.Bits   `json:"-"`                    // Torrent total size (0 while the metadata is missing)
-	UploadSpeedAverage     Speed         `json:"-"`                    // Torrent average upload speed (0 while it cannot be computed yet, -1 on the wire)
-	UploadSpeed            Speed         `json:"-"`                    // Torrent upload speed
-	Private                bool          `json:"-"`                    // True if torrent is from a private tracker. The server sends `private` (null while metadata is missing) and the deprecated `is_private`; `isPrivate` (documented) is also accepted.
+	SavePath             string        `json:"save_path"`            // Torrent save path
+	CreationDate         time.Time     `json:"-"`                    // Torrent creation date (zero while the metadata is missing)
+	PieceSize            cunits.Bits   `json:"-"`                    // Torrent piece size (0 while the metadata is missing)
+	Comment              string        `json:"comment"`              // Torrent comment
+	TotalWasted          cunits.Bits   `json:"-"`                    // Total data wasted for torrent
+	Uploaded             cunits.Bits   `json:"-"`                    // Total data uploaded for torrent (`total_uploaded`)
+	UploadedSession      cunits.Bits   `json:"-"`                    // Total data uploaded this session (`total_uploaded_session`)
+	Downloaded           cunits.Bits   `json:"-"`                    // Total data downloaded for torrent (`total_downloaded`)
+	DownloadedSession    cunits.Bits   `json:"-"`                    // Total data downloaded this session (`total_downloaded_session`)
+	UploadSpeedLimit     Speed         `json:"-"`                    // Torrent upload speed limit (`up_limit`). UnlimitedSpeedLimit() if unlimited (-1 on the wire).
+	DownloadSpeedLimit   Speed         `json:"-"`                    // Torrent download speed limit (`dl_limit`). UnlimitedSpeedLimit() if unlimited (-1 on the wire).
+	TimeActive           time.Duration `json:"-"`                    // Total active time (`time_elapsed`)
+	SeedingTime          time.Duration `json:"-"`                    // Torrent elapsed time while complete
+	ConnectionsCount     int           `json:"nb_connections"`       // Torrent connection count
+	ConnectionsLimit     int           `json:"nb_connections_limit"` // Torrent connection count limit
+	Ratio                float64       `json:"share_ratio"`          // Torrent share ratio: capped at 9999 by qBittorrent 5.0, -1 if infinite on newer servers (data uploaded, nothing downloaded nor held)
+	AddedOn              time.Time     `json:"-"`                    // When this torrent was added (`addition_date`)
+	CompletionOn         time.Time     `json:"-"`                    // Torrent completion date (`completion_date`, zero if not completed yet)
+	CreatedBy            string        `json:"created_by"`           // Torrent creator
+	DownloadSpeedAverage Speed         `json:"-"`                    // Torrent average download speed (0 while it cannot be computed yet, -1 on the wire)
+	DownloadSpeed        Speed         `json:"-"`                    // Torrent download speed
+	ETA                  time.Duration `json:"-"`                    // Torrent ETA. InfiniteETA if the torrent will never complete.
+	SeenComplete         time.Time     `json:"-"`                    // Last seen complete date (`last_seen`, zero if never)
+	NumLeeches           int           `json:"peers"`                // Number of leechers connected to (the wiki says peers; the server counts the leechers)
+	NumIncomplete        int           `json:"peers_total"`          // Number of leechers in the swarm
+	PiecesHave           int           `json:"pieces_have"`          // Number of pieces owned
+	PiecesNum            int           `json:"pieces_num"`           // Number of pieces of the torrent (-1 while the metadata is missing)
+	Reannounce           time.Duration `json:"-"`                    // Duration until the next announce
+	NumSeeds             int           `json:"seeds"`                // Number of seeds connected to
+	NumComplete          int           `json:"seeds_total"`          // Number of seeds in the swarm (`seeds_total`)
+	TotalSize            cunits.Bits   `json:"-"`                    // Torrent total size (0 while the metadata is missing)
+	UploadSpeedAverage   Speed         `json:"-"`                    // Torrent average upload speed (0 while it cannot be computed yet, -1 on the wire)
+	UploadSpeed          Speed         `json:"-"`                    // Torrent upload speed
+	Private              bool          `json:"-"`                    // True if torrent is from a private tracker. The server sends `private` (null while metadata is missing) and the deprecated `is_private`; `isPrivate` (documented) is also accepted.
 	// undocumented
-	Availability float64 `json:"availability"` // Distributed copies of the selected files (qBittorrent ≥ 5.2)
+	Availability float64 `json:"availability"` // Distributed copies of the pieces among the connected peers and the client (libtorrent distributed_copies, not a percentage; qBittorrent ≥ 5.2), -1 once the torrent has all its pieces
 	// undocumented
 	DownloadPath string `json:"download_path"` // Path where the torrent data is stored while incomplete (empty if not used)
 	// undocumented
 	HasMetadata bool `json:"has_metadata"` // True once the torrent metadata is known
 	// undocumented
-	Hash string `json:"hash"` // Torrent hash (torrent ID)
+	Hash string `json:"hash"` // Torrent hash (torrent ID, see InfoHashes.TorrentID)
 	// undocumented
-	InfohashV1 string `json:"infohash_v1"` // BitTorrent v1 info hash (empty for v2-only torrents)
+	InfoHashV1 string `json:"infohash_v1"` // BitTorrent v1 info hash (empty for v2-only torrents)
 	// undocumented
-	InfohashV2 string `json:"infohash_v2"` // BitTorrent v2 info hash (empty for v1-only torrents)
+	InfoHashV2 string `json:"infohash_v2"` // BitTorrent v2 info hash (empty for v1-only torrents, and for every torrent on a server built with libtorrent 1.2)
 	// undocumented
 	Name string `json:"name"` // Torrent name
 	// undocumented
-	Popularity float64 `json:"popularity"` // Torrent popularity (ratio per month)
+	Popularity float64 `json:"popularity"` // Torrent popularity (ratio per month): -1 above 9999 on qBittorrent 5.0, if infinite on newer servers
 	// undocumented
 	Progress float64 `json:"progress"` // Torrent progress (percentage/100, qBittorrent ≥ 5.1)
 }
@@ -674,20 +682,20 @@ func (tgp *TorrentGenericProperties) UnmarshalJSON(data []byte) (err error) {
 	tgp.CreationDate = timeFromUnix(tmp.CreationDate)
 	tgp.PieceSize = bitsFromBytes(tmp.PieceSize)
 	tgp.TotalWasted = bitsFromBytes(tmp.TotalWasted)
-	tgp.TotalUploaded = bitsFromBytes(tmp.TotalUploaded)
-	tgp.TotalUploadedSession = bitsFromBytes(tmp.TotalUploadedSession)
-	tgp.TotalDownloaded = bitsFromBytes(tmp.TotalDownloaded)
-	tgp.TotalDownloadedSession = bitsFromBytes(tmp.TotalDownloadedSession)
-	tgp.UploadLimit = speedFromLimit(tmp.UploadLimit)
-	tgp.DownloadLimit = speedFromLimit(tmp.DownloadLimit)
-	tgp.TimeElapsed = time.Duration(tmp.TimeElapsed) * time.Second
+	tgp.Uploaded = bitsFromBytes(tmp.TotalUploaded)
+	tgp.UploadedSession = bitsFromBytes(tmp.TotalUploadedSession)
+	tgp.Downloaded = bitsFromBytes(tmp.TotalDownloaded)
+	tgp.DownloadedSession = bitsFromBytes(tmp.TotalDownloadedSession)
+	tgp.UploadSpeedLimit = speedFromLimit(tmp.UploadLimit)
+	tgp.DownloadSpeedLimit = speedFromLimit(tmp.DownloadLimit)
+	tgp.TimeActive = time.Duration(tmp.TimeElapsed) * time.Second
 	tgp.SeedingTime = time.Duration(tmp.SeedingTime) * time.Second
-	tgp.AdditionDate = timeFromUnix(tmp.AdditionDate)
-	tgp.CompletionDate = timeFromUnix(tmp.CompletionDate)
+	tgp.AddedOn = timeFromUnix(tmp.AdditionDate)
+	tgp.CompletionOn = timeFromUnix(tmp.CompletionDate)
 	tgp.DownloadSpeedAverage = speedFromRate(tmp.DownloadSpeedAverage)
 	tgp.DownloadSpeed = speedFromRate(tmp.DownloadSpeed)
 	tgp.ETA = time.Duration(tmp.ETA) * time.Second
-	tgp.LastSeen = timeFromUnix(tmp.LastSeen)
+	tgp.SeenComplete = timeFromUnix(tmp.LastSeen)
 	tgp.Reannounce = time.Duration(tmp.Reannounce) * time.Second
 	tgp.TotalSize = bitsFromBytes(tmp.TotalSize)
 	tgp.UploadSpeedAverage = speedFromRate(tmp.UploadSpeedAverage)
@@ -732,20 +740,20 @@ func (tgp TorrentGenericProperties) MarshalJSON() ([]byte, error) {
 		CreationDate:           timeToUnix(tgp.CreationDate, timeNeverWireValue),
 		PieceSize:              bitsToBytes(tgp.PieceSize),
 		TotalWasted:            bitsToBytes(tgp.TotalWasted),
-		TotalUploaded:          bitsToBytes(tgp.TotalUploaded),
-		TotalUploadedSession:   bitsToBytes(tgp.TotalUploadedSession),
-		TotalDownloaded:        bitsToBytes(tgp.TotalDownloaded),
-		TotalDownloadedSession: bitsToBytes(tgp.TotalDownloadedSession),
-		UploadLimit:            speedToLimit(tgp.UploadLimit, -1),
-		DownloadLimit:          speedToLimit(tgp.DownloadLimit, -1),
-		TimeElapsed:            int64(tgp.TimeElapsed / time.Second),
+		TotalUploaded:          bitsToBytes(tgp.Uploaded),
+		TotalUploadedSession:   bitsToBytes(tgp.UploadedSession),
+		TotalDownloaded:        bitsToBytes(tgp.Downloaded),
+		TotalDownloadedSession: bitsToBytes(tgp.DownloadedSession),
+		UploadLimit:            speedToLimit(tgp.UploadSpeedLimit, -1),
+		DownloadLimit:          speedToLimit(tgp.DownloadSpeedLimit, -1),
+		TimeElapsed:            int64(tgp.TimeActive / time.Second),
 		SeedingTime:            int64(tgp.SeedingTime / time.Second),
-		AdditionDate:           timeToUnix(tgp.AdditionDate, timeNeverWireValue),
-		CompletionDate:         timeToUnix(tgp.CompletionDate, timeNeverWireValue),
+		AdditionDate:           timeToUnix(tgp.AddedOn, timeNeverWireValue),
+		CompletionDate:         timeToUnix(tgp.CompletionOn, timeNeverWireValue),
 		DownloadSpeedAverage:   speedToRate(tgp.DownloadSpeedAverage),
 		DownloadSpeed:          speedToRate(tgp.DownloadSpeed),
 		ETA:                    int64(tgp.ETA / time.Second),
-		LastSeen:               timeToUnix(tgp.LastSeen, timeNeverWireValue),
+		LastSeen:               timeToUnix(tgp.SeenComplete, timeNeverWireValue),
 		Reannounce:             int64(tgp.Reannounce / time.Second),
 		TotalSize:              bitsToBytes(tgp.TotalSize),
 		UploadSpeedAverage:     speedToRate(tgp.UploadSpeedAverage),
@@ -789,10 +797,10 @@ type TorrentTracker struct {
 	URL           string               `json:"url"`            // Tracker URL, or one of the TorrentTrackerDHT, TorrentTrackerPeX, TorrentTrackerLSD pseudo-entries
 	Status        TorrentTrackerStatus `json:"status"`         // Tracker status. See the TorrentTrackerStatus constants below for possible values.
 	Tier          int                  `json:"tier"`           // Tracker priority tier. Lower tier trackers are tried before higher tiers. Tier numbers are valid when >= 0, < 0 is used as placeholder when tier does not exist for special entries (such as DHT).
-	NumPeers      int                  `json:"num_peers"`      // Number of peers for current torrent, as reported by the tracker
-	NumSeeds      int                  `json:"num_seeds"`      // Number of seeds for current torrent, as reported by the tracker
-	NumLeeches    int                  `json:"num_leeches"`    // Number of leeches for current torrent, as reported by the tracker
-	NumDownloaded int                  `json:"num_downloaded"` // Number of completed downloads for current torrent, as reported by the tracker
+	NumPeers      int                  `json:"num_peers"`      // Number of peers the tracker returned in its last announce reply, -1 until it answered (and once the torrent is stopped); 0 for the pseudo-entries
+	NumSeeds      int                  `json:"num_seeds"`      // Number of seeds of the swarm reported by the tracker, -1 until it sent one (and once the torrent is stopped); for the pseudo-entries, the connected seeds found that way
+	NumLeeches    int                  `json:"num_leeches"`    // Number of leeches of the swarm reported by the tracker, -1 until it sent one (and once the torrent is stopped); for the pseudo-entries, the connected leeches found that way
+	NumDownloaded int                  `json:"num_downloaded"` // Number of completed downloads reported by the tracker, -1 until it sent one (and once the torrent is stopped); 0 for the pseudo-entries
 	Message       string               `json:"msg"`            // Tracker message (there is no way of knowing what this message is - it's up to tracker admins)
 	// undocumented
 	Updating bool `json:"updating"` // True while an announce is in progress (qBittorrent ≥ 5.2, which no longer reports TorrentTrackerUpdating; absent for pseudo-entries)
@@ -898,7 +906,7 @@ func (tte TorrentTrackerEndpoint) MarshalJSON() ([]byte, error) {
 type TorrentTrackerStatus uint8
 
 const (
-	TorrentTrackerDisabled     TorrentTrackerStatus = 0 // Tracker is disabled (used for DHT, PeX, and LSD)
+	TorrentTrackerDisabled     TorrentTrackerStatus = 0 // Tracker is disabled (used for DHT, PeX, and LSD: when the feature is off or the torrent private, TorrentTrackerWorking otherwise)
 	TorrentTrackerNotContacted TorrentTrackerStatus = 1 // Tracker has not been contacted yet
 	TorrentTrackerWorking      TorrentTrackerStatus = 2 // Tracker has been contacted and is working
 	TorrentTrackerUpdating     TorrentTrackerStatus = 3 // Tracker is updating (only sent by qBittorrent < 5.2, newer servers use TorrentTracker.Updating)
@@ -938,7 +946,10 @@ func (tts TorrentTrackerStatus) Ptr() *TorrentTrackerStatus {
 	delete torrents
 */
 
-// DeleteTorrents deletes one or more torrents.
+// DeleteTorrents deletes one or more torrents (unknown hashes are ignored). With deleteFiles, the server then
+// removes their content in the background as ApplicationPreferences.TorrentContentRemoveOption says: deleted
+// (the default since qBittorrent 5.0.1) or moved to the trash (the default of 5.0.0). A failure (e.g. no
+// usable trash, as in a container) is only logged by the server: the files stay in place.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#delete-torrents
 func (c *Client) DeleteTorrents(ctx context.Context, hashes []string, deleteFiles bool) (err error) {
 	// build request
@@ -998,7 +1009,9 @@ const (
 	infoHashV1Base32Length = 32 // SHA-1, base32 (accepted by the server for v1 hashes)
 	infoHashV2HexLength    = 64 // SHA-256, hex
 	magnetURIScheme        = "magnet"
+	magnetURIPrefix        = "magnet:?"      // start of every magnet URI libtorrent parses (parse_magnet_uri)
 	magnetV1Parameter      = "urn:btih:"     // xt value prefix of a v1 info hash
+	magnetV2Prefix         = "urn:btmh:"     // xt value prefix of a multihash
 	magnetV2Parameter      = "urn:btmh:1220" // xt value prefix of a v2 info hash: multihash SHA-256 (0x12), 32 bytes (0x20)
 	magnetTopicKey         = "xt"
 	bencodeMaxDepth        = 100 // nesting limit of the scanned bencoded values (the libtorrent default)
@@ -1006,16 +1019,23 @@ const (
 )
 
 // InfoHashes are the info hashes of a torrent, as lower case hex strings: the form of the server
-// (TorrentInfo.InfohashV1 and InfohashV2, the hashes of the sync states).
+// (TorrentInfo.InfoHashV1 and InfoHashV2, the hashes of the sync states). A server built with libtorrent 1.2
+// knows the v1 hash only.
 type InfoHashes struct {
 	V1 string // BitTorrent v1 info hash (SHA-1, 40 hex characters), empty for a v2-only torrent
 	V2 string // BitTorrent v2 info hash (SHA-256, 64 hex characters), empty for a v1-only torrent
 }
 
-// TorrentID returns the hash the server identifies the torrent with (TorrentInfo.Hash, the hashes the methods
-// take): the v2 info hash truncated to 40 characters when there is one (v2-only and hybrid torrents), the v1
-// info hash otherwise. This is the rule of the servers built with libtorrent ≥ 2.0 (GetBuildInfo); a server
-// built with libtorrent 1.2 knows no v2 hash and uses the v1 one.
+// TorrentID returns the hash a server built with libtorrent ≥ 2.0 (BuildInfo.LibTorrent) identifies the torrent
+// with (TorrentInfo.Hash, the hashes the methods take) once it knows all its hashes: the v2 info hash truncated
+// to 40 characters when there is one (v2-only and hybrid torrents), the v1 info hash otherwise. Two cases
+// differ:
+//   - A server built with libtorrent 1.2 knows no v2 hash: it lists a hybrid torrent under its v1 info hash
+//     (InfoHashV2 empty) and refuses the v2-only torrents and magnet URIs. Use V1 there.
+//   - A hybrid torrent added from its v1 info hash alone (a magnet URI without "urn:btmh:" topic, a bare v1
+//     hash) is listed under its v1 hash until the server receives its metadata, then under its truncated v2
+//     hash: the v1 hash no longer finds it (404 HTTPError), and AddNewTorrentsResult.AddedTorrentIDs, computed
+//     from the source, goes stale. List the torrents again (e.g. by InfoHashV1) once HasMetadata is true.
 func (ih InfoHashes) TorrentID() string {
 	if len(ih.V2) >= infoHashV1HexLength {
 		return ih.V2[:infoHashV1HexLength]
@@ -1053,41 +1073,37 @@ func MagnetURIFromInfoHash(hash string) (magnet *url.URL, err error) {
 	return
 }
 
-// MagnetURIInfoHashes returns the info hashes of a magnet URI as libtorrent reads them, from its "xt"
-// parameters: "urn:btih:" followed by a v1 info hash (40 hex characters or 32 base32 characters), and
-// "urn:btmh:1220" followed by a v2 info hash (64 hex characters). A magnet URI without either, or with two
-// different hashes of the same version, gives an error.
+// MagnetURIInfoHashes returns the info hashes of a magnet URI as libtorrent reads them (parse_magnet_uri) from
+// the text the server receives (magnet.String(), which must start with "magnet:?"): the parameters named "xt"
+// (in any case, with an optional ".<digits>" suffix, e.g. "xt.1"), percent-decoded when they hold a "%",
+// valued "urn:btih:" followed by a v1 info hash (40 hex characters, or 32 base32 characters, where libtorrent
+// also reads "1" as "I") or "urn:btmh:1220" followed by a v2 info hash (64 hex characters). A "urn:btmh:" value
+// of another hash function than SHA-256 (1220) is an error, as libtorrent 2 refuses the whole URI; the other
+// topics are ignored. A magnet URI without an info hash, or with two different hashes of the same version
+// (libtorrent keeps the last one), gives an error.
+//
+// A server built with libtorrent 1.2 ignores the "urn:btmh:" topics: it knows the v1 hash only (see
+// InfoHashes.TorrentID), and refuses a magnet URI holding a v2 hash alone.
 func MagnetURIInfoHashes(magnet *url.URL) (hashes InfoHashes, err error) {
-	if magnet == nil || !strings.EqualFold(magnet.Scheme, magnetURIScheme) {
+	if magnet == nil {
 		err = errors.New("not a magnet URI")
 		return
 	}
-	for name, values := range magnet.Query() {
-		if !strings.EqualFold(name, magnetTopicKey) {
-			continue
+	topics, isMagnet := magnetTopics(magnet.String())
+	if !isMagnet {
+		err = fmt.Errorf("not a magnet URI (it must start with %q)", magnetURIPrefix)
+		return
+	}
+	for _, topic := range topics {
+		var v1, v2 string
+		if v1, v2, err = decodeMagnetTopic(topic); err != nil {
+			return
 		}
-		for _, value := range values {
-			var v1, v2 string
-			switch {
-			case strings.HasPrefix(value, magnetV1Parameter):
-				if v1, err = decodeV1InfoHash(strings.TrimPrefix(value, magnetV1Parameter)); err != nil {
-					return
-				}
-			case strings.HasPrefix(value, magnetV2Parameter):
-				if v2 = strings.TrimPrefix(value, magnetV2Parameter); !isHexString(v2, infoHashV2HexLength) {
-					err = fmt.Errorf("invalid v2 info hash %q (64 hex characters expected)", v2)
-					return
-				}
-				v2 = strings.ToLower(v2)
-			default:
-				continue // another kind of topic: ignored, as by libtorrent
-			}
-			if (v1 != "" && hashes.V1 != "" && v1 != hashes.V1) || (v2 != "" && hashes.V2 != "" && v2 != hashes.V2) {
-				err = errors.New("the magnet URI holds two different info hashes of the same version")
-				return
-			}
-			hashes.V1, hashes.V2 = cmp.Or(v1, hashes.V1), cmp.Or(v2, hashes.V2)
+		if (v1 != "" && hashes.V1 != "" && v1 != hashes.V1) || (v2 != "" && hashes.V2 != "" && v2 != hashes.V2) {
+			err = errors.New("the magnet URI holds two different info hashes of the same version")
+			return
 		}
+		hashes.V1, hashes.V2 = cmp.Or(v1, hashes.V1), cmp.Or(v2, hashes.V2)
 	}
 	if hashes.V1 == "" && hashes.V2 == "" {
 		err = errors.New("the magnet URI holds no info hash (xt=urn:btih: or xt=urn:btmh:1220)")
@@ -1095,25 +1111,116 @@ func MagnetURIInfoHashes(magnet *url.URL) (hashes InfoHashes, err error) {
 	return
 }
 
-// decodeV1InfoHash returns a v1 info hash given in hex or base32 as lower case hex.
+// magnetTopics returns the raw values of the "xt" parameters of a magnet URI (the text sent to the server),
+// split as libtorrent does (parse_magnet_uri): the name up to the next "=" and the value up to the next "&"
+// (the fragment, if any, is part of the last value), a name matching "xt" in any case once its ".<digits>"
+// suffix is stripped. isMagnet is false when the text does not start with "magnet:?" (the scheme in any case).
+func magnetTopics(magnet string) (topics []string, isMagnet bool) {
+	if len(magnet) < len(magnetURIPrefix) || !strings.EqualFold(magnet[:len(magnetURIPrefix)], magnetURIPrefix) {
+		return
+	}
+	isMagnet = true
+	for rest := magnet[len(magnetURIPrefix):]; rest != ""; {
+		var name, value string
+		name, rest, _ = strings.Cut(rest, "=")
+		value, rest, _ = strings.Cut(rest, "&")
+		if base, number, found := strings.Cut(name, "."); found && !strings.ContainsFunc(number, func(r rune) bool { return r < '0' || r > '9' }) {
+			name = base
+		}
+		if strings.EqualFold(name, magnetTopicKey) {
+			topics = append(topics, value)
+		}
+	}
+	return
+}
+
+// decodeMagnetTopic returns the info hash of an "xt" value of a magnet URI as libtorrent reads it (lower case
+// hex), v1 or v2, none for another kind of topic.
+func decodeMagnetTopic(topic string) (v1, v2 string, err error) {
+	if strings.Contains(topic, "%") { // libtorrent decodes the escapes (and "+") only then
+		if topic, err = url.QueryUnescape(topic); err != nil {
+			err = fmt.Errorf("invalid escape in the topic %q: %w", topic, err)
+			return
+		}
+	}
+	switch {
+	case strings.HasPrefix(topic, magnetV1Parameter):
+		v1, err = decodeV1InfoHash(topic[len(magnetV1Parameter):])
+	case strings.HasPrefix(topic, magnetV2Prefix):
+		multihash := topic[len(magnetV2Prefix):]
+		if !strings.HasPrefix(multihash, magnetV2Parameter[len(magnetV2Prefix):]) {
+			err = fmt.Errorf("invalid v2 info hash %q: not a SHA-256 multihash (1220 prefix), refused by libtorrent 2", multihash)
+			return
+		}
+		if v2 = multihash[len(magnetV2Parameter)-len(magnetV2Prefix):]; !isHexString(v2, infoHashV2HexLength) {
+			err = fmt.Errorf("invalid v2 info hash %q (64 hex characters expected)", v2)
+			return
+		}
+		v2 = strings.ToLower(v2)
+	}
+	return
+}
+
+// decodeV1InfoHash returns a v1 info hash given in hex or base32 as lower case hex, as libtorrent reads it: 40
+// hex characters, or 32 characters of base32 (see base32DecodeLikeLibtorrent) decoding to 20 bytes.
 func decodeV1InfoHash(hash string) (decoded string, err error) {
 	switch {
 	case isHexString(hash, infoHashV1HexLength):
 		decoded = strings.ToLower(hash)
 	case len(hash) == infoHashV1Base32Length:
-		var raw []byte
-		if raw, err = base32.StdEncoding.DecodeString(strings.ToUpper(hash)); err != nil {
-			err = fmt.Errorf("invalid base32 v1 info hash %q: %w", hash, err)
-			return
-		}
-		// as libtorrent, which requires 20 bytes: a padded value ("=") is shorter
+		raw := base32DecodeLikeLibtorrent(hash)
 		if len(raw) != sha1.Size {
-			err = fmt.Errorf("invalid base32 v1 info hash %q (%d bytes, %d expected)", hash, len(raw), sha1.Size)
+			err = fmt.Errorf("invalid base32 v1 info hash %q (%d bytes decoded, %d expected)", hash, len(raw), sha1.Size)
 			return
 		}
 		decoded = hex.EncodeToString(raw)
 	default:
 		err = fmt.Errorf("invalid v1 info hash %q (40 hex characters or 32 base32 characters expected)", hash)
+	}
+	return
+}
+
+// base32DecodeLikeLibtorrent decodes base32 as libtorrent does (escape_string.cpp base32decode, the same in 1.2
+// and 2.x): by blocks of 8 characters, letters in either case, "1" read as "I", "=" read as a zero that cuts the
+// output of its block (when it is not the first character of the block); nil for any other character.
+func base32DecodeLikeLibtorrent(s string) (decoded []byte) {
+	outputLengths := [9]int{5, 1, 1, 2, 2, 3, 4, 4, 5} // bytes out of a block, by the position of its first "="
+	decoded = []byte{}
+	for start := 0; start < len(s); start += 8 {
+		block := s[start:min(start+8, len(s))]
+		var in [8]byte
+		padStart := 0
+		if len(block) < 8 {
+			padStart = len(block)
+		}
+		for index := range len(block) {
+			char := block[index]
+			if char >= 'a' && char <= 'z' {
+				char -= 'a' - 'A'
+			}
+			switch {
+			case char >= 'A' && char <= 'Z':
+				in[index] = char - 'A'
+			case char >= '2' && char <= '7':
+				in[index] = char - '2' + 26
+			case char == '=':
+				if padStart == 0 {
+					padStart = index
+				}
+			case char == '1':
+				in[index] = 'I' - 'A'
+			default:
+				return nil
+			}
+		}
+		out := [5]byte{
+			in[0]<<3 | in[1]>>2,
+			(in[1]&0x3)<<6 | in[2]<<1 | (in[3]&0x10)>>4,
+			(in[3]&0x0f)<<4 | (in[4]&0x1e)>>1,
+			(in[4]&0x01)<<7 | (in[5]&0x1f)<<2 | (in[6]&0x18)>>3,
+			(in[6]&0x07)<<5 | in[7],
+		}
+		decoded = append(decoded, out[:outputLengths[padStart]]...)
 	}
 	return
 }
@@ -1124,17 +1231,8 @@ func decodeV1InfoHash(hash string) (decoded string, err error) {
 // v2 info dictionary without the v1 "files" list nor "length"). Only the bencoding up to the info dictionary
 // is checked, not its content: the server may still refuse the file.
 func TorrentFileInfoHashes(data []byte) (hashes InfoHashes, err error) {
-	var info []byte
-	if err = bencodeDictionary(data, func(key string, value []byte) {
-		if key == "info" && info == nil {
-			info = value
-		}
-	}); err != nil {
-		err = fmt.Errorf("decoding the torrent file failed: %w", err)
-		return
-	}
-	if info == nil {
-		err = errors.New("the torrent file has no info dictionary")
+	info, err := torrentInfoDictionary(data)
+	if err != nil {
 		return
 	}
 	var (
@@ -1169,6 +1267,27 @@ func TorrentFileInfoHashes(data []byte) (hashes InfoHashes, err error) {
 	}
 	v1 := sha1.Sum(info)
 	hashes.V1 = hex.EncodeToString(v1[:])
+	return
+}
+
+// torrentInfoDictionary returns the raw info dictionary of a .torrent file: the bencoded dictionary starting
+// data must be valid up to its end and hold an "info" key (the first one), itself a valid dictionary.
+func torrentInfoDictionary(data []byte) (info []byte, err error) {
+	if err = bencodeDictionary(data, func(key string, value []byte) {
+		if key == "info" && info == nil {
+			info = value
+		}
+	}); err != nil {
+		err = fmt.Errorf("decoding the torrent file failed: %w", err)
+		return
+	}
+	if info == nil {
+		err = errors.New("the torrent file has no info dictionary")
+		return
+	}
+	if info[0] != 'd' {
+		err = errors.New("the info value of the torrent file is not a dictionary")
+	}
 	return
 }
 
@@ -1277,7 +1396,7 @@ type AddNewTorrentsOptions struct {
 	SavePath                 *string           // Download folder (`savepath`)
 	DownloadPath             *string           // Folder used while the torrent is incomplete (`downloadPath`)
 	UseDownloadPath          *bool             // Whether DownloadPath (or the default incomplete folder) should be used (`useDownloadPath`)
-	Category                 *string           // Category for the torrent
+	Category                 *string           // Category for the torrent, created if missing (a name with a line break is refused, see CreateCategory)
 	Tags                     []string          // Tags for the torrent (a tag containing "," is refused: the server splits the list on it)
 	SkipChecking             *bool             // Skip hash checking (sent as both `skip_checking`, read by qBittorrent < 5.3, and `seedMode`, read by qBittorrent ≥ 5.3)
 	Stopped                  *bool             // Add torrents in the stopped state (`stopped`)
@@ -1285,8 +1404,8 @@ type AddNewTorrentsOptions struct {
 	StopCondition            *StopCondition    // Condition that automatically stops the torrent (`stopCondition`)
 	ContentLayout            *ContentLayout    // Filesystem structure of the content (`contentLayout`)
 	Rename                   *string           // Rename torrent
-	UploadLimit              *Speed            // Torrent upload speed limit (`upLimit`); UnlimitedSpeedLimit() or a zero Speed for no limit (sent as -1), at most 2147483647 bytes/s
-	DownloadLimit            *Speed            // Torrent download speed limit (`dlLimit`); UnlimitedSpeedLimit() or a zero Speed for no limit (sent as -1), at most 2147483647 bytes/s
+	UploadSpeedLimit         *Speed            // Torrent upload speed limit (`upLimit`); UnlimitedSpeedLimit() or a zero Speed for no limit (sent as -1), at most 2147483647 bytes/s
+	DownloadSpeedLimit       *Speed            // Torrent download speed limit (`dlLimit`); UnlimitedSpeedLimit() or a zero Speed for no limit (sent as -1), at most 2147483647 bytes/s
 	RatioLimit               *float64          // Set torrent share ratio limit. NoRatioLimit and GlobalRatioLimit are accepted.
 	SeedingTimeLimit         *time.Duration    // Set torrent seeding time limit (converted to minutes). NoSeedingTimeLimit and GlobalSeedingTimeLimit are accepted.
 	InactiveSeedingTimeLimit *time.Duration    // Set torrent inactive seeding time limit (converted to minutes). NoSeedingTimeLimit and GlobalSeedingTimeLimit are accepted.
@@ -1295,7 +1414,7 @@ type AddNewTorrentsOptions struct {
 	AutoTMM                  *bool             // Whether Automatic Torrent Management should be used
 	SequentialDownload       *bool             // Enable sequential download
 	FirstLastPiecePriority   *bool             // Prioritize download first last piece
-	Forced                   *bool             // Add torrents in the forced started state, ignoring the queue limits (`forced`, qBittorrent ≥ 5.1, ignored before)
+	ForceStart               *bool             // Add torrents in the forced started state, ignoring the queue limits (`forced`, qBittorrent ≥ 5.1, ignored before)
 	// undocumented
 	FilePriorities []FilePriority // Priority of each file, in the file order of the metadata (`filePriorities`, qBittorrent ≥ 5.2, ignored before). Only for a single URL (no file) whose metadata the server already holds from FetchTorrentMetadata or ParseTorrentMetadata (see TorrentMetadata.MagnetURI); the length must match the number of files.
 	// undocumented
@@ -1310,7 +1429,7 @@ type AddNewTorrentsResult struct {
 	SuccessCount    int      `json:"success_count"`     // Number of torrents added
 	PendingCount    int      `json:"pending_count"`     // Number of torrents still being fetched (e.g. .torrent files behind http(s) URLs): their outcome is unknown yet
 	FailureCount    int      `json:"failure_count"`     // Number of torrents that could not be added (e.g. already present)
-	AddedTorrentIDs []string `json:"added_torrent_ids"` // IDs (hashes) of the added torrents
+	AddedTorrentIDs []string `json:"added_torrent_ids"` // IDs (hashes) of the added torrents, as computed from their sources (see InfoHashes.TorrentID for the ID a hybrid torrent added from its v1 hash gets later)
 }
 
 // ErrTorrentsNotAdded is returned by AddNewTorrents when the server added none of the torrents (e.g. they are
@@ -1322,9 +1441,13 @@ var ErrTorrentsNotAdded = errors.New("no torrent was added")
 // files and magnet URIs (build one from a bare info hash with MagnetURIFromInfoHash). Check the
 // ReadTorrentFiles() helper for files content, and TorrentFileInfoHashes or MagnetURIInfoHashes for the hash
 // the server will identify each torrent with. options can be nil.
-// An error is returned only when nothing was added (ErrTorrentsNotAdded); a partial failure returns a nil
-// error and is exposed by result.FailureCount. result is only filled by qBittorrent ≥ 5.2 (older servers answer
-// "Ok." and result stays zero).
+// Each file must be a bencoded dictionary with an info dictionary, checked before any request (whatever its
+// name: the server ignores the names). ErrTorrentsNotAdded is returned when nothing was added; a partial
+// failure (e.g. some torrents already present) returns a nil error, exposed by result.FailureCount. result is
+// only filled by qBittorrent ≥ 5.2 (older servers answer "Ok." and result stays zero). One case returns an
+// error although torrents were added: a file the server cannot load (an invalid info dictionary, which the
+// local check does not detect) makes it answer a 415 HTTPError after adding the URLs and the files it
+// processed before that one.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-new-torrent
 func (c *Client) AddNewTorrents(ctx context.Context, files map[string][]byte, urls []*url.URL, options *AddNewTorrentsOptions) (result AddNewTorrentsResult, err error) {
 	if len(files) == 0 && len(urls) == 0 {
@@ -1375,8 +1498,11 @@ func (c *Client) AddNewTorrents(ctx context.Context, files map[string][]byte, ur
 
 // quoteEscaper escapes a file name of a multipart form as the mime/multipart of the newer Go versions does
 // (not Go 1.24): the quotes and backslashes, and the line breaks as percent-escapes (a raw CR or LF would end
-// the part header, letting the file name inject headers or parts).
-var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"", "\r", "%0D", "\n", "%0A")
+// the part header, letting the file name inject headers or parts). The server also splits the
+// Content-Disposition header on ";" (requestparser.cpp, every v5 version) and keys the files by name: a ";" is
+// percent-escaped too (two names differing after it would collide, one file silently dropped), and so is "%",
+// so that distinct names stay distinct.
+var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"", "\r", "%0D", "\n", "%0A", ";", "%3B", "%", "%25")
 
 func createBtFormFile(w *multipart.Writer, filename string) (io.Writer, error) {
 	h := make(textproto.MIMEHeader, 2)
@@ -1481,13 +1607,13 @@ func (c *Client) GetTorrentContents(ctx context.Context, hash string, indexes []
 // TorrentContent represents a single file within a torrent.
 type TorrentContent struct {
 	Index        int          `json:"index"`        // File index
-	Name         string       `json:"name"`         // File name (including relative path)
+	Path         string       `json:"name"`         // File name (including relative path)
 	Size         cunits.Bits  `json:"-"`            // File size
 	Progress     float64      `json:"progress"`     // File progress (percentage/100)
 	Priority     FilePriority `json:"priority"`     // File priority
-	IsSeed       bool         `json:"is_seed"`      // True if file is seeding/complete
+	IsSeed       bool         `json:"is_seed"`      // True if the torrent (not this file) is finished, on one entry only: the file index 0 on qBittorrent ≤ 5.1, the first entry returned on ≥ 5.2; false on every other entry
 	PieceRange   []int        `json:"piece_range"`  // First and last piece index (inclusive)
-	Availability float64      `json:"availability"` // Percentage of file pieces currently available
+	Availability float64      `json:"availability"` // Fraction (0 to 1) of the pieces of the file held by at least one connected peer; -1 for every file once the torrent has all its pieces
 }
 
 // UnmarshalJSON decodes the server wire format into the Go types of TorrentContent (units, timestamps, sentinel values).
@@ -1700,8 +1826,8 @@ func (c *Client) RecheckTorrents(ctx context.Context, hashes []string) (err erro
 	reannounce torrents
 */
 
-// ReannounceTorrents reannounces one or more torrents. With a nil (or empty) trackerURLs, every tracker
-// and the DHT are announced to; otherwise only the listed trackers of each torrent are (`urls`,
+// ReannounceTorrents reannounces one or more torrents. With a nil (or empty) trackerURLs, every tracker is
+// announced to, and the DHT too on qBittorrent ≥ 5.2; otherwise only the listed trackers of each torrent are (`urls`,
 // qBittorrent ≥ 5.2, not documented in the wiki: older servers ignore it and announce to every tracker;
 // the WebAPI changelog names this parameter `trackers`, the server reads `urls`). The tracker URLs are the
 // exact strings of GetTorrentTrackers (the library escapes them for the second decoding the server does).
@@ -1993,7 +2119,9 @@ func (te TorrentTrackerEdit) validate() (err error) {
 // The tracker URL is sent both as `origUrl` (qBittorrent < v5.2) and `url` (qBittorrent ≥ v5.2). The server
 // compares the URLs as QUrl values and stores the new URL normalized by QUrl::toString (the percent-escapes
 // of characters it can show are decoded, e.g. `my%20file` is stored as `my file`): read the trackers back for
-// the exact stored URL. An unknown trackerURL gives a 409 HTTPError, a new URL the torrent already has too.
+// the exact stored URL. An unknown trackerURL gives a 409 HTTPError, a new URL the torrent already has too. A
+// new URL equal to trackerURL (as QUrl values) changes nothing and succeeds, even for an unknown trackerURL
+// (qBittorrent ≥ 5.2 still checks it exists when a Tier is given).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#edit-trackers
 func (c *Client) EditTorrentTracker(ctx context.Context, hash string, trackerURL string, edit TorrentTrackerEdit) (err error) {
 	if err = edit.validate(); err != nil {
@@ -2026,22 +2154,23 @@ func (c *Client) EditTorrentTracker(ctx context.Context, hash string, trackerURL
 	remove trackers
 */
 
-// RemoveTorrentTrackers removes trackers from torrents. Several hashes (or AllTorrents) require qBittorrent ≥ 5.2:
-// older servers only accept a single hash (and answer a 404 HTTPError otherwise).
+// RemoveTorrentTrackers removes trackers from torrents. AllTorrents requires qBittorrent ≥ 5.1 (sent as "*",
+// which 5.1 reads as every torrent) and several hashes ≥ 5.2: older servers only accept a single hash (and
+// answer a 404 HTTPError otherwise). There is no wildcard URL.
 // The URLs are the exact strings of GetTorrentTrackers. qBittorrent ≥ 5.0.4 decodes the percent-escapes of
 // the URLs a second time and qBittorrent 5.0.0 to 5.0.3 does not: the library escapes them for the former
 // and, for a single torrent, sends again as is the URLs (with a percent-escape or a non ASCII character) the
 // torrent still has afterwards (one more request to list its trackers). qBittorrent 5.0.0 to 5.0.3 cannot
 // remove a URL containing "|".
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-trackers
-func (c *Client) RemoveTorrentTrackers(ctx context.Context, hashes []string, urls []string) (err error) {
+func (c *Client) RemoveTorrentTrackers(ctx context.Context, hashes []string, trackerURLs []string) (err error) {
 	if len(hashes) == 0 {
 		err = fmt.Errorf("no torrent hash provided")
 		return
 	}
-	escaped := make([]string, len(urls))
+	escaped := make([]string, len(trackerURLs))
 	var asIs []string // the URLs a server not decoding them (qBittorrent < 5.0.4) can still remove as is
-	for index, trackerURL := range urls {
+	for index, trackerURL := range trackerURLs {
 		if escaped[index] = escapeURLForDoubleDecoding(trackerURL); escaped[index] != trackerURL &&
 			!strings.Contains(trackerURL, trackerURLListSeparator) {
 			asIs = append(asIs, trackerURL)
@@ -2068,10 +2197,18 @@ func (c *Client) RemoveTorrentTrackers(ctx context.Context, hashes []string, url
 	return
 }
 
+// removeTrackersAllTorrents is the hash of every torrent for torrents/removeTrackers: qBittorrent 5.1 reads "*"
+// (not AllTorrents), and 5.2 maps it to AllTorrents.
+const removeTrackersAllTorrents = "*"
+
 // removeTrackersRequest sends torrents/removeTrackers with urls as they are given.
 func (c *Client) removeTrackersRequest(ctx context.Context, hashes []string, urls []string) (err error) {
+	hash := strings.Join(hashes, hashListSeparator)
+	if hash == AllTorrents {
+		hash = removeTrackersAllTorrents
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "removeTrackers", map[string]string{
-		"hash": strings.Join(hashes, hashListSeparator),
+		"hash": hash,
 		"urls": strings.Join(urls, trackerURLListSeparator),
 	}, nil)
 	if err != nil {
@@ -2094,8 +2231,10 @@ type AddTorrentPeersResult struct {
 	Failed int `json:"failed"` // Number of peers that were not added (invalid address or connection refused by the torrent)
 }
 
-// AddTorrentPeers adds peers ("host:port") to torrents and returns, for each torrent hash found, how many peers
-// were added (torrents/addPeers).
+// AddTorrentPeers adds peers to torrents and returns, for each torrent hash found, how many peers were added
+// (torrents/addPeers). A peer is an IP literal and a port ("192.0.2.1:6881", "[2001:db8::1]:6881"): the server
+// resolves no host name, an invalid peer counts as failed, and a list without any valid peer gives a 400
+// HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-peers
 func (c *Client) AddTorrentPeers(ctx context.Context, hashes []string, peers []string) (results map[string]AddTorrentPeersResult, err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "addPeers", map[string]string{
@@ -2235,8 +2374,8 @@ type ShareLimits struct {
 	RatioLimit               *float64          // Share ratio limit. NoRatioLimit means no limit; nil (or GlobalRatioLimit) means use the global limit.
 	SeedingTimeLimit         *time.Duration    // Seeding time limit (whole minutes on the wire, truncated). NoSeedingTimeLimit means no limit; nil (or GlobalSeedingTimeLimit) means use the global limit.
 	InactiveSeedingTimeLimit *time.Duration    // Inactive seeding time limit (whole minutes on the wire, truncated). NoSeedingTimeLimit means no limit; nil (or GlobalSeedingTimeLimit) means use the global limit.
-	Action                   *ShareLimitAction // Action taken when a limit is reached (qBittorrent ≥ 5.2, ignored before); nil means ShareLimitActionDefault
-	Mode                     *ShareLimitsMode  // How the limits combine (qBittorrent ≥ 5.3, ignored before); nil means ShareLimitsModeDefault
+	ShareLimitAction         *ShareLimitAction // Action taken when a limit is reached (qBittorrent ≥ 5.2, ignored before); nil means ShareLimitActionDefault
+	ShareLimitsMode          *ShareLimitsMode  // How the limits combine (qBittorrent ≥ 5.3, ignored before); nil means ShareLimitsModeDefault
 }
 
 func (sl ShareLimits) validate() (err error) {
@@ -2275,12 +2414,12 @@ func (sl ShareLimits) getLowLevelRepr() (params map[string]string) {
 		inactiveSeedingTimeLimit = *sl.InactiveSeedingTimeLimit
 	}
 	action := ShareLimitActionDefault
-	if sl.Action != nil {
-		action = *sl.Action
+	if sl.ShareLimitAction != nil {
+		action = *sl.ShareLimitAction
 	}
 	mode := ShareLimitsModeDefault
-	if sl.Mode != nil {
-		mode = *sl.Mode
+	if sl.ShareLimitsMode != nil {
+		mode = *sl.ShareLimitsMode
 	}
 	// always send the five parameters (the nil fields as their "global" value): every server requires the three
 	// limits, qBittorrent ≥ 5.2 shareLimitAction, ≥ 5.3 shareLimitsMode; older servers ignore the ones they do
@@ -2542,16 +2681,22 @@ func (co CategoryOptions) getLowLevelRepr() (params map[string]string) {
 	return
 }
 
+// validateCategoryName refuses a category name with a line break: the server accepts it, but splits the list
+// of removeCategories on "\n" (such a category could never be deleted).
+func validateCategoryName(name string) (err error) {
+	if strings.ContainsAny(name, "\r\n") {
+		err = fmt.Errorf("category name %q cannot contain a line break", name)
+	}
+	return
+}
+
 // categoryRequest is the shared implementation of CreateCategory and EditCategory.
 func (c *Client) categoryRequest(ctx context.Context, methodName, name string, options *CategoryOptions) (err error) {
 	if name == "" {
 		err = fmt.Errorf("category name cannot be empty")
 		return
 	}
-	// the server accepts them, but splits the list of removeCategories on "\n": such a category could never
-	// be deleted
-	if strings.ContainsAny(name, "\r\n") {
-		err = fmt.Errorf("category name %q cannot contain a line break", name)
+	if err = validateCategoryName(name); err != nil {
 		return
 	}
 	params := map[string]string{}
@@ -2575,7 +2720,8 @@ func (c *Client) categoryRequest(ctx context.Context, methodName, name string, o
 }
 
 // CreateCategory creates a new category. options can be nil. A name with a line break is refused (it could
-// not be deleted, see DeleteCategories).
+// not be deleted, see DeleteCategories). The server answers a 409 HTTPError for an invalid name (a backslash,
+// a leading or trailing "/", "//") or an existing one, and a 400 HTTPError for an empty one.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-new-category
 func (c *Client) CreateCategory(ctx context.Context, name string, options *CategoryOptions) (err error) {
 	err = c.categoryRequest(ctx, "createCategory", name, options)
@@ -2590,7 +2736,8 @@ func (c *Client) CreateCategory(ctx context.Context, name string, options *Categ
 // older servers require options.SavePath and reset the download path setting to the global one when
 // options.DownloadPath is nil (see CategoryOptions). options.DownloadPath = &CategoryDownloadPath{} makes the
 // category follow the global download path setting again, on every version. A name with a line break is
-// refused, as by CreateCategory.
+// refused, as by CreateCategory. An unknown category gives a 409 HTTPError on qBittorrent ≤ 5.1 and a 404 on
+// ≥ 5.2; on ≤ 5.1 an edit that changes nothing gives a 409 HTTPError too (≥ 5.2 accepts it).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#edit-category
 func (c *Client) EditCategory(ctx context.Context, name string, options *CategoryOptions) (err error) {
 	err = c.categoryRequest(ctx, "editCategory", name, options)
@@ -2733,17 +2880,37 @@ func (c *Client) AddTorrentTags(ctx context.Context, hashes []string, tags []str
 	remove torrent tags
 */
 
-// RemoveTorrentTags removes tags from one or more torrents. A tag containing "," is refused (the server
-// splits the list on it).
+// RemoveTorrentTags removes tags from one or more torrents (the tags stay defined on the server: see
+// DeleteTags). A tag containing "," is refused (the server splits the list on it), and so is a list without
+// any tag (nil, empty or only blank tags): the server reads an empty list as "every tag" (every v5 version),
+// use ClearTorrentTags for that.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-torrent-tags
 func (c *Client) RemoveTorrentTags(ctx context.Context, hashes []string, tags []string) (err error) {
 	if err = validateTags(tags); err != nil {
 		err = fmt.Errorf("invalid tags: %w", err)
 		return
 	}
+	if !slices.ContainsFunc(tags, func(tag string) bool { return strings.TrimSpace(tag) != "" }) {
+		err = errors.New("no tag to remove: the server would remove every tag of the torrents (use ClearTorrentTags for that)")
+		return
+	}
+	err = c.removeTorrentTags(ctx, hashes, strings.Join(tags, tagListSeparator))
+	return
+}
+
+// ClearTorrentTags removes every tag from one or more torrents (the tags stay defined on the server: see
+// DeleteTags). It sends torrents/removeTags with an empty tag list on purpose (every v5 version).
+// https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-torrent-tags
+func (c *Client) ClearTorrentTags(ctx context.Context, hashes []string) (err error) {
+	err = c.removeTorrentTags(ctx, hashes, "")
+	return
+}
+
+// removeTorrentTags is the shared implementation of RemoveTorrentTags and ClearTorrentTags.
+func (c *Client) removeTorrentTags(ctx context.Context, hashes []string, tags string) (err error) {
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "removeTags", map[string]string{
 		"hashes": strings.Join(hashes, hashListSeparator),
-		"tags":   strings.Join(tags, tagListSeparator),
+		"tags":   tags,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -2781,7 +2948,7 @@ func (c *Client) RenameTorrent(ctx context.Context, hash string, name string) (e
 */
 
 // RenameTorrentFile renames (or moves) the file oldPath of a torrent to newPath (torrents/renameFile). The paths
-// are the paths of the files within the torrent, root folder included, as TorrentContent.Name shows them (e.g.
+// are the paths of the files within the torrent, root folder included, as TorrentContent.Path shows them (e.g.
 // "Sintel/Sintel.mp4"). The server renames the file in the background (a libtorrent job, every v5 version):
 // GetTorrentContents shows the new path once it is done, read it back.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#rename-file
@@ -2806,7 +2973,7 @@ func (c *Client) RenameTorrentFile(ctx context.Context, hash string, oldPath str
 */
 
 // RenameTorrentFolder renames (or moves) the folder oldPath of a torrent to newPath (torrents/renameFolder).
-// The paths are folder paths within the torrent, root folder included, as in TorrentContent.Name (e.g.
+// The paths are folder paths within the torrent, root folder included, as in TorrentContent.Path (e.g.
 // "Sintel" for the root folder of "Sintel/Sintel.mp4"). The server renames the files in the background, as
 // for RenameTorrentFile: read the content back.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#rename-folder
@@ -2830,11 +2997,11 @@ func (c *Client) RenameTorrentFolder(ctx context.Context, hash string, oldPath s
 	set file priority
 */
 
-// SetTorrentFilePriority sets the priority of the files ids (TorrentContent.Index) of a torrent (torrents/filePrio).
+// SetTorrentFilePriority sets the priority of the files indexes (TorrentContent.Index) of a torrent (torrents/filePrio).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-file-priority
-func (c *Client) SetTorrentFilePriority(ctx context.Context, hash string, ids []int, priority FilePriority) (err error) {
-	idStrs := make([]string, len(ids))
-	for i, id := range ids {
+func (c *Client) SetTorrentFilePriority(ctx context.Context, hash string, indexes []int, priority FilePriority) (err error) {
+	idStrs := make([]string, len(indexes))
+	for i, id := range indexes {
 		idStrs[i] = strconv.Itoa(id)
 	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "filePrio", map[string]string{
@@ -3037,7 +3204,8 @@ func (c *Client) torrentWebSeedsRequest(ctx context.Context, methodName, hash st
 }
 
 // EditTorrentWebSeed replaces the web seed origURL of a torrent by newURL. An origURL the torrent does not
-// have gives a 409 HTTPError.
+// have gives a 409 HTTPError, unless newURL equals origURL (as QUrl values): the server then changes nothing
+// and succeeds without checking it.
 // Not documented in the wiki (qBittorrent ≥ 5.1).
 func (c *Client) EditTorrentWebSeed(ctx context.Context, hash string, origURL, newURL *url.URL) (err error) {
 	encodedOrig, err := encodeWebSeedURL(origURL)
@@ -3088,8 +3256,8 @@ func (c *Client) SetTorrentSavePath(ctx context.Context, hashes []string, savePa
 // An empty downloadPath makes the torrents download straight into their save path (the server then
 // reports their DownloadPath equal to their SavePath). The torrents managed by Automatic Torrent
 // Management are silently left untouched. The new path of an incomplete torrent is reported once its
-// storage has been moved (asynchronously); qBittorrent 5.0 silently keeps the old path when the storage
-// already is in the target folder.
+// storage has been moved (asynchronously). On every version, the server silently keeps the old path of an
+// incomplete torrent whose data already is in the target folder (e.g. downloadPath is its save path).
 // Not documented in the wiki (qBittorrent ≥ 5.0).
 func (c *Client) SetTorrentDownloadPath(ctx context.Context, hashes []string, downloadPath string) (err error) {
 	err = c.torrentPathRequest(ctx, "setDownloadPath", hashes, downloadPath)
@@ -3126,8 +3294,11 @@ const (
 
 // TorrentSSLParameters holds the SSL parameters a torrent uses to connect to the peers of an SSL torrent
 // (a torrent whose metadata carries an SSL root certificate). Every value is PEM encoded; a torrent without
-// SSL parameters reports three empty strings. Printing it (String, GoString, any fmt verb) never reveals the
-// private key; the JSON encoding is unchanged.
+// SSL parameters reports three empty strings. Printing it (String, GoString, any fmt verb) prints the private
+// key as "[redacted]", where fmt calls these methods: directly, in a slice, a map or an exported field. fmt
+// cannot call them for a value it reaches through an unexported struct field: it prints it by reflection
+// there, the private key in clear (keep it out of the unexported fields of what you print). The JSON encoding
+// is unchanged.
 // Not documented in the wiki.
 type TorrentSSLParameters struct {
 	Certificate string `json:"ssl_certificate"` // PEM encoded certificate ("CERTIFICATE" block)
@@ -3224,9 +3395,9 @@ func (c *Client) SetTorrentSSLParameters(ctx context.Context, hash string, param
 // empty too for an http(s) URL whose .torrent file is still being downloaded).
 // Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/21015).
 type TorrentMetadata struct {
-	Hash         string                   `json:"hash"`        // Torrent ID (the v1 info hash, or the truncated v2 info hash for v2-only and hybrid torrents)
-	InfohashV1   string                   `json:"infohash_v1"` // BitTorrent v1 info hash (empty for v2-only torrents)
-	InfohashV2   string                   `json:"infohash_v2"` // BitTorrent v2 info hash (empty for v1-only torrents)
+	Hash         string                   `json:"hash"`        // Torrent ID (see InfoHashes.TorrentID)
+	InfoHashV1   string                   `json:"infohash_v1"` // BitTorrent v1 info hash (empty for v2-only torrents)
+	InfoHashV2   string                   `json:"infohash_v2"` // BitTorrent v2 info hash (empty for v1-only torrents, and for every torrent on a server built with libtorrent 1.2)
 	Info         *TorrentMetadataInfo     `json:"info"`        // Content of the torrent (nil while the metadata is being retrieved)
 	Trackers     []TorrentMetadataTracker `json:"trackers"`    // Trackers of the torrent
 	WebSeeds     []*url.URL               `json:"-"`           // Web seed URLs of the torrent
@@ -3237,14 +3408,18 @@ type TorrentMetadata struct {
 
 // MagnetURI returns a magnet URI made of the info hashes (and the name, once known) of the metadata. Pass it
 // to AddNewTorrents to add the torrent from the metadata the server holds (AddNewTorrentsOptions.FilePriorities
-// requires it). nil if no hash is known yet.
+// requires it). nil if no hash is known yet. One exception: on a server built with libtorrent ≥ 2.0, the
+// metadata of a hybrid torrent FetchTorrentMetadata retrieved from its v1 hash alone is held under that v1
+// hash, which this magnet URI (both hashes) and Hash do not match (AddNewTorrents then downloads the metadata
+// again and refuses FilePriorities with a 400 HTTPError, SaveTorrentMetadata answers a 409): pass the source
+// given to FetchTorrentMetadata again instead.
 func (tm TorrentMetadata) MagnetURI() (magnet *url.URL) {
 	query := make([]string, 0, 3)
-	if tm.InfohashV1 != "" {
-		query = append(query, magnetTopicKey+"="+magnetV1Parameter+tm.InfohashV1)
+	if tm.InfoHashV1 != "" {
+		query = append(query, magnetTopicKey+"="+magnetV1Parameter+tm.InfoHashV1)
 	}
-	if tm.InfohashV2 != "" {
-		query = append(query, magnetTopicKey+"="+magnetV2Parameter+tm.InfohashV2)
+	if tm.InfoHashV2 != "" {
+		query = append(query, magnetTopicKey+"="+magnetV2Parameter+tm.InfoHashV2)
 	}
 	if len(query) == 0 {
 		return
@@ -3288,14 +3463,14 @@ func (tm *TorrentMetadata) UnmarshalJSON(data []byte) (err error) {
 func (tm TorrentMetadata) MarshalJSON() ([]byte, error) {
 	type hashes struct {
 		Hash       string `json:"hash"`        // Torrent ID
-		InfohashV1 string `json:"infohash_v1"` // BitTorrent v1 info hash
-		InfohashV2 string `json:"infohash_v2"` // BitTorrent v2 info hash
+		InfoHashV1 string `json:"infohash_v1"` // BitTorrent v1 info hash
+		InfoHashV2 string `json:"infohash_v2"` // BitTorrent v2 info hash
 	}
 	switch {
 	case tm.Info == nil && tm.Hash == "":
 		return json.Marshal(struct{}{})
 	case tm.Info == nil:
-		return json.Marshal(hashes{Hash: tm.Hash, InfohashV1: tm.InfohashV1, InfohashV2: tm.InfohashV2})
+		return json.Marshal(hashes{Hash: tm.Hash, InfoHashV1: tm.InfoHashV1, InfoHashV2: tm.InfoHashV2})
 	}
 	type mask TorrentMetadata
 	tmp := struct {
@@ -3411,9 +3586,14 @@ type TorrentMetadataTracker struct {
 // FetchTorrentMetadata asks the server for the metadata of a torrent without adding it. source is a magnet
 // URI, an info hash or an http(s) URL of a .torrent file; downloader optionally names the search plugin that
 // downloads an http(s) URL (empty for the built-in downloader, an unknown plugin is a 400 HTTPError).
-// The server answers asynchronously: call it again with the same source until metadata.Info is not nil. The
-// metadata then stays on the server, ready for AddNewTorrents (with metadata.MagnetURI()) or
-// SaveTorrentMetadata, until the torrent is added.
+// The server answers asynchronously: call it again with the same source until metadata.Info is not nil, and
+// bound that polling with a deadline: the server reports no failed download (an unreachable or missing http(s)
+// URL keeps answering without metadata, each call retrying it; so does a URL that is not a .torrent file on
+// qBittorrent 5.2, which 5.3 answers with a 415 HTTPError), nor a magnet URI whose peers never answer. The
+// metadata then stays on the server, held for the session of the client, ready for AddNewTorrents (with the
+// same source or metadata.MagnetURI(), see there) or SaveTorrentMetadata, until an AddNewTorrents of that
+// source, even a failed one. On qBittorrent 5.2, AddNewTorrents does not match an http(s) source holding a
+// percent-escape with the metadata held for it (FetchTorrentMetadata decodes it once more, see below).
 // The library percent-encodes the characters a URI cannot contain (spaces, non ASCII characters, "|", ...),
 // which gives the same magnet URI or URL. qBittorrent 5.2.0 to 5.3.0 decodes the percent-escapes of source a
 // second time (fixed in 5.3.1): there, an escape encoding a magnet or URL delimiter (%26 for "&", %2B for
@@ -3509,7 +3689,7 @@ func (c *Client) SaveTorrentMetadata(ctx context.Context, source string) (torren
 */
 
 // GetTorrentPiecesAvailability returns, for each piece of a torrent, the number of connected peers that
-// have it (empty while the metadata is missing).
+// have it (empty while the metadata is missing, and once the torrent has all its pieces).
 // Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/23741).
 func (c *Client) GetTorrentPiecesAvailability(ctx context.Context, hash string) (availability []int, err error) {
 	req, err := c.requestBuild(ctx, "GET", torrentsAPIName, "pieceAvailability", map[string]string{
@@ -3546,14 +3726,15 @@ func (c *Client) DownloadTorrentFile(ctx context.Context, hash string, index int
 }
 
 // DownloadTorrentFileByPath is DownloadTorrentFile for the file whose path within the torrent is filePath
-// (TorrentContent.Name). A path that is a decimal number can not be used: the server reads it as an index.
+// (TorrentContent.Path). A path the server reads as a file index can not be used: a decimal number of 32 bits,
+// surrounding spaces ignored (QString::toInt), e.g. "12" or " 1".
 // Not documented in the wiki (qBittorrent ≥ 5.3, https://github.com/qbittorrent/qBittorrent/pull/24135).
 func (c *Client) DownloadTorrentFileByPath(ctx context.Context, hash string, filePath string) (content io.ReadCloser, err error) {
 	if filePath == "" {
 		err = fmt.Errorf("file path cannot be empty")
 		return
 	}
-	if _, isIndex := strconv.Atoi(filePath); isIndex == nil {
+	if _, isIndex := strconv.ParseInt(strings.TrimSpace(filePath), 10, 32); isIndex == nil {
 		err = fmt.Errorf("file path %q would be read as a file index by the server: use DownloadTorrentFile", filePath)
 		return
 	}
@@ -3606,16 +3787,12 @@ func torrentAddGeneratePayload(files map[string][]byte, urls []*url.URL, options
 			return
 		}
 		switch tURL.Scheme {
-		case "http", "https":
+		case "http", "https": // the server downloads them as given (an empty path is the root of the host)
 			if tURL.Host == "" {
 				err = fmt.Errorf("invalid URL %q: missing host", tURL.String())
 				return
 			}
-			if tURL.Path == "" {
-				err = fmt.Errorf("invalid URL %q: missing path", tURL.String())
-				return
-			}
-		case "magnet":
+		case magnetURIScheme:
 			if tURL.Host != "" {
 				err = fmt.Errorf("invalid URL %q: magnet URL should not have a host", tURL.String())
 				return
@@ -3624,17 +3801,12 @@ func torrentAddGeneratePayload(files map[string][]byte, urls []*url.URL, options
 				err = fmt.Errorf("invalid URL %q: magnet URL should not have a path", tURL.String())
 				return
 			}
-			if !tURL.Query().Has("xt") {
+			// the xt parameters as libtorrent reads them ("xt.1", "XT", ...)
+			if topics, _ := magnetTopics(tURL.String()); len(topics) == 0 {
 				err = fmt.Errorf("invalid URI %q: magnet URI should have an xt parameter", tURL.String())
 				return
 			}
-		case "bc":
-			// bc ??
-			if tURL.Host != "bt" {
-				err = fmt.Errorf("invalid URL %q: invalid host for bc protocol", tURL.String())
-				return
-			}
-		default:
+		default: // no v5 server handles another scheme (bc://bt/ included): it would be read as a local file path
 			err = fmt.Errorf("invalid URL %q: unsupported protocol", tURL.String())
 			return
 		}
@@ -3668,16 +3840,19 @@ func torrentAddGeneratePayload(files map[string][]byte, urls []*url.URL, options
 	return
 }
 
-// writeTorrentFormFiles validates the .torrent files and writes them as `torrents` form files.
+// writeTorrentFormFiles validates the .torrent files and writes them as `torrents` form files. Each one must be
+// a bencoded dictionary with an info dictionary (checked locally, as TorrentFileInfoHashes reads it: the server
+// would refuse the file with a 415 only after adding what came before it); its name is free (the server only
+// uses it to tell the files apart and in its error messages).
 func writeTorrentFormFiles(mp *multipart.Writer, files map[string][]byte) (err error) {
 	var mpw io.Writer
 	for filename, content := range files {
-		if filepath.Ext(filename) != ".torrent" {
-			err = fmt.Errorf("file %q is not a .torrent file", filename)
-			return
-		}
 		if len(content) == 0 {
 			err = fmt.Errorf("file %q is empty", filename)
+			return
+		}
+		if _, err = torrentInfoDictionary(content); err != nil {
+			err = fmt.Errorf("file %q is not a torrent file: %w", filename, err)
 			return
 		}
 		if mpw, err = createBtFormFile(mp, filename); err != nil {
@@ -3708,21 +3883,27 @@ func (options AddNewTorrentsOptions) validate() (err error) {
 		err = fmt.Errorf("invalid Tags: %w", err)
 		return
 	}
+	if options.Category != nil {
+		if err = validateCategoryName(*options.Category); err != nil { // the server creates a missing category
+			err = fmt.Errorf("invalid Category: %w", err)
+			return
+		}
+	}
 	if options.SSLParameters != nil {
 		if err = options.SSLParameters.validate(); err != nil {
 			err = fmt.Errorf("invalid SSLParameters: %w", err)
 			return
 		}
 	}
-	if options.UploadLimit != nil {
-		if _, err = speedLimitParameter(*options.UploadLimit); err != nil {
-			err = fmt.Errorf("invalid UploadLimit: %w", err)
+	if options.UploadSpeedLimit != nil {
+		if _, err = speedLimitParameter(*options.UploadSpeedLimit); err != nil {
+			err = fmt.Errorf("invalid UploadSpeedLimit: %w", err)
 			return
 		}
 	}
-	if options.DownloadLimit != nil {
-		if _, err = speedLimitParameter(*options.DownloadLimit); err != nil {
-			err = fmt.Errorf("invalid DownloadLimit: %w", err)
+	if options.DownloadSpeedLimit != nil {
+		if _, err = speedLimitParameter(*options.DownloadSpeedLimit); err != nil {
+			err = fmt.Errorf("invalid DownloadSpeedLimit: %w", err)
 			return
 		}
 	}
@@ -3787,11 +3968,11 @@ func (options AddNewTorrentsOptions) getFormFields() (fields [][2]string) {
 	if options.Rename != nil {
 		add("rename", *options.Rename)
 	}
-	if options.UploadLimit != nil {
-		add("upLimit", strconv.FormatInt(speedToLimit(*options.UploadLimit, speedLimitUnlimitedParameter), 10))
+	if options.UploadSpeedLimit != nil {
+		add("upLimit", strconv.FormatInt(speedToLimit(*options.UploadSpeedLimit, speedLimitUnlimitedParameter), 10))
 	}
-	if options.DownloadLimit != nil {
-		add("dlLimit", strconv.FormatInt(speedToLimit(*options.DownloadLimit, speedLimitUnlimitedParameter), 10))
+	if options.DownloadSpeedLimit != nil {
+		add("dlLimit", strconv.FormatInt(speedToLimit(*options.DownloadSpeedLimit, speedLimitUnlimitedParameter), 10))
 	}
 	if options.RatioLimit != nil {
 		add("ratioLimit", strconv.FormatFloat(*options.RatioLimit, 'f', -1, 64))
@@ -3817,8 +3998,8 @@ func (options AddNewTorrentsOptions) getFormFields() (fields [][2]string) {
 	if options.FirstLastPiecePriority != nil {
 		add("firstLastPiecePrio", strconv.FormatBool(*options.FirstLastPiecePriority))
 	}
-	if options.Forced != nil {
-		add("forced", strconv.FormatBool(*options.Forced))
+	if options.ForceStart != nil {
+		add("forced", strconv.FormatBool(*options.ForceStart))
 	}
 	if len(options.FilePriorities) > 0 {
 		priorities := make([]string, len(options.FilePriorities))

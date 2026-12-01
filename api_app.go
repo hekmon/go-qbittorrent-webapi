@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/hekmon/cunits/v3"
@@ -66,7 +67,7 @@ type BuildInfo struct {
 	OpenSSL    string `json:"openssl"`    // OpenSSL version
 	Bitness    int    `json:"bitness"`    // Application bitness (e.g. 64-bit)
 	// undocumented
-	Platform string `json:"platform"` // Platform (e.g. Linux)
+	Platform string `json:"platform"` // Target system of the build: "linux", "macos", "windows" or "unknown" (fixed when the server is built)
 	Zlib     string `json:"zlib"`     // zlib version
 }
 
@@ -149,8 +150,9 @@ func (c *Client) GetApplicationPreferences(ctx context.Context) (appPrefs Applic
 // may switch it at once).
 //
 // The server silently normalizes some values: an invalid AnnounceIP or CurrentInterfaceAddress becomes "", a
-// ShutdownTimeout below -1 is ignored, the ports (WebUIPort, ProxyPort) wrap modulo 65536, and a pointer to a
-// nil ScanDirs map (sent as null) removes every watched folder, like a pointer to an empty one.
+// ShutdownTimeout below -1 is ignored, the ports (WebUIPort, ProxyPort) wrap modulo 65536, a pointer to a nil
+// ScanDirs map (sent as null) removes every watched folder, like a pointer to an empty one, BannedIPs is
+// cleaned (see there) and qBittorrent ≥ 5.1.2 trims the autorun programs.
 //
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-application-preferences
 func (c *Client) SetApplicationPreferences(ctx context.Context, appPrefs ApplicationPreferences) (err error) {
@@ -302,7 +304,7 @@ type ApplicationPreferences struct {
 	TorrentFilesFinishedBackupDir *string `json:"torrent_files_finished_backup_dir,omitempty"` // Folder of the backup copies of the finished torrents (qBittorrent ≥ 5.3)
 	// undocumented
 	RemoveTorrentFileBackup *bool           `json:"remove_torrent_file_backup,omitempty"` // True if the .torrent file backup is deleted when the torrent is removed (qBittorrent ≥ 5.3)
-	ScanDirs                *map[string]any `json:"scan_dirs,omitempty"`                  // Directories to watch for torrent files (deprecated by the server). Keys are paths, values are 0 (download to the monitored folder), 1 (download to the default save path) or a destination path. A pointer so that an empty map (sent as {}) removes every watched folder, while nil leaves them unchanged (a pointer to a nil map is sent as null, which removes every watched folder too)
+	ScanDirs                *map[string]any `json:"scan_dirs,omitempty"`                  // Directories to watch for torrent files (deprecated by the server). Keys are absolute paths (an empty or relative one is ignored), values are 0 (download to the monitored folder), 1 (download to the default save path) or a destination path; 1 (like any number but 0) only applies to a folder not watched yet: a folder already watched keeps its setting (send 0 or a path to change it). The folders absent from the map are no longer watched. A pointer so that an empty map (sent as {}) removes every watched folder, while nil leaves them unchanged (a pointer to a nil map is sent as null, which removes every watched folder too)
 	ExportDir               *string         `json:"export_dir,omitempty"`                 // Path to directory to copy .torrent files to. Slashes are used as path separators (qBittorrent ≤ 5.2, see TorrentFilesBackupDir)
 	ExportDirFin            *string         `json:"export_dir_fin,omitempty"`             // Path to directory to copy .torrent files of completed downloads to. Slashes are used as path separators (qBittorrent ≤ 5.2, see TorrentFilesFinishedBackupDir)
 	// undocumented
@@ -322,9 +324,9 @@ type ApplicationPreferences struct {
 	// undocumented
 	AutorunOnTorrentAddedEnabled *bool `json:"autorun_on_torrent_added_enabled,omitempty"` // True if an external program should be run when a torrent is added
 	// undocumented
-	AutorunOnTorrentAddedProgram *string `json:"autorun_on_torrent_added_program,omitempty"` // Program to run if AutorunOnTorrentAddedEnabled is enabled (same placeholders as AutorunProgram)
+	AutorunOnTorrentAddedProgram *string `json:"autorun_on_torrent_added_program,omitempty"` // Program to run if AutorunOnTorrentAddedEnabled is enabled (same placeholders as AutorunProgram; qBittorrent ≥ 5.1.2 trims it)
 	AutorunEnabled               *bool   `json:"autorun_enabled,omitempty"`                  // True if external program should be run after torrent has finished downloading
-	AutorunProgram               *string `json:"autorun_program,omitempty"`                  // Program path/name/arguments to run if AutorunEnabled is enabled; path is separated by slashes; you can use %f and %n arguments, which will be expanded by qBittorrent as path_to_torrent_file and torrent_name (from the GUI; not the .torrent file name) respectively
+	AutorunProgram               *string `json:"autorun_program,omitempty"`                  // Program path/name/arguments to run if AutorunEnabled is enabled; path is separated by slashes; you can use %f and %n arguments, which will be expanded by qBittorrent as path_to_torrent_file and torrent_name (from the GUI; not the .torrent file name) respectively (qBittorrent ≥ 5.1.2 trims it)
 
 	/* Connection */
 	ListenPort *int `json:"listen_port,omitempty"` // Port for incoming connections
@@ -378,7 +380,7 @@ type ApplicationPreferences struct {
 	IPFilterEnabled  *bool   `json:"ip_filter_enabled,omitempty"`  // True if external IP filter should be enabled
 	IPFilterPath     *string `json:"ip_filter_path,omitempty"`     // Path to IP filter file (.dat, .p2p, .p2b files are supported); path is separated by slashes
 	IPFilterTrackers *bool   `json:"ip_filter_trackers,omitempty"` // True if IP filters are applied to trackers
-	BannedIPs        *string `json:"banned_IPs,omitempty"`         // Newline-separated list of banned IP addresses
+	BannedIPs        *string `json:"banned_IPs,omitempty"`         // Newline-separated list of banned IP addresses: the server drops the invalid entries and stores the others in canonical form, sorted and without duplicates; qBittorrent ≥ 5.3 also accepts ranges ("first - last" or CIDR), stored as "first - last"
 
 	/* Speed */
 	DlLimit            *int                `json:"dl_limit,omitempty"`            // Global download speed limit in bytes/s (the wiki wrongly says KiB/s); 0 means no limit. Stored in whole KiB/s: a value ≤ 0 is no limit, 1 to 1024 becomes 1024, a larger one is truncated to a multiple of 1024; a value above 2147483647 wraps (32 bits int)
@@ -486,7 +488,7 @@ type ApplicationPreferences struct {
 	// undocumented
 	TorrentContentRemoveOption *TorrentContentRemoveOption `json:"torrent_content_remove_option,omitempty"` // What happens to the content files deleted with a torrent
 	// undocumented
-	MemoryWorkingSetLimit   *int    `json:"memory_working_set_limit,omitempty"`  // Physical memory (RAM) usage limit in MiB (only applied on Windows)
+	MemoryWorkingSetLimit   *int    `json:"memory_working_set_limit,omitempty"`  // Physical memory (RAM) usage limit in MiB, only applied by the servers built with libtorrent 2: enforced on Windows, set as a resident memory limit on the other systems but macOS and (qBittorrent ≥ 5.2) Linux, where it has no effect anyway
 	CurrentNetworkInterface *string `json:"current_network_interface,omitempty"` // Network interface to bind to (identifier, empty for any interface)
 	// undocumented
 	CurrentInterfaceName    *string `json:"current_interface_name,omitempty"`    // Name of CurrentNetworkInterface (read-only: ignored when setting)
@@ -534,7 +536,7 @@ type ApplicationPreferences struct {
 	BdecodeTokenLimit *int `json:"bdecode_token_limit,omitempty"` // Maximum number of tokens of a bdecoded .torrent file
 	AsyncIOThreads    *int `json:"async_io_threads,omitempty"`    // Number of asynchronous I/O threads
 	// undocumented
-	HashingThreads    *int `json:"hashing_threads,omitempty"`     // Number of piece hashing threads
+	HashingThreads    *int `json:"hashing_threads,omitempty"`     // Number of piece hashing threads (only applied by the servers built with libtorrent 2; libtorrent 1.2 builds store it but ignore it)
 	FilePoolSize      *int `json:"file_pool_size,omitempty"`      // Maximum number of simultaneously open files
 	CheckingMemoryUse *int `json:"checking_memory_use,omitempty"` // Outstanding memory when checking torrents in MiB
 	DiskCache         *int `json:"disk_cache,omitempty"`          // Disk cache used in MiB (-1 for automatic, only applied with libtorrent 1.2)
@@ -823,8 +825,8 @@ func (rdst ResumeDataStorageType) Ptr() *ResumeDataStorageType {
 type TorrentContentRemoveOption string
 
 const (
-	TorrentContentRemoveDelete      TorrentContentRemoveOption = "Delete"      // Delete the files permanently
-	TorrentContentRemoveMoveToTrash TorrentContentRemoveOption = "MoveToTrash" // Move the files to the trash (if possible)
+	TorrentContentRemoveDelete      TorrentContentRemoveOption = "Delete"      // Delete the files permanently (the default since qBittorrent 5.0.1)
+	TorrentContentRemoveMoveToTrash TorrentContentRemoveOption = "MoveToTrash" // Move the files to the trash (the default of qBittorrent 5.0.0); when it fails (no usable trash) the files stay, the failure only logged
 )
 
 // Ptr returns a pointer to a copy of the value, for the optional (pointer) fields of the API model.
@@ -1005,7 +1007,7 @@ const (
 	DiskIOTypeDefault           DiskIOType = 0 // Default backend (memory mapped files)
 	DiskIOTypeMMap              DiskIOType = 1 // Memory mapped files
 	DiskIOTypePosix             DiskIOType = 2 // POSIX-compliant
-	DiskIOTypeSimplePreadPwrite DiskIOType = 3 // Simple pread/pwrite
+	DiskIOTypeSimplePreadPwrite DiskIOType = 3 // Simple pread/pwrite (qBittorrent ≥ 5.0.1; 5.0.0 stores it but uses the default backend)
 	DiskIOTypePreadPwrite       DiskIOType = 4 // pread/pwrite (qBittorrent ≥ 5.3 built with libtorrent ≥ 2.1)
 )
 
@@ -1104,7 +1106,10 @@ func (c *Client) GetDefaultSavePath(ctx context.Context) (path string, err error
 }
 
 // Cookie represents a cookie that is sent by qBittorrent when downloading .torrent files. Printing it (String,
-// GoString, any fmt verb) never reveals its Value.
+// GoString, any fmt verb) prints its Value as "[redacted]", where fmt calls these methods: directly, in a slice,
+// a map or an exported field. fmt cannot call them for a value it reaches through an unexported struct field:
+// it prints it by reflection there, the Value in clear (keep cookies out of the unexported fields of what you
+// print). The JSON encoding is unchanged.
 // See https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-cookies
 // and https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-cookies
 type Cookie struct {
@@ -1180,10 +1185,21 @@ func (c *Client) GetCookies(ctx context.Context) (cookies []Cookie, err error) {
 	return
 }
 
-// SetCookies sets the cookies that are sent by qBittorrent when downloading .torrent files.
+// SetCookies sets the cookies that are sent by qBittorrent when downloading .torrent files. It replaces the
+// whole list of the server: the cookies not given are deleted (nil deletes every cookie; read them with
+// GetCookies to add one). A name or a value with a non ASCII character is refused: the server stores the
+// name in Latin-1 and the value in UTF-8 but sends both back in Latin-1, so they would come back mangled.
 // qBittorrent ≥ 5.1 (documented in the wiki of 5.0, but added by 5.1): older servers answer with a 404 HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-cookies
 func (c *Client) SetCookies(ctx context.Context, cookies []Cookie) (err error) {
+	for _, cookie := range cookies {
+		for name, text := range map[string]string{"name": cookie.Name, "value": cookie.Value} {
+			if strings.ContainsFunc(text, func(r rune) bool { return r > unicode.MaxASCII }) {
+				err = fmt.Errorf("the %s of the cookie %q holds a non ASCII character (the server sends it back mangled)", name, cookie.Name)
+				return
+			}
+		}
+	}
 	// First we need to marshal the cookies as json (the server rejects `null`: send an empty array instead)
 	if cookies == nil {
 		cookies = []Cookie{}
@@ -1326,9 +1342,11 @@ func directoryContentParameters(dirPath string, mode DirectoryContentMode) (para
 	return
 }
 
-// GetDirectoryContent lists the entries of a directory of the server (absolute paths of its direct children).
-// dirPath must be absolute on the server: a Unix path, a Windows drive path or a Windows UNC path (\\server\share).
-// mode can be empty (DirectoryContentAll). A directory that does not exist gives a 404 HTTPError.
+// GetDirectoryContent lists the entries of a directory of the server (absolute paths of its direct children,
+// in no particular order). dirPath must be absolute on the server: a Unix path, a Windows drive path or a
+// Windows UNC path (\\server\share). mode can be empty (DirectoryContentAll). A directory that does not exist
+// gives a 404 HTTPError. The server leaves out "." and "..", the hidden entries (dot files on Unix, the hidden
+// attribute on Windows) and the system ones (sockets, FIFOs, devices, broken links), on every v5 version.
 // Not documented in the wiki (qBittorrent ≥ 5.0).
 func (c *Client) GetDirectoryContent(ctx context.Context, dirPath string, mode DirectoryContentMode) (paths []string, err error) {
 	parameters, err := directoryContentParameters(dirPath, mode)
@@ -1414,9 +1432,10 @@ func (de DirectoryEntry) MarshalJSON() ([]byte, error) {
 	return json.Marshal(tmp)
 }
 
-// GetDirectoryContentWithMetadata lists the entries of a directory of the server with their metadata.
-// mode can be empty (DirectoryContentAll). A directory that does not exist gives a 404 HTTPError. Older
-// servers ignore the metadata request and send plain paths: this is reported as an error.
+// GetDirectoryContentWithMetadata lists the entries of a directory of the server with their metadata (the
+// entries GetDirectoryContent lists). mode can be empty (DirectoryContentAll). A directory that does not exist
+// gives a 404 HTTPError. Older servers ignore the metadata request and send plain paths: this is reported as
+// an error.
 // Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/22813).
 func (c *Client) GetDirectoryContentWithMetadata(ctx context.Context, dirPath string, mode DirectoryContentMode) (entries []DirectoryEntry, err error) {
 	parameters, err := directoryContentParameters(dirPath, mode)
@@ -1497,11 +1516,15 @@ func (c *Client) GetNetworkInterfaceAddresses(ctx context.Context, interfaceID s
 // at once. Any authentication mode may call it. When the client itself uses APIKeyAuth, it switches to the
 // new key after the call succeeds (requests already in flight with the old key may fail with a 403 HTTPError).
 // Concurrent calls on the same client are serialized, so that it always ends up with the last key the server
-// generated. Older servers answer with a 404 HTTPError.
+// generated (the wait for the call of another goroutine ends with ctx). Older servers answer with a 404
+// HTTPError.
 // Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/23212).
 func (c *Client) RotateAPIKey(ctx context.Context) (key string, err error) {
-	c.rotationLock.Lock()
-	defer c.rotationLock.Unlock()
+	if err = c.rotationLock.acquire(ctx); err != nil {
+		err = fmt.Errorf("waiting for the key rotation in progress failed: %w", err)
+		return
+	}
+	defer c.rotationLock.release()
 	req, err := c.requestBuild(ctx, "POST", applicationAPIName, "rotateAPIKey", nil, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)

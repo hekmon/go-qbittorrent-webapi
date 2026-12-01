@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -64,23 +65,23 @@ func (tcts TorrentCreatorTaskStatus) Ptr() *TorrentCreatorTaskStatus {
 // (libtorrent 1.2); the others are ignored by the server.
 //
 // URL encoding: the library percent-encodes the characters a URI cannot contain (spaces, non ASCII characters,
-// "|", ...) in Trackers and URLSeeds, which gives the same URLs. qBittorrent ≥ 5.2 decodes the percent-escapes
+// "|", ...) in Trackers and WebSeeds, which gives the same URLs. qBittorrent ≥ 5.2 decodes the percent-escapes
 // of these URLs once more and stores the URLs as given; qBittorrent 5.0 and 5.1 do not and store them in their
 // percent-encoded form (e.g. "caf%C3%A9" for "café"). Because of that second decoding, a URL already
 // containing a percent-escape (e.g. %2B) gets it decoded by qBittorrent ≥ 5.2 (stored with "+").
 type TorrentCreatorTaskOptions struct {
 	SourcePath          string         // File or folder to create the torrent from (absolute path on the server)
 	TorrentFilePath     *string        // Where the server saves the .torrent file; nil: a temporary file of the server (<temp dir>/.qBittorrent/file_.XXXXXX), only removed when the server exits
-	PieceSize           *cunits.Bits   // Piece size, nil or 0 for automatic (e.g. qbtapi.Bits(cunits.ImportInBytes(262144)))
+	PieceSize           *cunits.Bits   // Piece size, nil or 0 for automatic (e.g. qbtapi.Bits(cunits.ImportInBytes(262144))), at most 2147483647 bytes
 	Private             *bool          // True creates a private torrent (default false)
 	StartSeeding        *bool          // True adds the created torrent to the session (default true when TorrentFilePath is nil)
 	Comment             *string        // Torrent comment
 	Source              *string        // Torrent source field (ignored by qBittorrent 5.0.0 to 5.0.2, which write the comment in it instead; fixed in 5.0.3)
 	Trackers            [][]string     // Tracker URLs by tier, as for AddTorrentTrackers: the URLs of Trackers[i] get tier i (an empty Trackers[i] only skips tier i); see the URL encoding note above
-	URLSeeds            []string       // Web seed URLs, see the URL encoding note above
+	WebSeeds            []string       // Web seed URLs, see the URL encoding note above
 	Format              *TorrentFormat // Torrent format (libtorrent ≥ 2.0, default hybrid)
 	OptimizeAlignment   *bool          // True aligns the files on pieces (libtorrent 1.2, default true)
-	PaddedFileSizeLimit *int           // Files bigger than this many bytes are aligned, -1 for all (libtorrent 1.2, default -1)
+	PaddedFileSizeLimit *int           // With OptimizeAlignment, the files bigger than this many bytes are aligned on a piece boundary with pad files: 0 aligns every file, -1 (the default) adds no pad file (libtorrent 1.2); at most 2147483647
 	IgnoreDotfiles      *bool          // True skips the files and folders starting with a dot (qBittorrent ≥ 5.3, default true; older servers include them)
 }
 
@@ -88,6 +89,17 @@ func (o TorrentCreatorTaskOptions) getLowLevelRepr() (parameters map[string]stri
 	if o.SourcePath == "" {
 		err = errors.New("SourcePath can't be empty")
 		return
+	}
+	// the server reads both as 32 bits ints and silently uses its default for a bigger value (Utils::String::parseInt)
+	if o.PieceSize != nil {
+		if err = checkInt32Parameter("PieceSize (bytes)", bitsToBytes(*o.PieceSize)); err != nil {
+			return
+		}
+	}
+	if o.PaddedFileSizeLimit != nil {
+		if err = checkInt32Parameter("PaddedFileSizeLimit", int64(*o.PaddedFileSizeLimit)); err != nil {
+			return
+		}
 	}
 	parameters = map[string]string{"sourcePath": o.SourcePath}
 	if o.TorrentFilePath != nil {
@@ -113,7 +125,7 @@ func (o TorrentCreatorTaskOptions) getLowLevelRepr() (parameters map[string]stri
 		err = fmt.Errorf("invalid Trackers: %w", err)
 		return
 	}
-	for key, urls := range map[string][]string{"trackers": trackers, "urlSeeds": o.URLSeeds} {
+	for key, urls := range map[string][]string{"trackers": trackers, "urlSeeds": o.WebSeeds} {
 		if len(urls) == 0 {
 			continue
 		}
@@ -238,10 +250,10 @@ type TorrentCreatorTask struct {
 	Comment             string                   `json:"comment,omitempty"`             // Torrent comment
 	Source              string                   `json:"source,omitempty"`              // Torrent source field (qBittorrent 5.0.0 to 5.0.2 store the comment here, whatever the requested source: fixed in 5.0.3)
 	Trackers            [][]string               `json:"-"`                             // Tracker URLs by tier (Trackers[i] are the URLs of tier i), nil when none (on the wire: a flat list where an empty entry starts the next tier; the server sends [""] when none)
-	URLSeeds            []string                 `json:"urlSeeds,omitempty"`            // Web seed URLs (the server sends [""] when none)
+	WebSeeds            []string                 `json:"urlSeeds,omitempty"`            // Web seed URLs, nil when none (the server sends [""] then)
 	Format              *TorrentFormat           `json:"format,omitempty"`              // Torrent format (servers built with libtorrent ≥ 2.0)
 	OptimizeAlignment   *bool                    `json:"optimizeAlignment,omitempty"`   // True if files are aligned on pieces (servers built with libtorrent 1.2)
-	PaddedFileSizeLimit *int                     `json:"paddedFileSizeLimit,omitempty"` // Alignment size threshold in bytes, -1 for all (servers built with libtorrent 1.2)
+	PaddedFileSizeLimit *int                     `json:"paddedFileSizeLimit,omitempty"` // Alignment size threshold in bytes, 0 for every file, -1 for no pad file (servers built with libtorrent 1.2, see TorrentCreatorTaskOptions)
 	IgnoreDotfiles      *bool                    `json:"ignoreDotfiles,omitempty"`      // True if dotfiles are skipped (qBittorrent ≥ 5.3)
 	Progress            float64                  `json:"progress,omitempty"`            // Progress in percent while running
 	ErrorMessage        string                   `json:"errorMessage,omitempty"`        // Failure reason
@@ -289,6 +301,10 @@ func (tct *TorrentCreatorTask) UnmarshalJSON(data []byte) (err error) {
 	}
 	tct.PieceSize = bitsFromBytes(tmp.PieceSize)
 	tct.Trackers = trackerTiersFromList(tmp.Trackers)
+	// the server splits an empty list into [""]: an empty URL is no web seed
+	if tct.WebSeeds = slices.DeleteFunc(tct.WebSeeds, func(webSeed string) bool { return webSeed == "" }); len(tct.WebSeeds) == 0 {
+		tct.WebSeeds = nil
+	}
 	if tct.TimeAdded, err = parseTorrentCreatorTime(tmp.TimeAdded); err != nil {
 		return
 	}

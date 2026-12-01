@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/netip"
@@ -102,6 +103,11 @@ func TestAuthenticationDomain(t *testing.T) {
 			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
 		}
 		client := newTestClientWithAuth(t, PasswordAuth(user, pass))
+		// A6: Logout without a session (a client that sent no request yet) succeeds: the server answers it with
+		// the 403 of a missing session
+		if err := client.Logout(ctx); err != nil {
+			t.Fatalf("Logout without a session: %v", err)
+		}
 		// explicit login, then the session is usable
 		if err := client.Login(ctx); err != nil {
 			t.Fatalf("Login: %v", err)
@@ -205,6 +211,9 @@ func TestAuthenticationDomain(t *testing.T) {
 		if err = client.Logout(ctx); err != nil {
 			t.Fatalf("Logout: %v", err)
 		}
+		if err = client.Logout(ctx); err != nil { // A6: a second Logout, the session is gone
+			t.Fatalf("second Logout: %v", err)
+		}
 		req, err := client.requestBuild(ctx, "GET", applicationAPIName, "version", nil, nil)
 		if err != nil {
 			t.Fatalf("building request: %v", err)
@@ -237,7 +246,7 @@ func TestAuthenticationDomain(t *testing.T) {
 	})
 
 	// ── Login checks the credentials, even with a valid session ─
-	// (the server answers "Ok." to the login of a valid session without checking them: the client sends its
+	// (the server accepts the login of a valid session without checking them: the client sends its
 	// logins without the session cookie). The WebUI password is changed, then restored with the session of c.
 	t.Run("login_checks_credentials", func(t *testing.T) {
 		if user == "" || pass == "" {
@@ -376,6 +385,88 @@ func TestAuthenticationDomain(t *testing.T) {
 		exerciseClient(t, ctx, client, "qbtapi-auth-proxy")
 		if err = client.Logout(ctx); err != nil {
 			t.Fatalf("Logout through the proxy: %v", err)
+		}
+	})
+
+	// ── behind a reverse proxy requiring its own access cookie ─
+	// A4: the logins carry the cookies of the jar but the session ones (the proxy refuses a request without its
+	// cookie); A5: the 401 page of the proxy is no rejection of the credentials, the automatic logins go on
+	t.Run("password_proxy_access_cookie", func(t *testing.T) {
+		if user == "" || pass == "" {
+			t.Skip("QBT_USER / QBT_PASS not set (the suite runs with QBT_API_KEY)")
+		}
+		backend, err := url.Parse(os.Getenv("QBT_ADDR"))
+		if err != nil {
+			t.Fatalf("parsing QBT_ADDR: %v", err)
+		}
+		var (
+			lock         sync.Mutex
+			loginCookies []string
+			refused      int
+		)
+		upstream := &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(backend)
+			pr.Out.Header.Del("Cookie") // the access cookie is the proxy's own
+			for _, cookie := range pr.In.Cookies() {
+				if cookie.Name != "proxy_access" {
+					pr.Out.AddCookie(cookie)
+				}
+			}
+		}}
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			if strings.HasSuffix(r.URL.Path, "/auth/login") {
+				var names []string
+				for _, cookie := range r.Cookies() {
+					names = append(names, cookie.Name)
+				}
+				slices.Sort(names)
+				loginCookies = append(loginCookies, strings.Join(names, ","))
+			}
+			if access, err := r.Cookie("proxy_access"); err != nil || access.Value != "granted" {
+				refused++
+				lock.Unlock()
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, "<html><body>Sign in to the proxy</body></html>")
+				return
+			}
+			lock.Unlock()
+			upstream.ServeHTTP(w, r)
+		}))
+		defer proxy.Close()
+		endpoint, _ := url.Parse(proxy.URL)
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			t.Fatalf("cookie jar: %v", err)
+		}
+		client, err := New(endpoint, PasswordAuth(user, pass), WithHTTPClient(&http.Client{Jar: jar}))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		// without the access cookie: the 401 page of the proxy is a plain HTTPError, not a rejection
+		if err = client.Login(ctx); errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+			t.Errorf("Login refused by the proxy: %v, want a plain 401 HTTPError", err)
+		}
+		if _, err = client.GetApplicationVersion(ctx); errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+			t.Errorf("request refused by the proxy: %v, want a plain 401 HTTPError", err)
+		}
+		// with it: the automatic login goes through (no rejection was recorded), the next logins keep it
+		jar.SetCookies(endpoint, []*http.Cookie{{Name: "proxy_access", Value: "granted", Path: "/"}})
+		exerciseClient(t, ctx, client, "qbtapi-auth-proxy-cookie")
+		if err = client.Login(ctx); err != nil { // the session is valid: Login checks the credentials anyway
+			t.Errorf("Login through the proxy: %v", err)
+		}
+		exerciseClient(t, ctx, client, "qbtapi-auth-proxy-cookie")
+		if err = client.Logout(ctx); err != nil {
+			t.Errorf("Logout through the proxy: %v", err)
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		// the logins: the one refused (no cookie at all), then the automatic and the explicit ones, with the
+		// access cookie and without any session cookie
+		if len(loginCookies) != 3 || loginCookies[0] != "" || loginCookies[1] != "proxy_access" || loginCookies[2] != "proxy_access" {
+			t.Errorf("cookies of the logins: %q", loginCookies)
 		}
 	})
 
@@ -550,6 +641,7 @@ func TestAuthenticationDomain(t *testing.T) {
 			BypassAuthSubnetWhitelistEnabled: original.BypassAuthSubnetWhitelistEnabled,
 			BypassAuthSubnetWhitelist:        original.BypassAuthSubnetWhitelist,
 		}
+		var kept *Client // a client keeping the session the bypass opened
 		subnet := netip.PrefixFrom(address, address.BitLen()).String()
 		if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{
 			BypassAuthSubnetWhitelistEnabled: Bool(true),
@@ -570,8 +662,31 @@ func TestAuthenticationDomain(t *testing.T) {
 			if _, err := newTestClientWithAuth(t, NoAuth()).GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusForbidden) {
 				t.Errorf("no auth after restoring the whitelist: expected a 403 HTTPError, got %v", err)
 			}
+			// while a client keeps the session cookie the bypass gave it, until Logout
+			if kept == nil {
+				return
+			}
+			if _, err := kept.GetApplicationVersion(ctx); err != nil {
+				t.Errorf("request on the session the bypass opened, once the bypass is removed: %v", err)
+			}
+			if err := kept.Logout(ctx); err != nil {
+				t.Errorf("Logout of the session the bypass opened: %v", err)
+			}
+			if _, err := kept.GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusForbidden) {
+				t.Errorf("request after that Logout: expected a 403 HTTPError, got %v", err)
+			}
 		}()
 		exerciseClient(t, ctx, noAuth, "qbtapi-auth-none")
+		// A7: a client the server does not authenticate gets its login accepted whatever the credentials (no
+		// failed attempt counted)
+		if err = newTestClientWithAuth(t, PasswordAuth(user, pass+"-wrong")).Login(ctx); err != nil && !usingAPIKey {
+			t.Errorf("Login with a wrong password from a bypassed address: %v, want it accepted", err)
+		}
+		// D-9: the session the bypass opened outlives it (checked once the whitelist is restored, see above)
+		kept = newTestClientWithAuth(t, NoAuth())
+		if _, err = kept.GetApplicationVersion(ctx); err != nil {
+			t.Fatalf("no auth with the bypass: %v", err)
+		}
 		// Logout ends the session the bypass opened, a later request opens another one
 		if err = noAuth.Logout(ctx); err != nil {
 			t.Errorf("Logout without auth: %v", err)
