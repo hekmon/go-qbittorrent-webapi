@@ -60,8 +60,8 @@ func (c *Client) GetMainDataDelta(ctx context.Context, rid int) (delta MainDataD
 //
 // A full update replaces the whole state and carries no removal list: the items it lacks are gone, the
 // delta lists every current item (as added). The server sends one for the first call (or rid 0), after a
-// failed call, on a new server session (the automatic login of PasswordAuth after the session expired, a server
-// restart) and when it no longer has the response state.RID identifies.
+// failed call, on a new server session (an explicit Login, the automatic login of PasswordAuth after the session
+// expired, a server restart) and when it no longer has the response state.RID identifies.
 //
 // The server keeps a single maindata sync state per session: poll it with one MainData state per session (per
 // Client, and per API key for the Clients using APIKeyAuth). Several states polled alternately get a full
@@ -1342,7 +1342,7 @@ func (c *Client) torrentPeersDeltaLocked(ctx context.Context, hash string, rid i
 // A full update replaces every peer of the state and carries no removal list: the peers it lacks are gone, the
 // delta lists every current peer (as added). The server sends one for the first call, after a failed call, on
 // each switch to the torrent from another one (or after a GetTorrentPeersDelta call) and on a new server session
-// (the automatic login of PasswordAuth after the session expired, a server restart).
+// (an explicit Login, the automatic login of PasswordAuth after the session expired, a server restart).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#get-torrent-peers-data
 func (c *Client) SyncTorrentPeers(ctx context.Context, state *TorrentPeers) (delta TorrentPeersDelta, err error) {
 	if state == nil {

@@ -91,8 +91,66 @@ func (c *Client) requestBuild(ctx context.Context, method, APIName, APIMethodNam
 // requestExtract). Every error it returns starts with the API method of the request ("torrents/add: 409
 // Conflict"), never with its URL: the endpoint query may carry a token.
 func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool) (err error) {
-	if err = c.requestAttempt(request, output, autoAuth); err != nil {
+	if c.auth.mode == authModeBasic && !isLoginRequest(request.URL) {
+		err = c.basicAuthAttempt(request, output, autoAuth)
+	} else {
+		err = c.requestAttempt(request, output, autoAuth)
+	}
+	if err != nil {
 		err = fmt.Errorf("%s: %w", apiMethod(request.URL), err)
+	}
+	return
+}
+
+// basicAuthAttempt is requestAttempt for a request carrying the Basic credentials of BasicAuth (any request but a
+// login): the server checks them when the request has no valid session (none yet, expired, ended), and counts a
+// rejection towards the ban of the client IP. Once a rejection is confirmed (ErrCredentialsRejected), it is
+// recorded in loginRejection, as a rejected login, and returned without sending anything until a Login succeeds.
+// While the client holds no session the server opened for the credentials (basicSession), the requests are sent
+// one at a time under loginLock, so that concurrent requests with rejected credentials are refused once: the
+// first answer that does not refuse them (any answer of the server but a 401) opens the way to concurrent
+// requests. Network and context errors are never kept.
+func (c *Client) basicAuthAttempt(request *http.Request, output any, autoAuth bool) (err error) {
+	if !c.basicSession.Load() {
+		if err = c.loginLock.acquire(request.Context()); err != nil {
+			err = fmt.Errorf("request not sent: %w", err)
+			return
+		}
+		if !c.basicSession.Load() {
+			err = c.basicAuthAttemptLocked(request, output, autoAuth)
+			c.loginLock.release()
+			return
+		}
+		c.loginLock.release() // the session was opened while waiting
+	}
+	logins := c.loginsDone()
+	if err = c.requestAttempt(request, output, autoAuth); errors.Is(err, ErrCredentialsRejected) {
+		// the session ended and the server refused the credentials: the next requests wait for the record
+		c.basicSession.Store(false)
+		if c.loginLock.acquire(request.Context()) == nil {
+			if c.loginCount.Load() == logins { // not after a Login that succeeded since
+				c.loginRejection = fmt.Errorf("%s: %w", apiMethod(request.URL), err)
+			}
+			c.loginLock.release()
+		}
+	}
+	return
+}
+
+// basicAuthAttemptLocked sends a request carrying the Basic credentials of BasicAuth (loginLock held), unless the
+// server rejected them (loginRejection), and records the outcome (see basicAuthAttempt).
+func (c *Client) basicAuthAttemptLocked(request *http.Request, output any, autoAuth bool) (err error) {
+	if c.loginRejection != nil {
+		err = fmt.Errorf("credentials rejected earlier, not sent again (call Login to retry): %w", c.loginRejection)
+		return
+	}
+	err = c.requestAttempt(request, output, autoAuth)
+	var httpErr HTTPError
+	switch {
+	case errors.Is(err, ErrCredentialsRejected):
+		c.loginRejection = fmt.Errorf("%s: %w", apiMethod(request.URL), err)
+	case err == nil, errors.As(err, &httpErr) && httpErr.StatusCode != http.StatusUnauthorized:
+		c.basicSession.Store(true) // an answer of the server (or of what stands in front of it) not refusing them
 	}
 	return
 }

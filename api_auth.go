@@ -26,8 +26,9 @@ var ErrNoLoginSession = errors.New("the authentication mode of the client has no
 // ErrCredentialsRejected is returned when the server rejects the credentials of the client, on every
 // qBittorrent v5 version: a login refused by the server (Login, or the automatic login of PasswordAuth: a 401
 // HTTPError on qBittorrent ≥ 5.2, the "Fails." answer of qBittorrent ≤ 5.1), every request needing an
-// automatic login once the credentials were rejected (see PasswordAuth), and the 401 answered to the Basic
-// credentials of BasicAuth. A 401 is only a rejection once confirmed: qBittorrent answers the same 401 to a
+// automatic login once the credentials were rejected (see PasswordAuth), the 401 answered to the Basic
+// credentials of BasicAuth, and every BasicAuth request once they were rejected (see BasicAuth). A 401 is only a
+// rejection once confirmed: qBittorrent answers the same 401 to a
 // request failing its Host header validation or its CSRF protection (every version), and so do reverse proxies
 // requiring their own authentication. The client then sends a request without credentials nor session cookie
 // (app/webapiVersion, which never counts towards the server ban), and only the 403 of a missing session (the
@@ -52,7 +53,8 @@ var ErrCredentialsRejected = errors.New("the server rejected the credentials")
 //     Login call succeeds (see PasswordAuth).
 //   - BasicAuth: checks the Basic credentials, which the server does not check again while the session it
 //     opened for them is valid. Not needed either: the server opens the session itself for the Basic
-//     credentials of the first request.
+//     credentials of the first request. Once the server rejected the credentials, the requests are refused
+//     without being sent until a Login call succeeds (see BasicAuth).
 //   - APIKeyAuth, NoAuth: returns ErrNoLoginSession.
 //
 // Every failed attempt counts towards the server ban of the client IP. Waiting for a login of another
@@ -102,9 +104,10 @@ func (c *Client) loginsDone() uint64 {
 }
 
 // loginLocked performs the login, loginLock must be held. It records a rejection of the credentials
-// (ErrCredentialsRejected: a confirmed text/plain 401, or the "Fails." answer of qBittorrent ≤ 5.1) in
+// (ErrCredentialsRejected: a confirmed 401, whatever its body, or the "Fails." answer of qBittorrent ≤ 5.1) in
 // loginRejection and clears it on success; the other errors (network, context, unexpected answers, an unconfirmed
-// 401) are not recorded. A login is never redirected (redirectPolicy): the answer always comes from the URL the
+// 401) are not recorded. With BasicAuth, a rejection also closes basicSession, a success opens it (see
+// basicAuthAttempt). A login is never redirected (redirectPolicy): the answer always comes from the URL the
 // credentials were sent to, and it is sent without the session cookies (requestSend). Once it succeeded, the
 // client takes over the session it opened (adoptLoginSession), ending the session it replaced when endReplaced.
 //
@@ -127,6 +130,7 @@ func (c *Client) loginLocked(ctx context.Context, endReplaced bool) (err error) 
 	if err = c.requestExecute(req, &output, false); err != nil {
 		if errors.Is(err, ErrCredentialsRejected) {
 			c.loginRejection = err
+			c.basicSession.Store(false)
 		}
 		return
 	}
@@ -135,12 +139,14 @@ func (c *Client) loginLocked(ctx context.Context, endReplaced bool) (err error) 
 	case loginFailureResponse:
 		err = fmt.Errorf("%s: %w (the server answered %q)", apiMethod(req.URL), ErrCredentialsRejected, output)
 		c.loginRejection = err
+		c.basicSession.Store(false)
 		return
 	default:
 		err = fmt.Errorf("%s: unexpected server response %q", apiMethod(req.URL), output)
 		return
 	}
 	c.loginRejection = nil
+	c.basicSession.Store(c.auth.mode == authModeBasic)
 	c.loginCount.Add(1)
 	c.adoptLoginSession(ctx, endReplaced)
 	return
@@ -209,12 +215,12 @@ func (c *Client) Logout(ctx context.Context) (err error) {
 		return
 	}
 	// execute deauth request (without automatic login: no session is no session to end)
-	if err = c.requestExecute(req, nil, false); err != nil {
-		if errors.As(err, new(missingSessionError)) {
-			err = nil
-			return
-		}
+	if err = c.requestExecute(req, nil, false); err != nil && !errors.As(err, new(missingSessionError)) {
 		err = fmt.Errorf("executing request failed: %w", err)
+		return
 	}
+	err = nil
+	// BasicAuth: the next request opens a new session, checking the credentials (see basicAuthAttempt)
+	c.basicSession.Store(false)
 	return
 }

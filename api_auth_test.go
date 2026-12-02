@@ -781,16 +781,32 @@ func TestAuthenticationDomain(t *testing.T) {
 			t.Errorf("Logout with basic auth: %v", err)
 		}
 		exerciseClient(t, ctx, basic, "qbtapi-auth-basic")
-		// wrong credentials: 401, counted as a failed attempt (the ban counter), reset by a good login
+		// wrong credentials: 401, counted as a failed attempt (the ban counter), reset by a good login. D2 (round 8):
+		// sent once, whatever the number of requests (concurrent ones included): the others get the rejection
 		_, lastLogID = logMessagesSince(t, ctx, c, lastLogID)
-		if _, err := newTestClientWithAuth(t, BasicAuth(user, pass+"-wrong")).GetApplicationVersion(ctx); !isHTTPStatus(err, http.StatusUnauthorized) {
-			t.Errorf("wrong basic credentials: expected a 401 HTTPError, got %v", err)
+		wrong := newTestClientWithAuth(t, BasicAuth(user, pass+"-wrong"))
+		var wait sync.WaitGroup
+		errs := make([]error, 4)
+		for index := range errs {
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				_, errs[index] = wrong.GetApplicationVersion(ctx)
+			}()
+		}
+		wait.Wait()
+		_, lastErr := wrong.GetApplicationVersion(ctx)
+		for _, err := range append(errs, lastErr) {
+			if !errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+				t.Errorf("wrong basic credentials: expected ErrCredentialsRejected wrapping a 401 HTTPError, got %v", err)
+			}
 		}
 		resetFailedLogins(t, ctx, user, pass)
 		messages, newLastID := logMessagesSince(t, ctx, c, lastLogID)
 		lastLogID = newLastID
-		if countContaining(messages, "WebAPI login failure. Reason: invalid credentials, attempt count: 1,") != 1 || countContaining(messages, "WebAPI login success") != 1 {
-			t.Errorf("wrong basic credentials not counted as a failed attempt: %q", messages)
+		if countContaining(messages, "WebAPI login failure.") != 1 || countContaining(messages, "WebAPI login failure. Reason: invalid credentials, attempt count: 1,") != 1 ||
+			countContaining(messages, "WebAPI login success") != 1 {
+			t.Errorf("wrong basic credentials not sent once, counted as a failed attempt: %q", messages)
 		}
 	})
 

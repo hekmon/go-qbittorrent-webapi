@@ -130,6 +130,7 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `TorrentContent.Priority int` | `TorrentContent.Priority FilePriority` | Same values, typed. |
 | `TorrentContent.Size int64` | `TorrentContent.Size cunits.Bits` | Typed size: use `.Bytes()` for the byte count. |
 | `TorrentTracker.URL *url.URL` | `TorrentTracker.URL string` | The DHT / PeX / LSD pseudo-entries are not URLs, and v1 re-encoded them (`%2A%2A%20%5BDHT%5D...`). Compare with `TorrentTrackerDHT`, `TorrentTrackerPeX`, `TorrentTrackerLSD`; `url.Parse` the others if needed. |
+| `TorrentTracker` comparable (`==`, map key) | `TorrentTracker` not comparable | It holds the announce status of each endpoint (`Endpoints []TorrentTrackerEndpoint`, qBittorrent ≥ 5.2): compare the fields you need (e.g. `URL` and `Tier`), or use `reflect.DeepEqual`. |
 | `TorrentStatePausedDownloading` (`pausedDL`), `TorrentStatePausedUploading` (`pausedUP`) | `TorrentStateStoppedDownloading` (`stoppedDL`), `TorrentStateStoppedUploading` (`stoppedUP`) | v5 renamed the states: v1 never matched a stopped torrent. |
 | `TorrentStateAllocating` | removed | No v5 server sends `allocating`. |
 | `TorrentInfos.MaxSeedingTime`, `TorrentInfos.SeedingTimeLimit` | `TorrentInfo` fields, decoded as minutes | Behaviour: the server sends minutes, v1 read seconds (limits 60x too short). `-1` / `-2` are `NoSeedingTimeLimit` / `GlobalSeedingTimeLimit` (minutes). |
@@ -222,6 +223,7 @@ for every entry.
 |---|---|---|
 | `StartSearch(ctx, pattern, plugins, category string)` | `StartSearch(ctx, pattern string, plugins []string, category string)` | A list of plugin names, or `[]string{qbtapi.SearchPluginsAll}` / `SearchPluginsEnabled`; `SearchCategoryAll` for every category. |
 | `SearchJob.Status string`, `SearchResults.Status string` | `SearchJobStatus` | `SearchJobStatusRunning`, `SearchJobStatusStopped`. |
+| `SearchJob` comparable (`==`, map key) | `SearchJob` not comparable | It holds the plugins of the search (`Plugins []string`, qBittorrent ≥ 5.3): compare the fields you need (e.g. `ID`), or use `reflect.DeepEqual`. |
 | `SearchResult.FileSize int64` | `cunits.Bits` | Typed size; `-1` (unknown) decodes to `0`. |
 | `SearchResult.DescrLink`, `NbLeechers int`, `NbSeeders int` | `DescriptionURL`, `NumLeeches int64`, `NumSeeds int64` | Renamed (no abbreviation, the names of `TorrentInfo` and `TorrentTracker`); 64 bits counts: the server keeps any integer a plugin prints (a count above 2147483647 failed the decoding on 32-bit platforms). |
 | `GetSearchStatus(ctx, id *int) ([]SearchJob, error)` | `GetSearchStatus(ctx, id int) (SearchJob, error)` and `GetSearchStatuses(ctx) ([]SearchJob, error)` | One method per case: `GetSearchStatuses` for the v1 `nil`; `GetSearchStatus` refuses an `id` ≤ 0 (the server reads 0 as every job) and checks the job the server returns. |
@@ -250,7 +252,8 @@ for every entry.
   `*Client` print without secrets (`String`, `GoString`, and `Format` for every `fmt` verb). A `Client` is
   documented and tested as safe for concurrent use.
 - **Sentinel errors**: `ErrCredentialsRejected` (the server rejected the credentials: a refused login, the requests
-  refused after it, wrong `BasicAuth` credentials) and `ErrTorrentsNotAdded` (`AddNewTorrents` added nothing),
+  refused after it, wrong `BasicAuth` credentials and the `BasicAuth` requests refused after them, not sent again
+  until a `Login` succeeds: each rejected attempt counts towards the server ban of the client IP) and `ErrTorrentsNotAdded` (`AddNewTorrents` added nothing),
   matchable with `errors.Is` on every v5 version, the `HTTPError` of the server staying reachable with `errors.As`.
 - **Versions**: `Version` (`Compare`, `AtLeast`, `Major`, `Minor`, `Patch`) and `ParseVersion`, returned by
   `GetApplicationVersion` / `GetAPIVersion` and typing the supported-version constants.
@@ -570,17 +573,29 @@ for every entry.
   `Cookie` value and the SSL private key, the ratio and popularity caps, the lookup of a hybrid torrent by its v1
   hash, the whole KiB/s of `SetSpeedLimits`, the Qt version of `BuildInfo`, `OptimizeAlignment`, the unparsable
   server state numbers, the parent categories `CreateCategory` creates (always on qBittorrent ≥ 5.2, only while
-  subcategories are enabled before), the 256 tasks the torrent creator keeps (finished ones removed to make room),
+  subcategories are enabled before), the 256 tasks the torrent creator keeps (finished ones removed to make room, in no
+  specified order: fetch and delete the tasks before adding more),
   the trackers methods supporting `AllTorrents`, the `User-Agent` of `WithUserAgent("")`, and the README `Usage`
   program, which restores the preference it changes.
 - `AddRSSFeedOptions.RefreshInterval` / `SetRSSFeedRefreshInterval` above `math.MaxInt32` seconds (e.g.
   `math.MaxInt64` meant as "never") overflowed the next refresh time of the server (nanoseconds since 1970): the feed
-  was refreshed at every refresh of the session. Refused.
-- `AddNewTorrents` sent the query of an http(s) URL as it is (`RawQuery`), `FetchTorrentMetadata` with its spaces,
-  non ASCII characters and `|` percent-encoded: qBittorrent ≥ 5.3.1, which finds the metadata it holds by the exact
-  text, did not match them (the `.torrent` file downloaded again, `FilePriorities` refused with a `400`). Both send
-  the same text; on qBittorrent 5.2.0 to 5.3.0, which decode the fetched source once more, such a URL still misses
-  the metadata: add it with `TorrentMetadata.MagnetURI()` (documented).
+  was refreshed at every refresh of the session. Refused, and so is an interval below a second (whole seconds on
+  the wire: sent as 0, the global interval).
+- `SetRSSAutoDownloadingRule` sent `TorrentParams` SSL parameters that are not PEM encoded (the server drops them
+  when the rule adds a torrent) and a `Priority` / `IgnoreDays` beyond a 32 bits int (read as 0): refused, as by
+  `AddNewTorrents` (`""`, no SSL parameters, the value the server sends back, is accepted). A `SeedMode` set alone
+  (a rule read from qBittorrent ≥ 5.3) was lost by qBittorrent ≤ 5.2, which reads `skip_checking`: a
+  `SkipChecking` or `SeedMode` set alone is sent in both keys, as by `AddNewTorrentsOptions.SkipChecking`.
+- `AddNewTorrents` sent an http(s) URL as `url.URL.String` writes it: its query as it is (`RawQuery`), its path
+  and fragment escaped again once decoded (`'`, `(`, `)`, `!`, `*`, `[`, `]` escaped as soon as they hold a space
+  or a non ASCII character, an escaped `/` decoded: another URL), `FetchTorrentMetadata` the source with its
+  spaces, non ASCII characters and `|` percent-encoded: qBittorrent ≥ 5.3.1, which finds the metadata it holds by
+  the exact text, did not match them (the `.torrent` file downloaded again, `FilePriorities` refused with a `400`).
+  The path and the fragment are now sent as given (`RawPath`, `RawFragment`), escaped as `FetchTorrentMetadata`
+  escapes the source: both send the same text for a URL parsed from the source, but for an upper case scheme, an
+  empty fragment and the characters `url.URL` escapes in a user information (documented). On qBittorrent 5.2.0 to
+  5.3.0, which decode the fetched source once more, such a URL still misses the metadata: add it with
+  `TorrentMetadata.MagnetURI()` (documented).
 - A category name holding a `\r` was refused: only the `\n` the server splits the `DeleteCategories` list on is.
   `CloneRSSAutoDownloadingRule` refused the empty rule names, which the server handles: accepted.
 

@@ -51,7 +51,7 @@ func (c *Client) AddRSSFolder(ctx context.Context, path string) (err error) {
 type AddRSSFeedOptions struct {
 	Path *string // Path of the new feed in the RSS tree (e.g. `folder\name`, the folder must exist); nil or empty: the feed URL, at the root
 	// undocumented
-	RefreshInterval *time.Duration // Refresh interval of the feed (whole seconds, truncated, at most math.MaxInt32 seconds: about 68 years), nil or 0: the global interval (ApplicationPreferences.RSSRefreshInterval). qBittorrent ≥ 5.2, ignored before
+	RefreshInterval *time.Duration // Refresh interval of the feed (whole seconds, truncated: 1 second at least, at most math.MaxInt32 seconds, about 68 years), nil or 0: the global interval (ApplicationPreferences.RSSRefreshInterval). qBittorrent ≥ 5.2, ignored before
 }
 
 // rssRefreshIntervalMax is the longest refresh interval of a feed: the server adds it to the current time in
@@ -59,12 +59,14 @@ type AddRSSFeedOptions struct {
 // (the feed would then be refreshed at every refresh of the session).
 const rssRefreshIntervalMax = math.MaxInt32 * time.Second
 
-// validateRefreshInterval checks the refresh interval of a feed: 0 (the global interval) up to
-// rssRefreshIntervalMax.
+// validateRefreshInterval checks the refresh interval of a feed: 0 (the global interval), or 1 second (whole
+// seconds on the wire: a shorter one would be read as 0, the global interval) up to rssRefreshIntervalMax.
 func validateRefreshInterval(interval time.Duration) (err error) {
 	switch {
 	case interval < 0:
 		err = fmt.Errorf("refresh interval can't be negative (got %v)", interval)
+	case interval > 0 && interval < time.Second:
+		err = fmt.Errorf("refresh interval %v is below a second (whole seconds on the wire: 0, the global interval)", interval)
 	case interval > rssRefreshIntervalMax:
 		err = fmt.Errorf("refresh interval %v is above %v (the server would overflow the next refresh time)", interval, rssRefreshIntervalMax)
 	}
@@ -759,9 +761,19 @@ func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
 // trailing "/", "//": the server drops them when the rule adds a torrent), or with a "\n", are refused, and
 // so are the share limits the server would misread (a seeding time limit below a minute, read as 0 and reached at
 // once; a negative limit other than the no limit and global limit sentinels; a ratio limit that is not a finite
-// number), as by ShareLimits.
+// number), as by ShareLimits, a speed limit above 2147483647 bytes/s, and SSL parameters that are not PEM encoded
+// (the server drops them; "", no SSL parameters, is accepted). A SkipChecking or SeedMode set alone is sent in
+// both keys (qBittorrent ≤ 5.2 reads skip_checking, ≥ 5.3 seed_mode). Priority and IgnoreDays beyond a 32 bits
+// int (read as 0 by the server) are refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-auto-downloading-rule
 func (c *Client) SetRSSAutoDownloadingRule(ctx context.Context, ruleName string, rule RSSAutoDownloadingRule) (err error) {
+	// the server reads them as 32 bits ints (QJsonValue::toInt): 0 beyond
+	if err = checkInt32Parameter("Priority", int64(rule.Priority)); err != nil {
+		return
+	}
+	if err = checkInt32Parameter("IgnoreDays", int64(rule.IgnoreDays)); err != nil {
+		return
+	}
 	if rule.TorrentParams != nil {
 		for name, limit := range map[string]*Speed{"UploadSpeedLimit": rule.TorrentParams.UploadSpeedLimit, "DownloadSpeedLimit": rule.TorrentParams.DownloadSpeedLimit} {
 			if limit == nil {
@@ -797,6 +809,33 @@ func (c *Client) SetRSSAutoDownloadingRule(ctx context.Context, ruleName string,
 				return
 			}
 		}
+		// as TorrentSSLParameters, but for "" (no SSL parameters: the value the server sends back)
+		for _, value := range []struct {
+			name      string
+			pem       *string
+			blockType string
+		}{
+			{"SSLCertificate", rule.TorrentParams.SSLCertificate, sslCertificateBlockType},
+			{"SSLPrivateKey", rule.TorrentParams.SSLPrivateKey, ""},
+			{"SSLDHParams", rule.TorrentParams.SSLDHParams, sslDHParamsBlockType},
+		} {
+			if value.pem == nil || *value.pem == "" {
+				continue
+			}
+			if err = validateSSLPEM(value.name, *value.pem, value.blockType); err != nil {
+				err = fmt.Errorf("invalid TorrentParams: %w", err)
+				return
+			}
+		}
+		// qBittorrent ≤ 5.2 reads skip_checking, ≥ 5.3 seed_mode (skip_checking when absent): a value set in one of
+		// them only (a rule read from another version) is sent in both, as by AddNewTorrentsOptions.SkipChecking
+		params := *rule.TorrentParams
+		if params.SeedMode == nil {
+			params.SeedMode = params.SkipChecking
+		} else if params.SkipChecking == nil {
+			params.SkipChecking = params.SeedMode
+		}
+		rule.TorrentParams = &params
 	}
 	ruleJSON, err := json.Marshal(rule)
 	if err != nil {
@@ -930,8 +969,8 @@ func (c *Client) SetRSSFeedURL(ctx context.Context, feedPath, feedURL string) (e
 	return
 }
 
-// SetRSSFeedRefreshInterval sets the refresh interval of the feed at feedPath (whole seconds, truncated, at most
-// math.MaxInt32 seconds: about 68 years, the server would overflow a longer one);
+// SetRSSFeedRefreshInterval sets the refresh interval of the feed at feedPath (whole seconds, truncated: 1 second
+// at least, at most math.MaxInt32 seconds, about 68 years, the server would overflow a longer one);
 // 0 makes the feed use the global interval (ApplicationPreferences.RSSRefreshInterval). It is read back
 // through RSSFeed.RefreshInterval. An unknown feed gives a 409 HTTPError, older servers a 404 HTTPError.
 // Not documented in the wiki (qBittorrent ≥ 5.2).

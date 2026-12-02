@@ -109,19 +109,22 @@ for tool in docker curl go awk; do
 done
 
 repoRoot="$(cd "$(dirname "$0")/.." && pwd)"
-runID="$$"
+runID="$$-$RANDOM" # the PID alone could be the one of an older run whose containers were kept (-k)
 workDir="$(mktemp -d "${TMPDIR:-/tmp}/qbtapi-matrix.XXXXXX")"
 network=""
 relay=""
 
 # cleanup removes the containers and the network of this run, found by their label (qbtapi-matrix=<run ID>): also
-# the one a signal interrupting "docker create" leaves behind before the script knows its name.
+# the one a signal interrupting "docker create" leaves behind before the script knows its name. A signal does not
+# interrupt it; without -k, it fails the run if anything of the run is left (by label or by name).
 cleanup() {
+	trap '' INT TERM
 	local names networks
 	names="$(docker ps -a --filter "label=qbtapi-matrix=$runID" --format '{{.Names}}' 2>/dev/null | tr '\n' ' ')"
 	networks="$(docker network ls --filter "label=qbtapi-matrix=$runID" --format '{{.Name}}' 2>/dev/null | tr '\n' ' ')"
 	names="${names% }" networks="${networks% }"
 	if [ -z "$names" ] && [ -z "$networks" ]; then
+		leftovers
 		return
 	fi
 	if [ "$keep" -eq 1 ]; then
@@ -136,12 +139,28 @@ cleanup() {
 		[ -z "$names" ] || docker rm -f $names >/dev/null 2>&1
 		# shellcheck disable=SC2086
 		[ -z "$networks" ] || docker network rm $networks >/dev/null 2>&1
+		leftovers
+	fi
+}
+
+# leftovers fails the run (from the EXIT trap) when a container or the network of this run is still there.
+leftovers() {
+	local left
+	left="$(
+		docker ps -aq --filter "label=qbtapi-matrix=$runID"
+		docker ps -aq --filter "name=^qbtapi-matrix-$runID-"
+		docker network ls -q --filter "label=qbtapi-matrix=$runID"
+		docker network ls -q --filter "name=^qbtapi-matrix-$runID\$"
+	)"
+	if [ -n "$left" ]; then
+		echo "cleanup failed: containers or networks of this run are left (docker ps -a --filter label=qbtapi-matrix=$runID)" >&2
+		exit 1
 	fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# containerName returns the name of the container of a version: the PID of this run makes it unique.
+# containerName returns the name of the container of a version: the ID of this run makes it unique.
 containerName() {
 	echo "qbtapi-matrix-$runID-${1//./}"
 }
@@ -279,9 +298,12 @@ provisionServer() { # version port
 		return 1
 	fi
 	(umask 077 && printf '%s' "$password" >"$workDir/$version.pass")
-	if [ -n "$network" ] && ! noRoute "$name"; then
-		echo "$version: the server can reach the internet" >&2
-		return 1
+	if [ -n "$network" ]; then
+		if ! noRoute "$name"; then
+			echo "$version: the server can reach the internet" >&2
+			return 1
+		fi
+		noRouteChecked+=("$version")
 	fi
 	# default save path (owned by the server user), the fixtures and their servers
 	if ! docker exec -u 0 "$name" sh -c "mkdir -p /downloads $fixturesDir && chown qbtUser:qbtUser /downloads" ||
@@ -345,6 +367,7 @@ if [ "$noInternet" -eq 1 ]; then
 fi
 ports=()
 failedStart=()
+noRouteChecked=()
 relayPorts=()
 for i in "${!versions[@]}"; do
 	ports[i]=$((basePort + i))
@@ -370,7 +393,7 @@ done
 
 echo "logs: $workDir"
 if [ -n "$network" ]; then
-	echo "no internet: the servers run on the internal network $network (checked), the tests behind refusing proxies"
+	echo "no internet: the servers run on the internal network $network (no route out checked: ${noRouteChecked[*]-none}), the tests behind refusing proxies"
 fi
 for i in "${!versions[@]}"; do
 	[ "${results[i]}" = "ready" ] || continue

@@ -11,6 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"maps"
 	"math"
@@ -3991,6 +3994,11 @@ func TestOffline(t *testing.T) {
 				_, err := c.AddTorrentCreatorTask(ctx, TorrentCreatorTaskOptions{SourcePath: "/s", PaddedFileSizeLimit: Int(tooBig)})
 				return err
 			},
+			// C3 (round 8): the RSS rule keys the server reads as 32 bits ints (QJsonValue::toInt: 0 beyond)
+			"RSS rule Priority": func() error { return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{Priority: tooBig}) },
+			"RSS rule IgnoreDays": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{IgnoreDays: tooSmall})
+			},
 		}
 		if strconv.IntSize == 32 {
 			int32Cases = nil
@@ -4073,6 +4081,22 @@ func TestOffline(t *testing.T) {
 			"SetRSSFeedRefreshInterval": func() error {
 				return c.SetRSSFeedRefreshInterval(ctx, "feed", (math.MaxInt32+1)*time.Second)
 			},
+			// C4 (round 8): a refresh interval below a second, sent as 0 seconds: the global interval
+			"AddRSSFeed refresh interval 500ms": func() error {
+				return c.AddRSSFeed(ctx, "http://example.com/feed", &AddRSSFeedOptions{RefreshInterval: Duration(500 * time.Millisecond)})
+			},
+			"SetRSSFeedRefreshInterval 1ns": func() error { return c.SetRSSFeedRefreshInterval(ctx, "feed", time.Nanosecond) },
+			// C2 (round 8): the SSL parameters of an RSS rule, checked as by AddNewTorrents (the server drops them)
+			"RSS rule SSL certificate": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{SSLCertificate: String("cert")}})
+			},
+			"RSS rule SSL private key": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{SSLPrivateKey: String("key")}})
+			},
+			"RSS rule SSL DH params": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{
+					SSLDHParams: String("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")}})
+			},
 			// B3: the category names the server can not store (Session::isValidCategoryName): a backslash, a leading
 			// or trailing "/", "//"; silently dropped by torrents/add and the RSS rules, refused by the others
 			"CreateCategory leading /": func() error { return c.CreateCategory(ctx, "/a", nil) },
@@ -4150,6 +4174,11 @@ func TestOffline(t *testing.T) {
 			"CloneRSSAutoDownloadingRule empty names": func() error { return c.CloneRSSAutoDownloadingRule(ctx, "", "") }, // C N2 (round 7): rules named "" exist
 			"SetRSSFeedRefreshInterval max": func() error {
 				return c.SetRSSFeedRefreshInterval(ctx, "feed", math.MaxInt32*time.Second)
+			},
+			"SetRSSFeedRefreshInterval 1s": func() error { return c.SetRSSFeedRefreshInterval(ctx, "feed", time.Second) },
+			"SetRSSFeedRefreshInterval 0":  func() error { return c.SetRSSFeedRefreshInterval(ctx, "feed", 0) },
+			"RSS rule int32 priority, days": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{Priority: math.MinInt32, IgnoreDays: math.MaxInt32})
 			},
 			"RSS rule sentinels": func() error {
 				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{
@@ -4895,6 +4924,152 @@ func TestOffline(t *testing.T) {
 		}
 	})
 
+	t.Run("basic_credentials_rejection_guard", func(t *testing.T) {
+		// D2 (round 8): once the server rejected the Basic credentials, BasicAuth sends them no more until a Login
+		// succeeds (each failed attempt counts towards the server ban of the client IP): concurrent requests of a
+		// client without session send them once, and so do the requests after a session ended
+		var (
+			lock     sync.Mutex
+			password = "pa55"
+			failures int // requests carrying refused credentials (Basic or login form)
+			sessions = map[string]bool{}
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			if cookie, err := r.Cookie("SID"); err == nil && sessions[cookie.Value] && !strings.HasSuffix(r.URL.Path, "/auth/login") {
+				if strings.HasSuffix(r.URL.Path, "/auth/logout") {
+					delete(sessions, cookie.Value)
+					return
+				}
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "v5.3.1")
+				return
+			}
+			_, basicPassword, basic := r.BasicAuth()
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/auth/login") && r.PostFormValue("password") != password, basic && basicPassword != password:
+				failures++
+				writeServerError(w, http.StatusUnauthorized, "")
+			case basic:
+				sid := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "session %16d", len(sessions)))
+				sessions[sid] = true
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: sid, Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				if strings.HasSuffix(r.URL.Path, "/auth/login") {
+					_, _ = io.WriteString(w, "Ok.")
+				} else {
+					_, _ = io.WriteString(w, "v5.3.1")
+				}
+			default:
+				writeServerError(w, http.StatusForbidden, "") // the 403 of a missing session
+			}
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		ctx := context.Background()
+		failuresSince := func(before int) int {
+			lock.Lock()
+			defer lock.Unlock()
+			return failures - before
+		}
+		concurrently := func(client *Client) (errs []error) {
+			var (
+				wait    sync.WaitGroup
+				errLock sync.Mutex
+			)
+			for range 16 {
+				wait.Add(1)
+				go func() {
+					defer wait.Done()
+					_, err := client.GetApplicationVersion(ctx)
+					errLock.Lock()
+					errs = append(errs, err)
+					errLock.Unlock()
+				}()
+			}
+			wait.Wait()
+			return
+		}
+		c, err := New(endpoint, BasicAuth("admin", "wrong"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		// a client without session: one request sends the credentials, the others get its rejection
+		for _, err := range concurrently(c) {
+			if !errors.Is(err, ErrCredentialsRejected) || !isHTTPStatus(err, http.StatusUnauthorized) {
+				t.Errorf("concurrent requests with rejected credentials: %v, want ErrCredentialsRejected wrapping the 401", err)
+			}
+		}
+		if sent := failuresSince(0); sent != 1 {
+			t.Errorf("%d requests with the rejected credentials, want 1", sent)
+		}
+		// Logout is not sent either; Login is, and its success resumes the requests
+		if err = c.Logout(ctx); !errors.Is(err, ErrCredentialsRejected) || failuresSince(0) != 1 {
+			t.Errorf("Logout after the rejection: %v, %d failed attempts (want ErrCredentialsRejected, 1)", err, failuresSince(0))
+		}
+		if err = c.Login(ctx); !errors.Is(err, ErrCredentialsRejected) || failuresSince(0) != 2 {
+			t.Errorf("Login with the rejected credentials: %v, %d failed attempts (want ErrCredentialsRejected, 2)", err, failuresSince(0))
+		}
+		lock.Lock()
+		password = "wrong" // the WebUI password changed to the one of the client
+		lock.Unlock()
+		if err = c.Login(ctx); err != nil {
+			t.Fatalf("Login with the accepted credentials: %v", err)
+		}
+		for _, err := range concurrently(c) {
+			if err != nil {
+				t.Errorf("requests after a successful Login: %v", err)
+			}
+		}
+		// the session ends and the password changes: the requests sent then are refused (each one in flight sent
+		// the credentials, at most), the later ones are not sent
+		lock.Lock()
+		password, sessions = "changed", map[string]bool{}
+		lock.Unlock()
+		if _, err = c.GetApplicationVersion(ctx); !errors.Is(err, ErrCredentialsRejected) {
+			t.Errorf("request after the end of the session: %v, want ErrCredentialsRejected", err)
+		}
+		before := failuresSince(0)
+		for _, err := range concurrently(c) {
+			if !errors.Is(err, ErrCredentialsRejected) {
+				t.Errorf("requests after the rejection: %v, want ErrCredentialsRejected", err)
+			}
+		}
+		if sent := failuresSince(before); sent != 0 {
+			t.Errorf("%d requests sent with the rejected credentials, want none", sent)
+		}
+		// a network error is not kept: the next request sends the credentials
+		other, err := New(endpoint, BasicAuth("admin", "changed"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err = other.GetApplicationVersion(canceled); !errors.Is(err, context.Canceled) {
+			t.Errorf("request with a canceled context: %v", err)
+		}
+		if _, err = other.GetApplicationVersion(ctx); err != nil {
+			t.Errorf("request after a context error: %v", err)
+		}
+		// Logout ends the session: the next requests check the credentials again, one at a time
+		if err = other.Logout(ctx); err != nil {
+			t.Errorf("Logout: %v", err)
+		}
+		lock.Lock()
+		password = "changed again"
+		lock.Unlock()
+		before = failuresSince(0)
+		for _, err := range concurrently(other) {
+			if !errors.Is(err, ErrCredentialsRejected) {
+				t.Errorf("requests after a Logout and a password change: %v, want ErrCredentialsRejected", err)
+			}
+		}
+		if sent := failuresSince(before); sent != 1 {
+			t.Errorf("%d requests sent with the rejected credentials after a Logout, want 1", sent)
+		}
+	})
+
 	t.Run("credentials_rejection_behind_error_pages", func(t *testing.T) {
 		// A1 (round 7): behind a reverse proxy replacing the error pages of the server (nginx error_page, a WAF), the
 		// 403 of a missing session answered to the confirmation request is a page (not text/plain): it confirms the
@@ -5332,21 +5507,36 @@ func TestOffline(t *testing.T) {
 			t.Fatalf("New: %v", err)
 		}
 		ctx := context.Background()
-		const source = "http://example.com/a b/é.torrent?name=a b&lang=é|fr"
-		if _, err = c.FetchTorrentMetadata(ctx, source, ""); err != nil {
-			t.Fatalf("FetchTorrentMetadata: %v", err)
-		}
-		sourceURL, err := url.Parse(source)
-		if err != nil {
-			t.Fatalf("url.Parse: %v", err)
-		}
-		if _, err = c.AddNewTorrents(ctx, nil, []*url.URL{sourceURL}, nil); err != nil {
-			t.Fatalf("AddNewTorrents: %v", err)
-		}
-		lock.Lock()
-		defer lock.Unlock()
-		if want := "http://example.com/a%20b/%C3%A9.torrent?name=a%20b&lang=%C3%A9%7Cfr"; len(sent) != 2 || sent[0] != want || sent[1] != want {
-			t.Errorf("sources sent by FetchTorrentMetadata and AddNewTorrents: %q, want both %q", sent, want)
+		// B1 (round 8): the path and the fragment as given, not as url.URL.String escapes them once decoded ("'",
+		// "(", "!", "*", "[" and an escaped "/" kept as they are next to a space or a non ASCII character)
+		for source, want := range map[string]string{
+			"http://example.com/a b/é.torrent?name=a b&lang=é|fr": "http://example.com/a%20b/%C3%A9.torrent?name=a%20b&lang=%C3%A9%7Cfr",
+			"http://example.com/Don't Stop (2021).torrent":        "http://example.com/Don't%20Stop%20(2021).torrent",
+			"http://example.com/Amélie(2001).torrent":             "http://example.com/Am%C3%A9lie(2001).torrent",
+			"http://example.com/a[1] b":                           "http://example.com/a[1]%20b",
+			"http://example.com/a*b!c d":                          "http://example.com/a*b!c%20d",
+			"http://example.com/a%2Fb c":                          "http://example.com/a%2Fb%20c",
+			"http://example.com/x.torrent#a'b c":                  "http://example.com/x.torrent#a'b%20c",
+			`http://example.com/a"b<c>\d^e{f}g|h.torrent`:         "http://example.com/a%22b%3Cc%3E%5Cd%5Ee%7Bf%7Dg%7Ch.torrent",
+		} {
+			lock.Lock()
+			sent = nil
+			lock.Unlock()
+			if _, err = c.FetchTorrentMetadata(ctx, source, ""); err != nil {
+				t.Fatalf("FetchTorrentMetadata: %v", err)
+			}
+			sourceURL, err := url.Parse(source)
+			if err != nil {
+				t.Fatalf("url.Parse: %v", err)
+			}
+			if _, err = c.AddNewTorrents(ctx, nil, []*url.URL{sourceURL}, nil); err != nil {
+				t.Fatalf("AddNewTorrents: %v", err)
+			}
+			lock.Lock()
+			if len(sent) != 2 || sent[0] != want || sent[1] != want {
+				t.Errorf("sources sent by FetchTorrentMetadata and AddNewTorrents for %q: %q, want both %q", source, sent, want)
+			}
+			lock.Unlock()
 		}
 	})
 
@@ -5905,6 +6095,433 @@ func TestOffline(t *testing.T) {
 		}
 	})
 
+	t.Run("login_answered_by_a_proxy_403_page", func(t *testing.T) {
+		// E1 (round 8): a login is sent without automatic login (autoAuth false): a 403 page answered to it (a WAF, a
+		// proxy refusing the client) is returned, it must not start a nested login on the held loginLock (a deadlock
+		// until ctx ends)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(contentTypeHeader, "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "<html><body>403 Forbidden</body></html>")
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		start := time.Now()
+		if err = c.Login(ctx); !isHTTPStatus(err, http.StatusForbidden) || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Login answered by a 403 page: %v, want the 403 HTTPError", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("Login took %v: waited for its own lock", elapsed)
+		}
+	})
+
+	t.Run("ended_sessions_bounded", func(t *testing.T) {
+		// E2 (round 8): endedSessions keeps the last endedSessionsKept sessions: the oldest is forgotten, the memory is
+		// bounded
+		var es endedSessions
+		for i := range endedSessionsKept + 1 {
+			es.add("SID", string(rune('a'+i)))
+		}
+		if len(es.cookies) != endedSessionsKept {
+			t.Errorf("%d sessions kept, want %d", len(es.cookies), endedSessionsKept)
+		}
+		if es.has("SID", "a") {
+			t.Error("the oldest ended session is still kept")
+		}
+		for i := 1; i <= endedSessionsKept; i++ {
+			if !es.has("SID", string(rune('a'+i))) {
+				t.Errorf("ended session %d forgotten", i)
+			}
+		}
+		if es.has("QBT_SID_1", "b") {
+			t.Error("a cookie of another name matched an ended session")
+		}
+	})
+
+	t.Run("relogin_ends_only_session_cookies", func(t *testing.T) {
+		// E3 (round 8): a cookie a reverse proxy changes on every answer (not a session cookie) is never "ended": one
+		// auth/logout per replaced session, carrying the session cookie
+		var (
+			lock    sync.Mutex
+			logins  int
+			answers int
+			logouts []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			defer lock.Unlock()
+			answers++
+			http.SetCookie(w, &http.Cookie{Name: "rotating", Value: strings.Repeat("r", answers), Path: "/"})
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/auth/login"):
+				logins++
+				sid := base64.StdEncoding.EncodeToString([]byte(strings.Repeat(string(rune('a'+logins)), 24)))
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: sid, Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+			case strings.HasSuffix(r.URL.Path, "/auth/logout"):
+				logouts = append(logouts, r.Header.Get("Cookie"))
+			default:
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "v5.3.1")
+			}
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		for range 2 {
+			if err = c.Login(ctx); err != nil {
+				t.Fatalf("Login: %v", err)
+			}
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if len(logouts) != 1 || !strings.Contains(logouts[0], "SID=") {
+			t.Errorf("auth/logout requests %q, want one carrying the replaced SID", logouts)
+		}
+	})
+
+	t.Run("session_id_shapes", func(t *testing.T) {
+		// E4 (round 8): standard base64 of 24 bytes: every character class edge accepted, anything else refused
+		for _, value := range []string{
+			strings.Repeat("A", 32), strings.Repeat("Z", 32), strings.Repeat("a", 32), strings.Repeat("z", 32),
+			strings.Repeat("0", 32), strings.Repeat("9", 32), strings.Repeat("+", 32), strings.Repeat("/", 32),
+		} {
+			if !isSessionID(value) {
+				t.Errorf("isSessionID(%q) = false, want true", value)
+			}
+		}
+		for _, value := range []string{
+			strings.Repeat("A", 31), strings.Repeat("A", 33), strings.Repeat("-", 32), strings.Repeat("_", 32),
+			strings.Repeat("=", 32), strings.Repeat("@", 32), strings.Repeat("[", 32), strings.Repeat("`", 32),
+			strings.Repeat("{", 32), strings.Repeat(":", 32), strings.Repeat(".", 32),
+		} {
+			if isSessionID(value) {
+				t.Errorf("isSessionID(%q) = true, want false", value)
+			}
+		}
+	})
+
+	t.Run("empty_body_with_an_invalid_content_type", func(t *testing.T) {
+		// E5 (round 8): mime.ParseMediaType returns "text/plain" with ErrInvalidMediaParameter for "text/plain; charset":
+		// an empty answer with it is not an answer of the API (the server always sends a valid Content-Type)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header()["Content-Type"] = []string{"text/plain; charset"}
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if version, err := c.GetApplicationVersion(context.Background()); err == nil || !strings.Contains(err.Error(), "/api/v2/app/version") {
+			t.Errorf("empty answer with an invalid Content-Type: %q, %v (want an error naming the request path)", version, err)
+		}
+	})
+
+	t.Run("double_decoding_of_a_0x80_byte", func(t *testing.T) {
+		// E6 (round 8): "À" is C3 80 in UTF-8: its 0x80 byte must be escaped too
+		const sample = "http://t.example.com/À"
+		if escaped := escapeURLForDoubleDecoding(sample); serverSecondDecoding(escaped) != sample {
+			t.Errorf("escapeURLForDoubleDecoding(%q) = %q: the server would get %q", sample, escaped, serverSecondDecoding(escaped))
+		}
+	})
+
+	t.Run("web_seed_with_a_del_character", func(t *testing.T) {
+		// E6 (round 8): the server sends the URL of a web seed as it is: a DEL character (a control for net/url) is escaped
+		var seed TorrentWebSeed
+		if err := json.Unmarshal([]byte(`{"url":"http://s.example.com/a\u007fb"}`), &seed); err != nil || seed.URL == nil || seed.URL.Path != "/a\x7fb" {
+			t.Errorf("web seed with a DEL: %+v, %v", seed, err)
+		}
+	})
+
+	t.Run("post_replayed_with_its_form_after_a_login", func(t *testing.T) {
+		// E7 (round 8): the request that got the 403 of a missing session is replayed after the login with its whole body
+		var (
+			lock  sync.Mutex
+			forms []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/auth/login") {
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: strings.Repeat("s", 32), Path: "/"})
+				w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+				_, _ = io.WriteString(w, "Ok.")
+				return
+			}
+			if _, err := r.Cookie("SID"); err != nil {
+				writeServerError(w, http.StatusForbidden, "")
+				return
+			}
+			_ = r.ParseForm()
+			lock.Lock()
+			forms = append(forms, r.PostForm.Get("tags"))
+			lock.Unlock()
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, PasswordAuth("admin", "pa55"))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err = c.CreateTags(context.Background(), []string{"a", "b"}); err != nil {
+			t.Fatalf("CreateTags: %v", err)
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if len(forms) != 1 || forms[0] != "a,b" {
+			t.Errorf("replayed forms %q, want [a,b]", forms)
+		}
+	})
+
+	t.Run("every_api_request_logs_in_automatically", func(t *testing.T) {
+		// E1 (round 8): every requestExecute call asks for the automatic login (autoAuth true) but the ones of the session
+		// lifecycle (the login itself, Logout)
+		allowed := map[string]bool{"loginLocked": true, "Logout": true}
+		files, _ := filepath.Glob("*.go")
+		fset := token.NewFileSet()
+		calls := 0
+		for _, name := range files {
+			if strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			src, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file, err := parser.ParseFile(fset, name, src, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, decl := range file.Decls {
+				function, ok := decl.(*ast.FuncDecl)
+				if !ok || function.Body == nil {
+					continue
+				}
+				ast.Inspect(function.Body, func(node ast.Node) bool {
+					call, ok := node.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					selector, ok := call.Fun.(*ast.SelectorExpr)
+					if !ok || selector.Sel.Name != "requestExecute" || len(call.Args) != 3 {
+						return true
+					}
+					calls++
+					autoAuth, _ := call.Args[2].(*ast.Ident)
+					if want := !allowed[function.Name.Name]; autoAuth == nil || (autoAuth.Name == "true") != want {
+						t.Errorf("%s: %s calls requestExecute with autoAuth %s, want %v", fset.Position(call.Pos()), function.Name.Name,
+							src[fset.Position(call.Args[2].Pos()).Offset:fset.Position(call.Args[2].End()).Offset], want)
+					}
+					return true
+				})
+			}
+		}
+		if calls < 100 {
+			t.Errorf("only %d requestExecute calls found", calls)
+		}
+	})
+
+	t.Run("more_values_refused_before_sending", func(t *testing.T) {
+		// E7, E8, E9 (round 8): values the server would misread, refused without any request; their edges accepted
+		var requests int
+		var lock sync.Mutex
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			requests++
+			lock.Unlock()
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			_, _ = io.WriteString(w, "Ok.")
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		magnet, _ := url.Parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+		magnetHost, _ := url.Parse("magnet://host?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+		magnetPath, _ := url.Parse("magnet:/path?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+		file := map[string][]byte{"a.torrent": []byte("d4:infod4:name1:aee")}
+		priorities := &AddNewTorrentsOptions{FilePriorities: []FilePriority{FilePriorityNormal}}
+		tooFast := SpeedFromBytes(math.MaxInt32 + 1)
+		for name, call := range map[string]func() error{
+			"New nil endpoint": func() error { _, err := New(nil, NoAuth()); return err },
+			"AddNewTorrents nil URL": func() error {
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{nil}, nil)
+				return err
+			},
+			"AddNewTorrents magnet with a host": func() error {
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnetHost}, nil)
+				return err
+			},
+			"AddNewTorrents magnet with a path": func() error {
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnetPath}, nil)
+				return err
+			},
+			"AddNewTorrents FilePriorities with a file": func() error {
+				_, err := c.AddNewTorrents(ctx, file, nil, priorities)
+				return err
+			},
+			"AddNewTorrents FilePriorities with a file and a URL": func() error {
+				_, err := c.AddNewTorrents(ctx, file, []*url.URL{magnet}, priorities)
+				return err
+			},
+			"AddNewTorrents FilePriorities with two URLs": func() error {
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnet, magnet}, priorities)
+				return err
+			},
+			"SetRSSAutoDownloadingRule speed limit": func() error {
+				return c.SetRSSAutoDownloadingRule(ctx, "r", RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{UploadSpeedLimit: &tooFast}})
+			},
+			"AddRSSFeed empty URL":                 func() error { return c.AddRSSFeed(ctx, "", nil) },
+			"SetRSSFeedRefreshInterval empty path": func() error { return c.SetRSSFeedRefreshInterval(ctx, "", time.Minute) },
+		} {
+			if err := call(); err == nil {
+				t.Errorf("%s: expected an error", name)
+			}
+		}
+		lock.Lock()
+		if requests != 0 {
+			t.Errorf("%d requests sent for refused values, want none", requests)
+		}
+		lock.Unlock()
+		// the edges stay accepted
+		for name, call := range map[string]func() error{
+			"AddNewTorrents options with two URLs": func() error {
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnet, magnet}, &AddNewTorrentsOptions{Stopped: Bool(true)})
+				return err
+			},
+			"AddNewTorrents options with a file": func() error {
+				_, err := c.AddNewTorrents(ctx, file, nil, &AddNewTorrentsOptions{Stopped: Bool(true)})
+				return err
+			},
+			"AddRSSFeed nil options":              func() error { return c.AddRSSFeed(ctx, "http://feed/x", nil) },
+			"AddRSSFeed options without interval": func() error { return c.AddRSSFeed(ctx, "http://feed/x", &AddRSSFeedOptions{Path: String("p")}) },
+			"AddRSSFeed global interval": func() error {
+				return c.AddRSSFeed(ctx, "http://feed/x", &AddRSSFeedOptions{RefreshInterval: Duration(0)})
+			},
+			"ShareLimits ratio 0": func() error { return c.SetTorrentShareLimits(ctx, []string{"h"}, ShareLimits{RatioLimit: Float64(0)}) },
+		} {
+			if err := call(); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+	})
+
+	t.Run("rarely_called_paths", func(t *testing.T) {
+		// E9 (round 8): calls no other test makes (Shutdown would stop a live server), and values refused before sending
+		var (
+			lock     sync.Mutex
+			requests []string
+			answer   = "Ok."
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lock.Lock()
+			requests = append(requests, strings.TrimPrefix(r.URL.Path, "/api/v2/"))
+			body := answer
+			lock.Unlock()
+			if strings.HasSuffix(r.URL.Path, "/search/status") || strings.HasSuffix(r.URL.Path, "/log/peers") {
+				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+				_, _ = io.WriteString(w, "[]")
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/torrentcreator/addTask") {
+				w.Header().Set(contentTypeHeader, contentTypeHeaderJSON)
+				_, _ = io.WriteString(w, `{"taskID":"t1"}`)
+				return
+			}
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			_, _ = io.WriteString(w, body)
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := context.Background()
+		// Shutdown is never called by the live suite (it would stop the server)
+		if err = c.Shutdown(ctx); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+		// a server answering no job: an error, not a panic
+		if _, err = c.GetSearchStatus(ctx, 1); err == nil {
+			t.Error("GetSearchStatus answered no job: expected an error")
+		}
+		// every tier empty: no tracker, no panic
+		if _, err = c.AddTorrentCreatorTask(ctx, TorrentCreatorTaskOptions{SourcePath: "/src", Trackers: [][]string{{}}}); err != nil {
+			t.Errorf("AddTorrentCreatorTask with an empty tier: %v", err)
+		}
+		// PeerLogFilters without LastKnownID
+		if _, err = c.GetPeerLog(ctx, &PeerLogFilters{}); err != nil {
+			t.Errorf("GetPeerLog with empty filters: %v", err)
+		}
+		// the description of a Client, whatever the verb
+		if printed := fmt.Sprintf("%v", c); !strings.HasPrefix(printed, "qbtapi.Client{URL: "+server.URL) {
+			t.Errorf("%%v of a Client: %q", printed)
+		}
+		lock.Lock()
+		requests = nil
+		lock.Unlock()
+		tooFast := SpeedFromBytes(math.MaxInt32 + 1)
+		magnet, _ := url.Parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+		for name, call := range map[string]func() error{
+			"GetSearchStatus 0":                 func() error { _, err := c.GetSearchStatus(ctx, 0); return err },
+			"FetchTorrentMetadata blank source": func() error { _, err := c.FetchTorrentMetadata(ctx, " ", ""); return err },
+			"SetRSSFeedURL empty path":          func() error { return c.SetRSSFeedURL(ctx, "", "http://feed/x") },
+			"SetRSSFeedURL empty URL":           func() error { return c.SetRSSFeedURL(ctx, "feed", "") },
+			"AddNewTorrents DownloadSpeedLimit": func() error {
+				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{magnet}, &AddNewTorrentsOptions{DownloadSpeedLimit: &tooFast})
+				return err
+			},
+		} {
+			if err := call(); err == nil {
+				t.Errorf("%s: expected an error", name)
+			}
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		if len(requests) != 0 {
+			t.Errorf("requests sent for refused values: %q", requests)
+		}
+	})
+
+	t.Run("add_error_other_than_409", func(t *testing.T) {
+		// E7 (round 8): only the 409 of torrents/add is ErrTorrentsNotAdded: a 400 (e.g. FilePriorities not matching the
+		// files on qBittorrent 5.3) is a plain HTTPError
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeServerError(w, http.StatusBadRequest, "Length of filePriorities must equal number of files in torrent")
+		}))
+		defer server.Close()
+		endpoint, _ := url.Parse(server.URL)
+		c, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		magnet, _ := url.Parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+		if _, err = c.AddNewTorrents(context.Background(), nil, []*url.URL{magnet}, nil); errors.Is(err, ErrTorrentsNotAdded) || !isHTTPStatus(err, http.StatusBadRequest) {
+			t.Errorf("torrents/add answered 400: %v, want a plain 400 HTTPError", err)
+		}
+	})
+
+	t.Run("feed_without_articles_encoded_as_sent", func(t *testing.T) {
+		// E8 (round 8): a feed with data and no article: the server sends "articles":[] (RSS::Feed::toJsonObject), never null
+		encoded, err := json.Marshal(RSSFeed{HasData: true})
+		if err != nil || !strings.Contains(string(encoded), `"articles":[]`) {
+			t.Errorf("RSSFeed with data and no article: %s (%v)", encoded, err)
+		}
+	})
 	t.Run("parameter_golden_tables", func(t *testing.T) {
 		// the exact form of each option struct, as sent by the public method taking it (captured by a fake
 		// server). The wire keys are the ones the server reads: qBittorrent 5.3.1 sources unless noted,
@@ -6063,7 +6680,7 @@ func TestOffline(t *testing.T) {
 					AutoTMM: Bool(false), UploadSpeedLimit: kib(1).Ptr(), DownloadSpeedLimit: (&Speed{}), RatioLimit: Float64(NoRatioLimit),
 					SeedingTimeLimit: Duration(2 * time.Hour), InactiveSeedingTimeLimit: Duration(GlobalSeedingTimeLimit),
 					ShareLimitAction: ShareLimitActionRemoveWithContent.Ptr(), ShareLimitsMode: ShareLimitsModeMatchAll.Ptr(),
-					SSLCertificate: String("cert"), SSLPrivateKey: String("key"), SSLDHParams: String("dh")}},
+					SSLCertificate: String(ssl.Certificate), SSLPrivateKey: String(ssl.PrivateKey), SSLDHParams: String(ssl.DHParams)}},
 				method: "rss/setRule", want: url.Values{"ruleName": {"r"}, "ruleDef": nil}, json: map[string]string{"ruleDef": `{"enabled":true,
 					"priority":2,"mustContain":"a","mustNotContain":"b","useRegex":true,"episodeFilter":"1x1-;","smartFilter":true,
 					"previouslyMatchedEpisodes":["1x1"],"affectedFeeds":["http://feed/x"],"ignoreDays":3,"lastMatch":"04 Mar 2026 05:06:07 +0100",
@@ -6071,7 +6688,22 @@ func TestOffline(t *testing.T) {
 					"operating_mode":"Forced","add_to_top_of_queue":true,"stopped":false,"stop_condition":"FilesChecked","skip_checking":true,
 					"seed_mode":true,"content_layout":"Original","use_auto_tmm":false,"upload_limit":1024,"download_limit":-1,"ratio_limit":-1,
 					"seeding_time_limit":120,"inactive_seeding_time_limit":-2,"share_limit_action":"RemoveWithContent","share_limits_mode":"MatchAll",
-					"ssl_certificate":"cert","ssl_private_key":"key","ssl_dh_params":"dh"}}`}},
+					"ssl_certificate":"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+					"ssl_private_key":"-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+					"ssl_dh_params":"-----BEGIN DH PARAMETERS-----\nAAAA\n-----END DH PARAMETERS-----\n"}}`}},
+			// D1 (round 8): a SeedMode alone (a rule read from qBittorrent ≥ 5.3) is sent as skip_checking too, read by
+			// qBittorrent ≤ 5.2 (and a SkipChecking alone as seed_mode); "" SSL parameters (sent back by the server) accepted
+			{name: "RSSTorrentParams (SeedMode alone)", value: RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{SeedMode: Bool(true),
+				SSLCertificate: String(""), SSLPrivateKey: String(""), SSLDHParams: String("")}}, method: "rss/setRule",
+				want: url.Values{"ruleName": {"r"}, "ruleDef": nil}, json: map[string]string{"ruleDef": `{"enabled":false,"priority":0,"mustContain":"",
+					"mustNotContain":"","useRegex":false,"episodeFilter":"","smartFilter":false,"previouslyMatchedEpisodes":null,
+					"affectedFeeds":null,"ignoreDays":0,"lastMatch":"","torrentParams":{"tags":null,"skip_checking":true,"seed_mode":true,
+					"ssl_certificate":"","ssl_private_key":"","ssl_dh_params":""}}`}},
+			{name: "RSSTorrentParams (SkipChecking alone)", value: RSSAutoDownloadingRule{TorrentParams: &RSSTorrentParams{SkipChecking: Bool(false)}},
+				method: "rss/setRule", want: url.Values{"ruleName": {"r"}, "ruleDef": nil}, json: map[string]string{"ruleDef": `{"enabled":false,
+					"priority":0,"mustContain":"","mustNotContain":"","useRegex":false,"episodeFilter":"","smartFilter":false,
+					"previouslyMatchedEpisodes":null,"affectedFeeds":null,"ignoreDays":0,"lastMatch":"","torrentParams":{"tags":null,
+					"skip_checking":false,"seed_mode":false}}`}},
 			{name: "RSSAutoDownloadingRule (server defaults)", value: RSSAutoDownloadingRule{}, method: "rss/setRule",
 				want: url.Values{"ruleName": {"r"}, "ruleDef": nil}, json: map[string]string{"ruleDef": `{"enabled":false,"priority":0,"mustContain":"",
 					"mustNotContain":"","useRegex":false,"episodeFilter":"","smartFilter":false,"previouslyMatchedEpisodes":null,

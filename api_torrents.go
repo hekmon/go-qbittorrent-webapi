@@ -3375,19 +3375,34 @@ func (tsp TorrentSSLParameters) validate() (err error) {
 	for _, value := range []struct {
 		name, pem, blockType string
 	}{
-		{"Certificate", tsp.Certificate, "CERTIFICATE"},
+		{"Certificate", tsp.Certificate, sslCertificateBlockType},
 		{"PrivateKey", tsp.PrivateKey, ""},
-		{"DHParams", tsp.DHParams, "DH PARAMETERS"},
+		{"DHParams", tsp.DHParams, sslDHParamsBlockType},
 	} {
-		block, _ := pem.Decode([]byte(value.pem))
-		if block == nil {
-			err = fmt.Errorf("%s is not PEM encoded", value.name)
+		if err = validateSSLPEM(value.name, value.pem, value.blockType); err != nil {
 			return
 		}
-		if value.blockType != "" && block.Type != value.blockType {
-			err = fmt.Errorf("%s is a %q PEM block, expected %q", value.name, block.Type, value.blockType)
-			return
-		}
+	}
+	return
+}
+
+// PEM block types of the SSL parameters of a torrent (a private key has several: "PRIVATE KEY", "RSA PRIVATE
+// KEY", "EC PRIVATE KEY", ...).
+const (
+	sslCertificateBlockType = "CERTIFICATE"
+	sslDHParamsBlockType    = "DH PARAMETERS"
+)
+
+// validateSSLPEM checks that value, the SSL parameter name of a torrent, is a PEM block of blockType (any type
+// when blockType is empty).
+func validateSSLPEM(name, value, blockType string) (err error) {
+	block, _ := pem.Decode([]byte(value))
+	if block == nil {
+		err = fmt.Errorf("%s is not PEM encoded", name)
+		return
+	}
+	if blockType != "" && block.Type != blockType {
+		err = fmt.Errorf("%s is a %q PEM block, expected %q", name, block.Type, blockType)
 	}
 	return
 }
@@ -3643,7 +3658,9 @@ type TorrentMetadataTracker struct {
 // metadata then stays on the server, held for the session of the client, ready for AddNewTorrents (with the
 // same source or metadata.MagnetURI(), see there) or SaveTorrentMetadata, until an AddNewTorrents of that
 // source, even a failed one. The library percent-encodes the characters a URI cannot contain (spaces, non ASCII
-// characters, "|", ...), which gives the same magnet URI or URL; AddNewTorrents sends an http(s) URL the same way.
+// characters, "|", ...), which gives the same magnet URI or URL; AddNewTorrents sends an http(s) URL parsed from
+// source (url.Parse) as the same text, but for an upper case scheme (lowered by url.Parse), an empty fragment
+// (dropped) and the characters url.URL escapes in a user information ("'", "(", ...).
 // qBittorrent 5.2.0 to 5.3.0 decodes the percent-escapes of source a second time (fixed in 5.3.1): there, an
 // escape encoding a magnet or URL delimiter (%26 for "&", %2B for "+", %25 for "%", ...) is turned into that
 // delimiter, and AddNewTorrents does not match an http(s) source holding a percent-escape (its own, or one the
@@ -3875,8 +3892,17 @@ func torrentAddGeneratePayload(files map[string][]byte, urls []*url.URL, options
 		}
 		if tURL.Scheme != magnetURIScheme {
 			// sent as FetchTorrentMetadata sends it (the same URL): qBittorrent ≥ 5.3.1 finds the metadata it holds for
-			// an http(s) source by the exact text (the spaces, non ASCII characters, "|", ... RawQuery holds as is)
-			encoded = escapeURLInvalidCharacters(encoded)
+			// an http(s) source by the exact text (the spaces, non ASCII characters, "|", ... RawQuery holds as is).
+			// The path and the fragment as given (RawPath, RawFragment), escaped the same way: url.URL.String
+			// escapes the decoded ones otherwise ("'", "(", "!", ... once they hold a space or a non ASCII character)
+			sent := *tURL
+			if sent.RawPath != "" {
+				sent.RawPath = escapeURLInvalidCharacters(sent.RawPath)
+			}
+			if sent.RawFragment != "" {
+				sent.RawFragment = escapeURLInvalidCharacters(sent.RawFragment)
+			}
+			encoded = escapeURLInvalidCharacters(sent.String())
 		}
 		strURLs[index] = encoded
 	}

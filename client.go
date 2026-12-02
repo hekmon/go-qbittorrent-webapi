@@ -272,9 +272,14 @@ type Client struct {
 	// single login
 	loginLock  semaphore
 	loginCount atomic.Uint64
-	// loginRejection (guarded by loginLock) is the error of the last login whose credentials the server
-	// rejected, nil once a login succeeds: while it is set, the automatic logins return it without a request
+	// loginRejection (guarded by loginLock) is the error of the last login (or BasicAuth request) whose credentials
+	// the server rejected, nil once a login succeeds: while it is set, the automatic logins and the BasicAuth
+	// requests return it without a request
 	loginRejection error
+	// basicSession (BasicAuth) reports whether the client holds a session the server opened for its credentials
+	// (set by an answer not refusing them, cleared by a rejection and by Logout): while it is not, the requests carrying them are
+	// sent one at a time under loginLock (see basicAuthAttempt)
+	basicSession atomic.Bool
 	// lastLogin (guarded by loginLock) holds the cookies of the login in progress (see requestSend)
 	lastLogin loginCookies
 	// sessionCookieNames (guarded by sessionCookieLock: written by the successful logins, read by every request
@@ -470,10 +475,17 @@ func APIKeyAuth(key string) Auth {
 // BasicAuth sends the WebUI credentials with every request (`Authorization: Basic ...`, qBittorrent ≥ 5.2).
 // The server opens a cookie session for them, reused by the following requests while it is valid (the server
 // does not check the credentials again then: Login does). There is no automatic login: wrong credentials fail
-// with ErrCredentialsRejected, wrapping the 401 HTTPError of the server once confirmed (each one counts towards
-// the server ban of the client IP, WebUI "ban client after consecutive failures"; another 401, e.g. of a reverse
-// proxy, is a plain HTTPError, see ErrCredentialsRejected), and older servers (which ignore the header) answer
-// 403. A server bypassing authentication for the client (see NoAuth) accepts any credentials.
+// with ErrCredentialsRejected, wrapping the 401 HTTPError of the server once confirmed (another 401, e.g. of a
+// reverse proxy, is a plain HTTPError, see ErrCredentialsRejected), and older servers (which ignore the header)
+// answer 403. A server bypassing authentication for the client (see NoAuth) accepts any credentials.
+//
+// Each rejected attempt counts towards the server ban of the client IP (WebUI "ban client after consecutive
+// failures", 5 failures by default): once the server rejected the credentials, the client sends them no more,
+// every request (Logout included) failing with that rejection (ErrCredentialsRejected too) without being sent,
+// until an explicit Login call succeeds, as the automatic logins of PasswordAuth. Until the server first accepted
+// the credentials (and again after a rejection or a Logout), the requests are sent one at a time, so that concurrent requests
+// send rejected credentials once; a request sent after the session the server opened ended can still meet a
+// rejection of its own. Network and context errors are not kept.
 func BasicAuth(user, password string) Auth {
 	return Auth{mode: authModeBasic, user: user, secret: &password}
 }

@@ -198,9 +198,11 @@ func trackerTiersFromList(list []string) (tiers [][]string) {
 // AddTorrentCreatorTask starts the asynchronous creation of a torrent and returns the task ID. Follow it with
 // GetTorrentCreatorTask, fetch the result with GetTorrentCreatorTaskFile and remove the task with
 // DeleteTorrentCreatorTask. The server keeps 256 tasks at most (its TorrentCreator\Manager\MaxTasks setting): a
-// new task beyond removes finished tasks to make room (the oldest ones on qBittorrent ≥ 5.3), whose IDs then give
-// a 404 HTTPError, and 256 unfinished tasks give a 409 HTTPError. An invalid source is not reported here: the
-// task fails (TorrentCreatorTaskFailed).
+// new task beyond removes finished tasks to make room, whose IDs then give a 404 HTTPError (which ones is not
+// specified: the server orders its tasks by their state when added, never updated; in practice the most recently
+// added finished one, on every v5 version), and 256 unfinished tasks give a 409 HTTPError. Fetch the file of a
+// finished task and delete the tasks you no longer need before adding more. An invalid source is not reported
+// here: the task fails (TorrentCreatorTaskFailed).
 // Not documented in the wiki (qBittorrent ≥ 5.0).
 func (c *Client) AddTorrentCreatorTask(ctx context.Context, options TorrentCreatorTaskOptions) (taskID string, err error) {
 	parameters, err := options.getLowLevelRepr()

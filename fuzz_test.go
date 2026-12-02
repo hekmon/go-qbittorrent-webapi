@@ -186,6 +186,10 @@ func FuzzTorrentFileInfoHashes(f *testing.F) {
 		"d4:info3:abc4:infodee", "d4:infod1:bi1e1:ai2ee1:xi007ee", "d4:infodee trailing", "d04:infodee", "d4:infod1:al" + strings.Repeat("d1:ai1e", 3) + "e"} {
 		f.Add([]byte(raw))
 	}
+	// E10 (round 8): a negative integer, an integer not ended by "e", truncated dictionaries
+	for _, raw := range []string{"d4:infod1:ai-5eee", "d4:infod1:ai12x1:bi1eee", "d4:infod1:ai1e", "d4:infod1:a1:b", "d4:infod1:ai1ee"} {
+		f.Add([]byte(raw))
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		hashes, err := TorrentFileInfoHashes(data)
 		// E13: what libtorrent refuses for its bencoding is refused
