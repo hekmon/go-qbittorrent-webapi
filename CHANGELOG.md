@@ -646,6 +646,9 @@ for every entry.
 - `RSSItems` (replaced by `RSSFolder`).
 - `RSSAutoDownloadingRule.SavePath`, `AssignedCategory`, `AddPaused` (legacy keys the servers ignore whenever
   `torrentParams` is sent: use `TorrentParams`).
+- The `github.com/hashicorp/go-cleanhttp` dependency: the library builds its default HTTP client itself (a transport
+  of its own, configured as `http.DefaultTransport`, with the same limits as before: 30 s for the response headers,
+  idle connections closed after 5 s), no change for the callers.
 - The v1 names renamed after the v2 naming rules (methods, types, fields, constants: see the migration guide), and
   the `UnlimitedSpeedLimit` variable (now a function).
 

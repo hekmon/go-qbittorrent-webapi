@@ -20,8 +20,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/hashicorp/go-cleanhttp"
 )
 
 // exerciseClient proves a client is authenticated: a full read (version, preferences, main data, torrent
@@ -227,7 +225,7 @@ func TestAuthenticationDomain(t *testing.T) {
 		}
 		// any other 403 (here AccessDenied: the server user cannot write to "/") is returned as is: no login,
 		// no replay of the request
-		counting := &requestCounter{transport: cleanhttp.DefaultPooledTransport()}
+		counting := &requestCounter{transport: newDefaultHTTPClient().Transport}
 		counted, err := New(endpoint, PasswordAuth(user, pass), WithHTTPClient(&http.Client{Transport: counting}))
 		if err != nil {
 			t.Fatalf("New: %v", err)
@@ -828,7 +826,7 @@ func TestAuthenticationDomain(t *testing.T) {
 				t.Errorf("session timeout not restored (%v)", err)
 			}
 		}()
-		counter := &sessionlessCounter{transport: cleanhttp.DefaultPooledTransport()}
+		counter := &sessionlessCounter{transport: newDefaultHTTPClient().Transport}
 		endpoint, _ := url.Parse(os.Getenv("QBT_ADDR"))
 		burst, err := New(endpoint, BasicAuth(user, pass), WithHTTPClient(&http.Client{Transport: counter}))
 		if err != nil {

@@ -6102,6 +6102,17 @@ func TestOffline(t *testing.T) {
 			transport.IdleConnTimeout >= serverKeepAlive-time.Second {
 			t.Errorf("default HTTP client: idle connections kept %v, want less than the %v of the server", transport.IdleConnTimeout, serverKeepAlive)
 		}
+		// a transport of its own (not http.DefaultTransport, nor the one of another Client), configured as the
+		// standard one: proxies from the environment, dial and TLS handshake timeouts, HTTP/2
+		other, err := New(endpoint, NoAuth())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if transport, isTransport := c.client.Transport.(*http.Transport); !isTransport || transport == http.DefaultTransport ||
+			transport == other.client.Transport || transport.Proxy == nil || transport.DialContext == nil ||
+			transport.TLSHandshakeTimeout <= 0 || !transport.ForceAttemptHTTP2 || transport.MaxIdleConnsPerHost < 2 {
+			t.Errorf("default HTTP client: transport shared or not configured as http.DefaultTransport: %+v", c.client.Transport)
+		}
 		// a client given to WithHTTPClient is used as is
 		custom := &http.Transport{}
 		if c, err = New(endpoint, NoAuth(), WithHTTPClient(&http.Client{Transport: custom})); err != nil {

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"path"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hashicorp/go-cleanhttp"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -48,6 +49,30 @@ const defaultResponseHeaderTimeout = 30 * time.Second
 // v5 server drops a connection idle for 7 seconds (base/http/server.cpp KEEP_ALIVE_DURATION), and a POST sent on
 // a connection the server is closing fails with an EOF (the Go HTTP client only retries the idempotent requests).
 const defaultIdleConnTimeout = 5 * time.Second
+
+// newDefaultHTTPClient returns the HTTP client of a Client created without WithHTTPClient: a transport of its own,
+// shared with no other client of the program (unlike http.DefaultTransport, which any package may use or modify),
+// configured as http.DefaultTransport (proxies from the environment, dial and TLS handshake timeouts, HTTP/2), with
+// the response header and idle connection limits of this library, and an idle connection per concurrent request
+// up to GOMAXPROCS + 1 (http.DefaultTransport keeps 2 per host, closing the others after each burst).
+func newDefaultHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   runtime.GOMAXPROCS(0) + 1,
+			IdleConnTimeout:       defaultIdleConnTimeout,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			ResponseHeaderTimeout: defaultResponseHeaderTimeout,
+		},
+	}
+}
 
 // New returns an initialized and ready to use Client.
 // auth is required: build it with PasswordAuth, APIKeyAuth, BasicAuth or NoAuth.
@@ -95,11 +120,7 @@ func New(apiEndpoint *url.URL, auth Auth, opts ...ClientOption) (c *Client, err 
 		return
 	}
 	// spawn the client with defaults
-	defaultClient := cleanhttp.DefaultPooledClient() // a new transport, owned by this client
-	if transport, isTransport := defaultClient.Transport.(*http.Transport); isTransport {
-		transport.ResponseHeaderTimeout = defaultResponseHeaderTimeout
-		transport.IdleConnTimeout = defaultIdleConnTimeout
-	}
+	defaultClient := newDefaultHTTPClient()
 	apiKey := auth.apiKey()
 	endpointQuery := copiedURL.RawQuery
 	copiedURL.RawQuery = ""
