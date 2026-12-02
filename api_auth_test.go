@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/go-cleanhttp"
 )
@@ -808,6 +809,53 @@ func TestAuthenticationDomain(t *testing.T) {
 			countContaining(messages, "WebAPI login success") != 1 {
 			t.Errorf("wrong basic credentials not sent once, counted as a failed attempt: %q", messages)
 		}
+		// D1 (round 9): the server session expired, and its cookie with it (the jar dropped it): concurrent requests
+		// open one new session, the others wait for it (with a changed password, they would send the rejected
+		// credentials once)
+		original, err := c.GetApplicationPreferences(ctx)
+		if err != nil {
+			t.Fatalf("GetApplicationPreferences: %v", err)
+		}
+		const sessionTimeout = 4 // seconds
+		if err = c.SetApplicationPreferences(ctx, ApplicationPreferences{WebUISessionTimeout: Int(sessionTimeout)}); err != nil {
+			t.Fatalf("SetApplicationPreferences (session timeout): %v", err)
+		}
+		defer func() {
+			if err := c.SetApplicationPreferences(ctx, ApplicationPreferences{WebUISessionTimeout: original.WebUISessionTimeout}); err != nil {
+				t.Fatalf("restoring the session timeout: %v", err)
+			}
+			if after, err := c.GetApplicationPreferences(ctx); err != nil || *after.WebUISessionTimeout != *original.WebUISessionTimeout {
+				t.Errorf("session timeout not restored (%v)", err)
+			}
+		}()
+		counter := &sessionlessCounter{transport: cleanhttp.DefaultPooledTransport()}
+		endpoint, _ := url.Parse(os.Getenv("QBT_ADDR"))
+		burst, err := New(endpoint, BasicAuth(user, pass), WithHTTPClient(&http.Client{Transport: counter}))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err = burst.GetApplicationVersion(ctx); err != nil { // a session, its cookie expiring with it
+			t.Fatalf("basic auth request: %v", err)
+		}
+		time.Sleep((sessionTimeout + 2) * time.Second)
+		counter.reset()
+		errs = make([]error, 16)
+		for index := range errs {
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				_, errs[index] = burst.GetApplicationVersion(ctx)
+			}()
+		}
+		wait.Wait()
+		for _, err := range errs {
+			if err != nil {
+				t.Errorf("concurrent request after the end of the session: %v", err)
+			}
+		}
+		if sent := counter.count(); sent != 1 {
+			t.Errorf("%d concurrent requests sent without a session cookie after the end of the session, want 1 (one new session)", sent)
+		}
 	})
 
 	// ── no auth (server side bypass) ────────────────────────
@@ -901,6 +949,37 @@ func TestAuthenticationDomain(t *testing.T) {
 			t.Errorf("Logout without auth: %v", err)
 		}
 	})
+}
+
+// sessionlessCounter is a transport counting the requests sent without a session cookie of the server.
+type sessionlessCounter struct {
+	transport http.RoundTripper
+	lock      sync.Mutex
+	sent      int
+}
+
+func (sc *sessionlessCounter) RoundTrip(req *http.Request) (*http.Response, error) {
+	withSession := slices.ContainsFunc(req.Cookies(), func(cookie *http.Cookie) bool {
+		return cookie.Name == sessionCookieName || strings.HasPrefix(cookie.Name, sessionCookieNamePrefix)
+	})
+	if !withSession {
+		sc.lock.Lock()
+		sc.sent++
+		sc.lock.Unlock()
+	}
+	return sc.transport.RoundTrip(req)
+}
+
+func (sc *sessionlessCounter) reset() {
+	sc.lock.Lock()
+	defer sc.lock.Unlock()
+	sc.sent = 0
+}
+
+func (sc *sessionlessCounter) count() int {
+	sc.lock.Lock()
+	defer sc.lock.Unlock()
+	return sc.sent
 }
 
 // requestCounter is a transport counting the requests per API method ("scope/action").

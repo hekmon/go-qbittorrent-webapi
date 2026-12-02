@@ -2508,6 +2508,73 @@ func testUndocumentedTorrentEndpoints(t *testing.T, c *Client, ctx context.Conte
 			t.Fatalf("RemoveTorrentWebSeeds (escaped URLs): %v", err)
 		}
 		expectWebSeeds("RemoveTorrentWebSeeds (escaped URLs)", origSeeds)
+		// B1 (round 9): URLs url.URL.String writes otherwise once their path holds a non ASCII character ("(" as
+		// %28, "!" as %21, "*" as %2A) are sent as written: the server compares QUrl values. Web seeds added as
+		// written (here as the WebUI sends them) are found (not added twice, removed: gone from libtorrent too, the
+		// next change of the web seeds rereads them from it), and so are the web seeds of a .torrent file
+		typed := []string{"http://127.0.0.1:1/qbtapi_Amélie(2001)/", "http://127.0.0.1:1/qbtapi_Misérables!*/"}
+		written, asWebUI := make([]*url.URL, len(typed)), make([]string, len(typed))
+		for index, seed := range typed {
+			written[index], asWebUI[index] = mustParse(seed), escapeURLForDoubleDecoding(seed)
+		}
+		req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "addWebSeeds", map[string]string{"hash": hash, "urls": strings.Join(asWebUI, "|")}, nil)
+		if err != nil {
+			t.Fatalf("building addWebSeeds: %v", err)
+		}
+		if err = c.requestExecute(req, nil, true); err != nil {
+			t.Fatalf("addWebSeeds (as the WebUI sends them): %v", err)
+		}
+		expectWebSeeds("addWebSeeds (as the WebUI sends them)", append(slices.Clone(origSeeds), "http://127.0.0.1:1/qbtapi_Am%C3%A9lie(2001)/",
+			"http://127.0.0.1:1/qbtapi_Mis%C3%A9rables!*/"))
+		if err = c.AddTorrentWebSeeds(ctx, hash, written); err != nil {
+			t.Fatalf("AddTorrentWebSeeds (web seeds as written): %v", err)
+		}
+		time.Sleep(500 * time.Millisecond) // the server changes them asynchronously
+		expectWebSeeds("AddTorrentWebSeeds (web seeds as written, already there)", append(slices.Clone(origSeeds), "http://127.0.0.1:1/qbtapi_Am%C3%A9lie(2001)/",
+			"http://127.0.0.1:1/qbtapi_Mis%C3%A9rables!*/"))
+		if err = c.RemoveTorrentWebSeeds(ctx, hash, written); err != nil {
+			t.Fatalf("RemoveTorrentWebSeeds (web seeds as written): %v", err)
+		}
+		expectWebSeeds("RemoveTorrentWebSeeds (web seeds as written)", origSeeds)
+		if err = c.AddTorrentWebSeeds(ctx, hash, []*url.URL{seedA}); err != nil {
+			t.Fatalf("AddTorrentWebSeeds: %v", err)
+		}
+		expectWebSeeds("AddTorrentWebSeeds (after removing the web seeds as written)", append(slices.Clone(origSeeds), seedA.String()))
+		if err = c.RemoveTorrentWebSeeds(ctx, hash, []*url.URL{seedA}); err != nil {
+			t.Fatalf("RemoveTorrentWebSeeds: %v", err)
+		}
+		expectWebSeeds("RemoveTorrentWebSeeds", origSeeds)
+		// the web seed of a .torrent file, given as written: not added twice
+		info := fmt.Sprintf("d6:lengthi16e4:name%d:%s12:piece lengthi16384e6:pieces20:%se", len("qbtapi_written_seed"), "qbtapi_written_seed", strings.Repeat("w", 20))
+		infoSum := sha1.Sum([]byte(info))
+		fileHash := hex.EncodeToString(infoSum[:])
+		fileSeed := typed[0]
+		if _, err = c.AddNewTorrents(ctx, map[string][]byte{"written_seed.torrent": []byte(fmt.Sprintf("d4:info%s8:url-listl%d:%see", info, len(fileSeed), fileSeed))}, nil,
+			&AddNewTorrentsOptions{Stopped: Bool(true)}); err != nil {
+			t.Fatalf("AddNewTorrents (a web seed in the .torrent file): %v", err)
+		}
+		defer func() { _ = c.DeleteTorrents(ctx, []string{fileHash}, true) }()
+		fileSeeds := func(label string) (count int) {
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+				seeds, err := c.GetTorrentWebSeeds(ctx, fileHash)
+				if err == nil && len(seeds) > 0 || time.Now().After(deadline) {
+					if err != nil {
+						t.Fatalf("GetTorrentWebSeeds (%s): %v", label, err)
+					}
+					return len(seeds)
+				}
+			}
+		}
+		if count := fileSeeds("torrent added"); count != 1 {
+			t.Fatalf("web seeds of the .torrent file: %d, want 1", count)
+		}
+		if err = c.AddTorrentWebSeeds(ctx, fileHash, written[:1]); err != nil {
+			t.Fatalf("AddTorrentWebSeeds (the web seed of the .torrent file, as written): %v", err)
+		}
+		time.Sleep(time.Second) // the server changes them asynchronously
+		if count := fileSeeds("AddTorrentWebSeeds"); count != 1 {
+			t.Errorf("AddTorrentWebSeeds (the web seed of the .torrent file, as written): %d web seeds, want 1 (not added twice)", count)
+		}
 	} else {
 		expectMissing("AddTorrentWebSeeds", err)
 	}

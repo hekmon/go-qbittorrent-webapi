@@ -106,8 +106,8 @@ func (c *Client) loginsDone() uint64 {
 // loginLocked performs the login, loginLock must be held. It records a rejection of the credentials
 // (ErrCredentialsRejected: a confirmed 401, whatever its body, or the "Fails." answer of qBittorrent ≤ 5.1) in
 // loginRejection and clears it on success; the other errors (network, context, unexpected answers, an unconfirmed
-// 401) are not recorded. With BasicAuth, a rejection also closes basicSession, a success opens it (see
-// basicAuthAttempt). A login is never redirected (redirectPolicy): the answer always comes from the URL the
+// 401) are not recorded. With BasicAuth, a rejection also closes basicSession, a success opens it
+// (openBasicSession, see basicAuthAttempt). A login is never redirected (redirectPolicy): the answer always comes from the URL the
 // credentials were sent to, and it is sent without the session cookies (requestSend). Once it succeeded, the
 // client takes over the session it opened (adoptLoginSession), ending the session it replaced when endReplaced.
 //
@@ -146,7 +146,9 @@ func (c *Client) loginLocked(ctx context.Context, endReplaced bool) (err error) 
 		return
 	}
 	c.loginRejection = nil
-	c.basicSession.Store(c.auth.mode == authModeBasic)
+	if c.auth.mode == authModeBasic {
+		c.openBasicSession()
+	}
 	c.loginCount.Add(1)
 	c.adoptLoginSession(ctx, endReplaced)
 	return

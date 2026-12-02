@@ -33,7 +33,8 @@ The second argument of New selects how the client authenticates:
     bypasses authentication for the client: it then accepts any).
   - APIKeyAuth: the WebUI API key, sent with every request (qBittorrent ≥ 5.2). No login.
   - BasicAuth: HTTP Basic credentials, sent with every request (qBittorrent ≥ 5.2). No login. Once the server
-    rejected them, they are not sent again until Login succeeds.
+    rejected them, they are not sent again until Login succeeds; without a session, concurrent requests send them
+    once (see BasicAuth for the requests on a session the server ended).
   - NoAuth: no credentials, for servers that bypass authentication for the client (localhost or whitelisted
     subnets).
 

@@ -551,7 +551,9 @@ func (c *Client) RefreshRSSItem(ctx context.Context, itemPath string) (err error
 // GetRSSAutoDownloadingRules can be passed back to SetRSSAutoDownloadingRule unchanged, unless another client
 // stored in its TorrentParams a value SetRSSAutoDownloadingRule refuses: a tag holding ",", a category the
 // server can not store or holding a "\n" (the server keeps it in the rule, but drops it from the torrents the
-// rule adds), a negative share limit other than the no limit and global limit sentinels.
+// rule adds), a negative share limit other than the no limit and global limit sentinels, Diffie-Hellman
+// parameters (SSLDHParams) that are not a "DH PARAMETERS" or "X9.42 DH PARAMETERS" PEM block (the server stores
+// them as sent, unlike a certificate or a private key it cannot load, which it drops).
 //
 // The options of the added torrents are TorrentParams (`torrentParams`), which every v5 server reads and
 // sends. The legacy keys the servers still send beside it (`savePath`, `assignedCategory`, `addPaused`,
@@ -683,7 +685,8 @@ func (tom TorrentOperatingMode) Ptr() *TorrentOperatingMode {
 }
 
 // RSSTorrentParams are the options of the torrents added by an RSS rule (`torrentParams` on the wire).
-// Every field is optional: a nil field is not sent and the server applies its default.
+// Every field is optional: a nil field is not sent and the server applies its default. Printing it (String,
+// GoString, any fmt verb) prints SSLPrivateKey as "[redacted]"; the JSON encoding is unchanged.
 type RSSTorrentParams struct {
 	Category *string  `json:"category,omitempty"`  // Category of the added torrents
 	Tags     []string `json:"tags"`                // Tags of the added torrents (null when nil, accepted as no tag)
@@ -708,7 +711,7 @@ type RSSTorrentParams struct {
 	ShareLimitsMode          *ShareLimitsMode      `json:"share_limits_mode,omitempty"`   // How the share limits combine (qBittorrent ≥ 5.3)
 	SSLCertificate           *string               `json:"ssl_certificate,omitempty"`     // SSL certificate (PEM) of SSL torrents
 	SSLPrivateKey            *string               `json:"ssl_private_key,omitempty"`     // SSL private key (PEM) of SSL torrents
-	SSLDHParams              *string               `json:"ssl_dh_params,omitempty"`       // SSL Diffie-Hellman parameters (PEM) of SSL torrents
+	SSLDHParams              *string               `json:"ssl_dh_params,omitempty"`       // SSL Diffie-Hellman parameters (PEM, "DH PARAMETERS" or "X9.42 DH PARAMETERS" block) of SSL torrents
 }
 
 // UnmarshalJSON decodes the server wire format into the Go types of RSSTorrentParams (units, timestamps, sentinel values).
@@ -754,6 +757,40 @@ func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
 	return json.Marshal(tmp)
 }
 
+// printMap prints the parameters that are set as a map of their JSON keys, the private key redacted.
+func (rtp RSSTorrentParams) printMap(format string) string {
+	var data map[string]any
+	payload, err := json.Marshal(rtp)
+	if err == nil {
+		err = json.Unmarshal(payload, &data)
+	}
+	if err != nil {
+		return fmt.Sprintf("qbtapi.RSSTorrentParams{unprintable: %v}", err)
+	}
+	if value, set := data[sslPrivateKeyParameter]; set && value != "" {
+		data[sslPrivateKeyParameter] = redactedValue
+	}
+	return fmt.Sprintf(format, data)
+}
+
+// String prints the parameters that are set (non nil fields) as a map of their JSON keys, SSLPrivateKey printed as
+// "[redacted]" when not empty. Parameters the JSON encoding refuses (e.g. a NaN RatioLimit, which
+// SetRSSAutoDownloadingRule refuses too) print a placeholder carrying the error. The JSON encoding is unchanged.
+func (rtp RSSTorrentParams) String() string {
+	return rtp.printMap("%v")
+}
+
+// GoString prints the parameters (%#v) as String does.
+func (rtp RSSTorrentParams) GoString() string {
+	return rtp.printMap("%+v")
+}
+
+// Format implements fmt.Formatter: every verb prints the redacted map of String (%#v the one of GoString), so that
+// no verb prints the private key by reflection.
+func (rtp RSSTorrentParams) Format(state fmt.State, verb rune) {
+	formatRedacted(state, verb, rtp.String(), rtp.GoString())
+}
+
 // SetRSSAutoDownloadingRule creates or updates an auto-downloading rule. Its torrent options are
 // rule.TorrentParams (nil: the server defaults). An empty ruleName is not refused: the server creates (or
 // updates) a rule named "" (qBittorrent 5.0.0 to 5.0.3 trim the name first). TorrentParams are checked as by
@@ -762,7 +799,8 @@ func (rtp RSSTorrentParams) MarshalJSON() ([]byte, error) {
 // so are the share limits the server would misread (a seeding time limit below a minute, read as 0 and reached at
 // once; a negative limit other than the no limit and global limit sentinels; a ratio limit that is not a finite
 // number), as by ShareLimits, a speed limit above 2147483647 bytes/s, and SSL parameters that are not PEM encoded
-// (the server drops them; "", no SSL parameters, is accepted). A SkipChecking or SeedMode set alone is sent in
+// as TorrentSSLParameters requires them (the server drops a certificate or a private key it cannot load, and
+// stores the Diffie-Hellman parameters as sent; "", no SSL parameters, is accepted). A SkipChecking or SeedMode set alone is sent in
 // both keys (qBittorrent ≤ 5.2 reads skip_checking, ≥ 5.3 seed_mode). Priority and IgnoreDays beyond a 32 bits
 // int (read as 0 by the server) are refused.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-auto-downloading-rule
@@ -811,18 +849,18 @@ func (c *Client) SetRSSAutoDownloadingRule(ctx context.Context, ruleName string,
 		}
 		// as TorrentSSLParameters, but for "" (no SSL parameters: the value the server sends back)
 		for _, value := range []struct {
-			name      string
-			pem       *string
-			blockType string
+			name       string
+			pem        *string
+			blockTypes []string
 		}{
-			{"SSLCertificate", rule.TorrentParams.SSLCertificate, sslCertificateBlockType},
-			{"SSLPrivateKey", rule.TorrentParams.SSLPrivateKey, ""},
-			{"SSLDHParams", rule.TorrentParams.SSLDHParams, sslDHParamsBlockType},
+			{"SSLCertificate", rule.TorrentParams.SSLCertificate, sslCertificateBlockTypes},
+			{"SSLPrivateKey", rule.TorrentParams.SSLPrivateKey, nil},
+			{"SSLDHParams", rule.TorrentParams.SSLDHParams, sslDHParamsBlockTypes},
 		} {
 			if value.pem == nil || *value.pem == "" {
 				continue
 			}
-			if err = validateSSLPEM(value.name, *value.pem, value.blockType); err != nil {
+			if err = validateSSLPEM(value.name, *value.pem, value.blockTypes); err != nil {
 				err = fmt.Errorf("invalid TorrentParams: %w", err)
 				return
 			}

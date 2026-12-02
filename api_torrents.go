@@ -85,6 +85,22 @@ func escapeURLInvalidCharacters(rawURL string) string {
 	})
 }
 
+// urlTextAsGiven returns the text of a URL of the caller as written: url.URL.String with the path and the fragment
+// as given (RawPath, RawFragment), escaped by escapeURLInvalidCharacters so that they stay valid encodings, which
+// url.URL.String keeps (otherwise it escapes the decoded ones again, writing "(", "!", "*", "'" as %28, %21, %2A,
+// %27, or a %2F as "/", once they hold a space or a non ASCII character). RawQuery and Opaque are written as they
+// are (escape the result with escapeURLInvalidCharacters before sending it).
+func urlTextAsGiven(u *url.URL) string {
+	sent := *u
+	if sent.RawPath != "" {
+		sent.RawPath = escapeURLInvalidCharacters(sent.RawPath)
+	}
+	if sent.RawFragment != "" {
+		sent.RawFragment = escapeURLInvalidCharacters(sent.RawFragment)
+	}
+	return sent.String()
+}
+
 // percentEncodeBytes returns s with every byte for which escape is true replaced by its %XX escape.
 func percentEncodeBytes(s string, escape func(b byte) bool) string {
 	const hexDigits = "0123456789ABCDEF"
@@ -102,11 +118,28 @@ func percentEncodeBytes(s string, escape func(b byte) bool) string {
 	return encoded.String()
 }
 
+// joinHashes joins the hashes of a request (the server splits them on "|"), refusing a hash that is empty or holds
+// "|": torrents/setTags (qBittorrent ≥ 5.1) and torrents/removeTrackers (≥ 5.2) skip the empty parts of the list,
+// reading ["all", ""] as every torrent, while the other actions read it as no torrent. A nil or empty list is sent
+// as an empty parameter (see the methods).
+func joinHashes(hashes []string) (joined string, err error) {
+	for index, hash := range hashes {
+		if hash == "" || strings.Contains(hash, hashListSeparator) {
+			err = fmt.Errorf("hash #%d %q is empty or holds %q", index, hash, hashListSeparator)
+			return
+		}
+	}
+	joined = strings.Join(hashes, hashListSeparator)
+	return
+}
+
 // AllTorrents is the special hash that targets every torrent of the server: pass []string{AllTorrents}
 // as the hashes of the methods that change several torrents (start, stop, delete, recheck, reannounce,
 // limit and share limit setters, tags, category, location, ...). The queue priority methods and the
 // limit getters do not support it; RemoveTorrentTrackers supports it on qBittorrent ≥ 5.1 only, AddTorrentTrackers
-// on qBittorrent ≥ 5.2 only.
+// on qBittorrent ≥ 5.2 only. Every method taking a list of hashes refuses, before any request, a hash that is empty
+// or holds "|" (the server splits the list on "|": some actions skip its empty parts, reading []string{AllTorrents,
+// ""} as every torrent, the others read them as no torrent).
 const AllTorrents = "all"
 
 /*
@@ -955,8 +988,13 @@ func (tts TorrentTrackerStatus) Ptr() *TorrentTrackerStatus {
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#delete-torrents
 func (c *Client) DeleteTorrents(ctx context.Context, hashes []string, deleteFiles bool) (err error) {
 	// build request
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "delete", map[string]string{
-		"hashes":      strings.Join(hashes, hashListSeparator),
+		"hashes":      joinedHashes,
 		"deleteFiles": strconv.FormatBool(deleteFiles),
 	}, nil)
 	if err != nil {
@@ -1778,8 +1816,13 @@ func (c *Client) GetTorrentPiecesHashes(ctx context.Context, hash string) (hashe
 // StopTorrents stops (pauses) one or more torrents.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#pause-torrents
 func (c *Client) StopTorrents(ctx context.Context, hashes []string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "stop", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1798,8 +1841,13 @@ func (c *Client) StopTorrents(ctx context.Context, hashes []string) (err error) 
 // StartTorrents starts (resumes) one or more torrents.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#resume-torrents
 func (c *Client) StartTorrents(ctx context.Context, hashes []string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "start", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1818,8 +1866,13 @@ func (c *Client) StartTorrents(ctx context.Context, hashes []string) (err error)
 // RecheckTorrents rechecks one or more torrents.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#recheck-torrents
 func (c *Client) RecheckTorrents(ctx context.Context, hashes []string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "recheck", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1843,8 +1896,13 @@ func (c *Client) RecheckTorrents(ctx context.Context, hashes []string) (err erro
 // empty tracker URL is refused: the server skips the empty ones, a list of them would announce to every tracker.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#reannounce-torrents
 func (c *Client) ReannounceTorrents(ctx context.Context, hashes []string, trackerURLs []string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	params := map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}
 	if len(trackerURLs) > 0 {
 		escaped := make([]string, len(trackerURLs))
@@ -1875,8 +1933,13 @@ func (c *Client) ReannounceTorrents(ctx context.Context, hashes []string, tracke
 // IncreaseTorrentPriority increases the priority of one or more torrents.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#increase-torrent-priority
 func (c *Client) IncreaseTorrentPriority(ctx context.Context, hashes []string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "increasePrio", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1895,8 +1958,13 @@ func (c *Client) IncreaseTorrentPriority(ctx context.Context, hashes []string) (
 // DecreaseTorrentPriority decreases the priority of one or more torrents.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#decrease-torrent-priority
 func (c *Client) DecreaseTorrentPriority(ctx context.Context, hashes []string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "decreasePrio", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1915,8 +1983,13 @@ func (c *Client) DecreaseTorrentPriority(ctx context.Context, hashes []string) (
 // TopTorrentPriority sets the maximum priority for one or more torrents.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#maximal-torrent-priority
 func (c *Client) TopTorrentPriority(ctx context.Context, hashes []string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "topPrio", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1935,8 +2008,13 @@ func (c *Client) TopTorrentPriority(ctx context.Context, hashes []string) (err e
 // BottomTorrentPriority sets the minimum priority for one or more torrents.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#minimal-torrent-priority
 func (c *Client) BottomTorrentPriority(ctx context.Context, hashes []string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "bottomPrio", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1956,8 +2034,13 @@ func (c *Client) BottomTorrentPriority(ctx context.Context, hashes []string) (er
 // (torrents/toggleSequentialDownload).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#toggle-sequential-download
 func (c *Client) ToggleTorrentSequentialDownload(ctx context.Context, hashes []string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "toggleSequentialDownload", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1977,8 +2060,13 @@ func (c *Client) ToggleTorrentSequentialDownload(ctx context.Context, hashes []s
 // (torrents/toggleFirstLastPiecePrio).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-firstlast-piece-priority
 func (c *Client) ToggleTorrentFirstLastPiecePriority(ctx context.Context, hashes []string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "toggleFirstLastPiecePrio", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -1998,8 +2086,13 @@ func (c *Client) ToggleTorrentFirstLastPiecePriority(ctx context.Context, hashes
 // torrents ignore the queueing limits) (torrents/setForceStart).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-force-start
 func (c *Client) SetTorrentForceStart(ctx context.Context, hashes []string, enabled bool) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setForceStart", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 		"value":  strconv.FormatBool(enabled),
 	}, nil)
 	if err != nil {
@@ -2020,8 +2113,13 @@ func (c *Client) SetTorrentForceStart(ctx context.Context, hashes []string, enab
 // (torrents/setSuperSeeding).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-super-seeding
 func (c *Client) SetTorrentSuperSeeding(ctx context.Context, hashes []string, enabled bool) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setSuperSeeding", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 		"value":  strconv.FormatBool(enabled),
 	}, nil)
 	if err != nil {
@@ -2042,8 +2140,13 @@ func (c *Client) SetTorrentSuperSeeding(ctx context.Context, hashes []string, en
 // torrents (torrents/setAutoManagement).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-automatic-torrent-management
 func (c *Client) SetTorrentAutoManagement(ctx context.Context, hashes []string, enabled bool) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setAutoManagement", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 		"enable": strconv.FormatBool(enabled),
 	}, nil)
 	if err != nil {
@@ -2090,8 +2193,13 @@ func (c *Client) AddTorrentTrackers(ctx context.Context, hashes []string, tiers 
 		err = fmt.Errorf("no tracker URL provided")
 		return
 	}
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "addTrackers", map[string]string{
-		"hash": strings.Join(hashes, hashListSeparator),
+		"hash": joinedHashes,
 		"urls": strings.Join(lines, trackerURLAddSeparator),
 	}, nil)
 	if err != nil {
@@ -2182,6 +2290,10 @@ func (c *Client) RemoveTorrentTrackers(ctx context.Context, hashes []string, tra
 		err = fmt.Errorf("no torrent hash provided")
 		return
 	}
+	if _, err = joinHashes(hashes); err != nil { // before any request
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	escaped := make([]string, len(trackerURLs))
 	var asIs []string // the URLs a server not decoding them (qBittorrent < 5.0.4) can still remove as is
 	for index, trackerURL := range trackerURLs {
@@ -2217,7 +2329,11 @@ const removeTrackersAllTorrents = "*"
 
 // removeTrackersRequest sends torrents/removeTrackers with urls as they are given.
 func (c *Client) removeTrackersRequest(ctx context.Context, hashes []string, urls []string) (err error) {
-	hash := strings.Join(hashes, hashListSeparator)
+	hash, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	if hash == AllTorrents {
 		hash = removeTrackersAllTorrents
 	}
@@ -2251,8 +2367,13 @@ type AddTorrentPeersResult struct {
 // HTTPError.
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#add-peers
 func (c *Client) AddTorrentPeers(ctx context.Context, hashes []string, peers []string) (results map[string]AddTorrentPeersResult, err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "addPeers", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 		"peers":  strings.Join(peers, "|"),
 	}, nil)
 	if err != nil {
@@ -2286,8 +2407,13 @@ const unknownTorrentSpeedLimit = -1
 
 // getTorrentsSpeedLimits is the shared implementation of GetTorrentDownloadLimits and GetTorrentUploadLimits.
 func (c *Client) getTorrentsSpeedLimits(ctx context.Context, methodName string, hashes []string) (limits map[string]Speed, err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, methodName, map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 	}, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -2328,8 +2454,13 @@ func (c *Client) setTorrentsSpeedLimit(ctx context.Context, methodName string, h
 		err = fmt.Errorf("invalid limit: %w", err)
 		return
 	}
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, methodName, map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 		"limit":  limitParameter,
 	}, nil)
 	if err != nil {
@@ -2484,7 +2615,10 @@ func (c *Client) SetTorrentShareLimits(ctx context.Context, hashes []string, lim
 		return
 	}
 	params := limits.getLowLevelRepr()
-	params["hashes"] = strings.Join(hashes, hashListSeparator)
+	if params["hashes"], err = joinHashes(hashes); err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setShareLimits", params, nil)
 	if err != nil {
 		err = fmt.Errorf("building request failed: %w", err)
@@ -2505,8 +2639,13 @@ func (c *Client) SetTorrentShareLimits(ctx context.Context, hashes []string, lim
 // meanwhile, and their new SavePath once the move is done (read it back).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#set-torrent-location
 func (c *Client) SetTorrentLocation(ctx context.Context, hashes []string, location string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setLocation", map[string]string{
-		"hashes":   strings.Join(hashes, hashListSeparator),
+		"hashes":   joinedHashes,
 		"location": location,
 	}, nil)
 	if err != nil {
@@ -2531,8 +2670,13 @@ func (c *Client) SetTorrentCategory(ctx context.Context, hashes []string, catego
 	if err = validateCategoryNameRules(category); err != nil {
 		return
 	}
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setCategory", map[string]string{
-		"hashes":   strings.Join(hashes, hashListSeparator),
+		"hashes":   joinedHashes,
 		"category": category,
 	}, nil)
 	if err != nil {
@@ -2907,8 +3051,13 @@ func (c *Client) AddTorrentTags(ctx context.Context, hashes []string, tags []str
 		err = fmt.Errorf("invalid tags: %w", err)
 		return
 	}
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "addTags", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 		"tags":   strings.Join(tags, tagListSeparator),
 	}, nil)
 	if err != nil {
@@ -2954,8 +3103,13 @@ func (c *Client) ClearTorrentTags(ctx context.Context, hashes []string) (err err
 
 // removeTorrentTags is the shared implementation of RemoveTorrentTags and ClearTorrentTags.
 func (c *Client) removeTorrentTags(ctx context.Context, hashes []string, tags string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "removeTags", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 		"tags":   tags,
 	}, nil)
 	if err != nil {
@@ -3128,8 +3282,13 @@ func (c *Client) SetTorrentTags(ctx context.Context, hashes []string, tags []str
 		err = fmt.Errorf("invalid tags: %w", err)
 		return
 	}
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setTags", map[string]string{
-		"hashes": strings.Join(hashes, hashListSeparator),
+		"hashes": joinedHashes,
 		"tags":   strings.Join(tags, tagListSeparator),
 	}, nil)
 	if err != nil {
@@ -3150,8 +3309,13 @@ func (c *Client) SetTorrentTags(ctx context.Context, hashes []string, tags []str
 // SetTorrentComment sets the comment of one or more torrents (the server trims it).
 // Not documented in the wiki (qBittorrent ≥ 5.2, https://github.com/qbittorrent/qBittorrent/pull/23031).
 func (c *Client) SetTorrentComment(ctx context.Context, hashes []string, comment string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, "setComment", map[string]string{
-		"hashes":  strings.Join(hashes, hashListSeparator),
+		"hashes":  joinedHashes,
 		"comment": comment,
 	}, nil)
 	if err != nil {
@@ -3172,8 +3336,10 @@ func (c *Client) SetTorrentComment(ctx context.Context, hashes []string, comment
 // webSeedSchemes are the URL schemes the server accepts for a web seed.
 var webSeedSchemes = []string{"http", "https", "ftp"}
 
-// encodeWebSeedURL checks a web seed URL as the server does and encodes it for a `urls` list (escaped for the
-// second decoding the server does: a percent-escape such as %20 or %2B, or a non ASCII character, reaches it
+// encodeWebSeedURL checks a web seed URL as the server does and encodes it for a `urls` list: its text as written
+// (urlTextAsGiven, as AddNewTorrents sends a URL: the server compares the web seeds as QUrl values, where "(" and
+// %28 differ), the characters a URI cannot contain escaped (the server parses it in strict mode), then escaped for
+// the second decoding the server does (a percent-escape such as %20 or %2B, or a non ASCII character, reaches it
 // intact).
 func encodeWebSeedURL(webSeed *url.URL) (encoded string, err error) {
 	if webSeed == nil {
@@ -3188,13 +3354,13 @@ func encodeWebSeedURL(webSeed *url.URL) (encoded string, err error) {
 		err = fmt.Errorf("web seed URL %q: missing host", redactedURL(webSeed.String()))
 		return
 	}
-	encoded = webSeed.String()
+	encoded = urlTextAsGiven(webSeed)
 	if strings.Contains(encoded, webSeedURLListSeparator) {
-		// the server would decode an escaped "|" and reject the URL (not a valid URL)
+		// a "|" written as is (RawQuery, Opaque): the server would decode it and reject the URL (not a valid URL)
 		err = fmt.Errorf("web seed URL %q: contains %q (escape it as %%7C)", redactedURL(encoded), webSeedURLListSeparator)
 		return
 	}
-	encoded = escapeURLForDoubleDecoding(encoded)
+	encoded = escapeURLForDoubleDecoding(escapeURLInvalidCharacters(encoded))
 	return
 }
 
@@ -3214,14 +3380,23 @@ func encodeWebSeedURLs(webSeeds []*url.URL) (encoded string, err error) {
 	return
 }
 
-// AddTorrentWebSeeds adds web seeds (http, https or ftp URLs) to a torrent.
+// AddTorrentWebSeeds adds web seeds (http, https or ftp URLs) to a torrent. The server compares the web seeds as
+// QUrl values ("(" and %28 differ): every web seed method sends a URL as written (its path and fragment as given,
+// RawPath and RawFragment, the characters a URI cannot contain escaped, as AddNewTorrents), not as url.URL.String
+// rewrites it ("(", "!", "*", "'" as %28, %21, %2A, %27, %2F as "/", once the path holds a space or a non ASCII
+// character); a "|" written as is (RawQuery) is refused. The web seeds of a .torrent file are held as libtorrent
+// escaped them ("'" as %27, "%" as %25, "?" as %3F, a space as %20, ...): to find them, use the URLs
+// GetTorrentWebSeeds returns rather than the text of the file.
 // Not documented in the wiki (qBittorrent ≥ 5.1).
 func (c *Client) AddTorrentWebSeeds(ctx context.Context, hash string, webSeeds []*url.URL) (err error) {
 	err = c.torrentWebSeedsRequest(ctx, "addWebSeeds", hash, webSeeds)
 	return
 }
 
-// RemoveTorrentWebSeeds removes web seeds from a torrent (unknown URLs are ignored).
+// RemoveTorrentWebSeeds removes web seeds from a torrent (unknown URLs are ignored; see AddTorrentWebSeeds for the
+// URL text). A web seed of the .torrent file whose URL libtorrent escaped (a space, a non ASCII character, "'",
+// ...) leaves the list of the server but stays in libtorrent (every v5 version: qBittorrent asks libtorrent to
+// remove the decoded text): it is listed again at the next change of the web seeds of the torrent.
 // Not documented in the wiki (qBittorrent ≥ 5.1).
 func (c *Client) RemoveTorrentWebSeeds(ctx context.Context, hash string, webSeeds []*url.URL) (err error) {
 	err = c.torrentWebSeedsRequest(ctx, "removeWebSeeds", hash, webSeeds)
@@ -3249,9 +3424,10 @@ func (c *Client) torrentWebSeedsRequest(ctx context.Context, methodName, hash st
 	return
 }
 
-// EditTorrentWebSeed replaces the web seed origURL of a torrent by newURL. An origURL the torrent does not
-// have gives a 409 HTTPError, unless newURL equals origURL (as QUrl values): the server then changes nothing
-// and succeeds without checking it.
+// EditTorrentWebSeed replaces the web seed origURL of a torrent by newURL (see AddTorrentWebSeeds for the URL text,
+// and RemoveTorrentWebSeeds for the web seeds of the .torrent file that libtorrent escaped: origURL comes back).
+// An origURL the torrent does not have gives a 409 HTTPError, unless newURL equals origURL (as QUrl values): the
+// server then changes nothing and succeeds without checking it.
 // Not documented in the wiki (qBittorrent ≥ 5.1).
 func (c *Client) EditTorrentWebSeed(ctx context.Context, hash string, origURL, newURL *url.URL) (err error) {
 	encodedOrig, err := encodeWebSeedURL(origURL)
@@ -3312,8 +3488,13 @@ func (c *Client) SetTorrentDownloadPath(ctx context.Context, hashes []string, do
 
 // torrentPathRequest is the shared implementation of SetTorrentSavePath and SetTorrentDownloadPath.
 func (c *Client) torrentPathRequest(ctx context.Context, methodName string, hashes []string, path string) (err error) {
+	joinedHashes, err := joinHashes(hashes)
+	if err != nil {
+		err = fmt.Errorf("invalid hashes: %w", err)
+		return
+	}
 	req, err := c.requestBuild(ctx, "POST", torrentsAPIName, methodName, map[string]string{
-		"id":   strings.Join(hashes, hashListSeparator),
+		"id":   joinedHashes,
 		"path": path,
 	}, nil)
 	if err != nil {
@@ -3350,7 +3531,7 @@ const (
 type TorrentSSLParameters struct {
 	Certificate string `json:"ssl_certificate"` // PEM encoded certificate ("CERTIFICATE" block)
 	PrivateKey  string `json:"ssl_private_key"` // PEM encoded private key of the certificate (the server sends RSA keys back as a PKCS #1 "RSA PRIVATE KEY" block, whatever format they were set in). This is a secret.
-	DHParams    string `json:"ssl_dh_params"`   // PEM encoded Diffie-Hellman parameters ("DH PARAMETERS" block), stored as is by the server
+	DHParams    string `json:"ssl_dh_params"`   // PEM encoded Diffie-Hellman parameters ("DH PARAMETERS" or "X9.42 DH PARAMETERS" block), stored as is by the server
 }
 
 // String prints the parameters with the private key printed as "[redacted]" when not empty.
@@ -3373,13 +3554,14 @@ func (tsp TorrentSSLParameters) Format(state fmt.State, verb rune) {
 // HTTPError when one of them cannot be loaded).
 func (tsp TorrentSSLParameters) validate() (err error) {
 	for _, value := range []struct {
-		name, pem, blockType string
+		name, pem  string
+		blockTypes []string
 	}{
-		{"Certificate", tsp.Certificate, sslCertificateBlockType},
-		{"PrivateKey", tsp.PrivateKey, ""},
-		{"DHParams", tsp.DHParams, sslDHParamsBlockType},
+		{"Certificate", tsp.Certificate, sslCertificateBlockTypes},
+		{"PrivateKey", tsp.PrivateKey, nil},
+		{"DHParams", tsp.DHParams, sslDHParamsBlockTypes},
 	} {
-		if err = validateSSLPEM(value.name, value.pem, value.blockType); err != nil {
+		if err = validateSSLPEM(value.name, value.pem, value.blockTypes); err != nil {
 			return
 		}
 	}
@@ -3387,22 +3569,24 @@ func (tsp TorrentSSLParameters) validate() (err error) {
 }
 
 // PEM block types of the SSL parameters of a torrent (a private key has several: "PRIVATE KEY", "RSA PRIVATE
-// KEY", "EC PRIVATE KEY", ...).
-const (
-	sslCertificateBlockType = "CERTIFICATE"
-	sslDHParamsBlockType    = "DH PARAMETERS"
+// KEY", "EC PRIVATE KEY", ...). Diffie-Hellman parameters are "DH PARAMETERS" (PKCS #3, `openssl dhparam`) or
+// "X9.42 DH PARAMETERS" (`openssl dhparam -dsaparam` of OpenSSL 3): the server stores them as is (it only requires
+// them not empty) and OpenSSL loads both.
+var (
+	sslCertificateBlockTypes = []string{"CERTIFICATE"}
+	sslDHParamsBlockTypes    = []string{"DH PARAMETERS", "X9.42 DH PARAMETERS"}
 )
 
-// validateSSLPEM checks that value, the SSL parameter name of a torrent, is a PEM block of blockType (any type
-// when blockType is empty).
-func validateSSLPEM(name, value, blockType string) (err error) {
+// validateSSLPEM checks that value, the SSL parameter name of a torrent, is a PEM block of one of blockTypes (any
+// type when there is none).
+func validateSSLPEM(name, value string, blockTypes []string) (err error) {
 	block, _ := pem.Decode([]byte(value))
 	if block == nil {
 		err = fmt.Errorf("%s is not PEM encoded", name)
 		return
 	}
-	if blockType != "" && block.Type != blockType {
-		err = fmt.Errorf("%s is a %q PEM block, expected %q", name, block.Type, blockType)
+	if len(blockTypes) > 0 && !slices.Contains(blockTypes, block.Type) {
+		err = fmt.Errorf("%s is a %q PEM block, expected %q", name, block.Type, strings.Join(blockTypes, `" or "`))
 	}
 	return
 }
@@ -3660,7 +3844,10 @@ type TorrentMetadataTracker struct {
 // source, even a failed one. The library percent-encodes the characters a URI cannot contain (spaces, non ASCII
 // characters, "|", ...), which gives the same magnet URI or URL; AddNewTorrents sends an http(s) URL parsed from
 // source (url.Parse) as the same text, but for an upper case scheme (lowered by url.Parse), an empty fragment
-// (dropped) and the characters url.URL escapes in a user information ("'", "(", ...).
+// (dropped), a second "#" in the fragment (escaped as %23), spaces ending the source (trimmed by
+// FetchTorrentMetadata, kept by url.Parse and sent as %20), lower case percent-escapes in the host (written in
+// upper case) and the characters url.URL escapes in a user information ("'", "(", ...): for these, add
+// metadata.MagnetURI() instead.
 // qBittorrent 5.2.0 to 5.3.0 decodes the percent-escapes of source a second time (fixed in 5.3.1): there, an
 // escape encoding a magnet or URL delimiter (%26 for "&", %2B for "+", %25 for "%", ...) is turned into that
 // delimiter, and AddNewTorrents does not match an http(s) source holding a percent-escape (its own, or one the
@@ -3892,17 +4079,9 @@ func torrentAddGeneratePayload(files map[string][]byte, urls []*url.URL, options
 		}
 		if tURL.Scheme != magnetURIScheme {
 			// sent as FetchTorrentMetadata sends it (the same URL): qBittorrent ≥ 5.3.1 finds the metadata it holds for
-			// an http(s) source by the exact text (the spaces, non ASCII characters, "|", ... RawQuery holds as is).
-			// The path and the fragment as given (RawPath, RawFragment), escaped the same way: url.URL.String
-			// escapes the decoded ones otherwise ("'", "(", "!", ... once they hold a space or a non ASCII character)
-			sent := *tURL
-			if sent.RawPath != "" {
-				sent.RawPath = escapeURLInvalidCharacters(sent.RawPath)
-			}
-			if sent.RawFragment != "" {
-				sent.RawFragment = escapeURLInvalidCharacters(sent.RawFragment)
-			}
-			encoded = escapeURLInvalidCharacters(sent.String())
+			// an http(s) source by the exact text (the spaces, non ASCII characters, "|", ... RawQuery holds as is),
+			// the path and the fragment as given (see urlTextAsGiven)
+			encoded = escapeURLInvalidCharacters(urlTextAsGiven(tURL))
 		}
 		strURLs[index] = encoded
 	}

@@ -68,6 +68,7 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `New` set its cookie jar on the `http.Client` of `WithHTTPClient`, and redirects were followed | `New` works on a shallow copy of it (never modified) and refuses the redirects unless it has its own `CheckRedirect` (a login is never redirected) | Behaviour. Use the URL the server redirects to as the endpoint. A jar set on the given client is used as is: the `Client`s sharing it share their server sessions. |
 | Default `User-Agent: github.com/hekmon/go-qbittorrent-webapi` | `github.com/hekmon/go-qbittorrent-webapi/v2` | Behaviour, follows the module path. `WithUserAgent` still overrides it. |
 | `202 Accepted` returned as `HTTPError(202)` | `202` is a success | Behaviour (qBittorrent ≥ 5.2 answers `202` to asynchronous operations, e.g. adding a torrent by URL). |
+| `Client` comparable (`==`, map key) | `Client` not comparable | It holds locks and its mutable state: use it by pointer (`New` returns a `*Client`), compare the pointers. |
 
 #### Errors
 
@@ -104,6 +105,7 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | A tag containing `,` was sent (the server split it: `"a,b"` acted on the tags `a` and `b`), a category name with a `\n` was created | Refused before any request (`CreateTags`, `DeleteTags`, `AddTorrentTags`, `RemoveTorrentTags`, `SetTorrentTags`, `AddNewTorrentsOptions.Tags`; `CreateCategory`, `EditCategory`, and `DeleteCategories` for a `\n`) | Behaviour: the server splits the tag lists on `,` (a tag can not contain one) and the category list of `DeleteCategories` on `\n` (such a category could never be deleted). |
 | A category name the server can not store (a `\`, a leading or trailing `/`, `//`) was sent: `AddNewTorrents` added the torrents without category, silently | Refused before any request (`CreateCategory`, `EditCategory`, `SetTorrentCategory`, `AddNewTorrentsOptions.Category`, the RSS rule `TorrentParams.Category`) | Behaviour: the server checks the names (`Session::isValidCategoryName`) and drops an invalid category of the added torrents (also those of the RSS rules), refusing it elsewhere. |
 | `RemoveCategories` | `DeleteCategories` | Renamed (`torrents/removeCategories`): the categories are deleted from the server. |
+| The hash lists were joined as given | A hash that is empty or holds `\|` is refused before any request, by every method taking a list of hashes | Behaviour: the server splits the list on `\|`; `torrents/setTags` and `torrents/removeTrackers` skip its empty parts (`[]string{AllTorrents, ""}` acted on every torrent there), the other actions read them as no torrent. A nil or empty list is sent as before. |
 | `ReannounceTorrents(ctx, hashes)` | `ReannounceTorrents(ctx, hashes, trackerURLs []string)` | Optionally only some trackers (qBittorrent ≥ 5.2): pass `nil` for the v1 behaviour. An empty tracker URL is refused (the server skips it: a list of them would announce to every tracker). |
 | `CreateCategory(ctx, category, savePath string)` | `CreateCategory(ctx, name string, options *CategoryOptions)` | Also the download path (`CategoryDownloadPath`) and, on qBittorrent ≥ 5.3, the share limits: `&CategoryOptions{SavePath: qbtapi.String(savePath)}`. |
 | `EditCategory(ctx, category, savePath string)` | `EditCategory(ctx, name string, options *CategoryOptions)` | Same; on qBittorrent ≥ 5.3 only the non nil options change, older servers still require `SavePath`. `DownloadPath: &qbtapi.CategoryDownloadPath{}` resets a category to the global download path setting. |
@@ -128,7 +130,7 @@ of a renamed method names the server action (e.g. `DeleteCategories` is `torrent
 | `TorrentContent.Name` | `TorrentContent.Path` | Renamed: the path of the file within the torrent (root folder included), as `TorrentMetadataFile.Path`, `RenameTorrentFile` and `DownloadTorrentContentFileByPath` call it. Same wire key (`name`). |
 | `GetTorrentPiecesStates(...) (states []int, err error)` | `(states []PieceState, err error)` | Typed: `PieceStateNotDownloaded` (0), `PieceStateDownloading` (1), `PieceStateDownloaded` (2). |
 | `TorrentContent.Priority int` | `TorrentContent.Priority FilePriority` | Same values, typed. |
-| `TorrentContent.Size int64` | `TorrentContent.Size cunits.Bits` | Typed size: use `.Bytes()` for the byte count. |
+| `TorrentContent.Size int64` | `TorrentContent.Size cunits.Bits` | Typed size: `int64(content.Size.Bytes())` is the byte count (`Bytes` returns a `float64`). |
 | `TorrentTracker.URL *url.URL` | `TorrentTracker.URL string` | The DHT / PeX / LSD pseudo-entries are not URLs, and v1 re-encoded them (`%2A%2A%20%5BDHT%5D...`). Compare with `TorrentTrackerDHT`, `TorrentTrackerPeX`, `TorrentTrackerLSD`; `url.Parse` the others if needed. |
 | `TorrentTracker` comparable (`==`, map key) | `TorrentTracker` not comparable | It holds the announce status of each endpoint (`Endpoints []TorrentTrackerEndpoint`, qBittorrent ≥ 5.2): compare the fields you need (e.g. `URL` and `Tier`), or use `reflect.DeepEqual`. |
 | `TorrentStatePausedDownloading` (`pausedDL`), `TorrentStatePausedUploading` (`pausedUP`) | `TorrentStateStoppedDownloading` (`stoppedDL`), `TorrentStateStoppedUploading` (`stoppedUP`) | v5 renamed the states: v1 never matched a stopped torrent. |
@@ -304,7 +306,8 @@ for every entry.
   pseudo-entries (`TorrentTrackerDHT`, `TorrentTrackerPeX`, `TorrentTrackerLSD`), `SearchPluginsAll`,
   `SearchPluginsEnabled`, `SearchCategoryAll`.
 - **Helpers**: `Int64`, `Float64`, `Duration`, `Bits` (pointer helpers), `Speed.Ptr`; redacting `String`,
-  `GoString` and `Format` on `Cookie` and `TorrentSSLParameters`, `Format` on `ApplicationPreferences`.
+  `GoString` and `Format` on `Cookie`, `TorrentSSLParameters` and `RSSTorrentParams`, `Format` on
+  `ApplicationPreferences`.
 - **Fields**: every preference key sent by qBittorrent 5.0 to 5.3 (106 new `ApplicationPreferences` fields, with
   their version notes); new `AddNewTorrentsOptions` (`DownloadPath`, `UseDownloadPath`, `Stopped`, `AddToTopOfQueue`,
   `StopCondition`, `ContentLayout`, `InactiveSeedingTimeLimit`, `ShareLimitAction`, `ShareLimitsMode`, `ForceStart`,
@@ -593,11 +596,39 @@ for every entry.
   the exact text, did not match them (the `.torrent` file downloaded again, `FilePriorities` refused with a `400`).
   The path and the fragment are now sent as given (`RawPath`, `RawFragment`), escaped as `FetchTorrentMetadata`
   escapes the source: both send the same text for a URL parsed from the source, but for an upper case scheme, an
-  empty fragment and the characters `url.URL` escapes in a user information (documented). On qBittorrent 5.2.0 to
+  empty fragment, a second `#` in the fragment, spaces ending the source (trimmed by `FetchTorrentMetadata`), lower
+  case percent-escapes in the host and the characters `url.URL` escapes in a user information (documented). On qBittorrent 5.2.0 to
   5.3.0, which decode the fetched source once more, such a URL still misses the metadata: add it with
   `TorrentMetadata.MagnetURI()` (documented).
 - A category name holding a `\r` was refused: only the `\n` the server splits the `DeleteCategories` list on is.
   `CloneRSSAutoDownloadingRule` refused the empty rule names, which the server handles: accepted.
+- `BasicAuth`: the rejection guard sent the requests concurrently after any answer but a `401`, the `403` of a
+  banned client IP and the `5xx` or error page of a reverse proxy included, and kept them concurrent once the server
+  session expired: a burst then sent rejected credentials once per request (a changed password got the IP banned,
+  the IP of a proxy banning everyone behind it), each request opening its own session (qBittorrent ≥ 5.3 drops the
+  least recently used one beyond 15, e.g. a browser tab). The requests are sent one at a time until an answer
+  proves that the server accepted the credentials (a success or an error of the API itself), and again whenever
+  the cookie jar no longer holds the session cookie (the server expires it with the session): concurrent requests
+  send the credentials once. A rejection met by a concurrent request is no longer recorded once the credentials
+  were accepted again since it was sent. Documented: the requests sent while the jar holds the cookie of a session
+  the server ended (a restart) each send the credentials, and `NoAuth` opens one session per concurrent request
+  without session.
+- The web seed methods (`AddTorrentWebSeeds`, `RemoveTorrentWebSeeds`, `EditTorrentWebSeed`) sent a URL as
+  `url.URL.String` writes it: once its path held a space or a non ASCII character, `(`, `)`, `!`, `*`, `'` were
+  escaped and `%2F` decoded, another URL for the server, which compares the web seeds as QUrl values: a web seed
+  written so (`Amélie(2001)`) was not removed (`nil` error) nor edited (`409`), and added a second time. They send
+  it as written, as `AddNewTorrents` (the characters a URI cannot contain escaped: a space in the query is no
+  longer refused with a `400`). Documented: the web seeds of a `.torrent` file are held as libtorrent escaped them
+  (use the URLs `GetTorrentWebSeeds` returns), and those libtorrent escaped leave the list of the server but not
+  libtorrent when removed (a server limitation: they come back at the next change of the web seeds).
+- A hash list holding an empty hash (`[]string{AllTorrents, ""}`) acted on every torrent in `SetTorrentTags` and
+  `RemoveTorrentTrackers` (the server skips the empty parts of the list) and on none elsewhere: an empty hash, or one
+  holding `|`, is refused before any request by every method taking a list of hashes.
+- X9.42 Diffie-Hellman parameters (`openssl dhparam -dsaparam`, OpenSSL 3) were refused (`SetTorrentSSLParameters`,
+  `AddNewTorrentsOptions.SSLParameters`, the RSS rule `TorrentParams`): the server stores them as is. The RSS rule
+  documentation said the server drops the SSL parameters it cannot load: only a certificate or a private key; a
+  rule read back with Diffie-Hellman parameters that are not PEM encoded cannot be sent back unchanged
+  (documented).
 
 ### Removed
 

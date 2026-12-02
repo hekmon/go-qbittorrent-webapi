@@ -106,29 +106,34 @@ func (c *Client) requestExecute(request *http.Request, output any, autoAuth bool
 // login): the server checks them when the request has no valid session (none yet, expired, ended), and counts a
 // rejection towards the ban of the client IP. Once a rejection is confirmed (ErrCredentialsRejected), it is
 // recorded in loginRejection, as a rejected login, and returned without sending anything until a Login succeeds.
-// While the client holds no session the server opened for the credentials (basicSession), the requests are sent
-// one at a time under loginLock, so that concurrent requests with rejected credentials are refused once: the
-// first answer that does not refuse them (any answer of the server but a 401) opens the way to concurrent
-// requests. Network and context errors are never kept.
+// Unless the client holds a session the server opened for the credentials (basicSessionHeld), the requests are
+// sent one at a time under loginLock, so that concurrent requests with rejected credentials are refused once: the
+// first answer proving that the server accepted them (basicAuthAttemptLocked) opens the way to concurrent requests.
+// Network and context errors are never kept.
 func (c *Client) basicAuthAttempt(request *http.Request, output any, autoAuth bool) (err error) {
-	if !c.basicSession.Load() {
+	if !c.basicSessionHeld(request.URL) {
 		if err = c.loginLock.acquire(request.Context()); err != nil {
 			err = fmt.Errorf("request not sent: %w", err)
 			return
 		}
-		if !c.basicSession.Load() {
+		if !c.basicSessionHeld(request.URL) {
 			err = c.basicAuthAttemptLocked(request, output, autoAuth)
 			c.loginLock.release()
 			return
 		}
 		c.loginLock.release() // the session was opened while waiting
 	}
-	logins := c.loginsDone()
+	openings := c.basicOpenings.Load()
 	if err = c.requestAttempt(request, output, autoAuth); errors.Is(err, ErrCredentialsRejected) {
 		// the session ended and the server refused the credentials: the next requests wait for the record
-		c.basicSession.Store(false)
+		if c.basicOpenings.Load() == openings {
+			c.basicSession.Store(false)
+		}
 		if c.loginLock.acquire(request.Context()) == nil {
-			if c.loginCount.Load() == logins { // not after a Login that succeeded since
+			// not after a Login or an answer accepting the credentials since the request was sent (the password
+			// changed back): the rejection would be stale
+			if c.basicOpenings.Load() == openings {
+				c.basicSession.Store(false)
 				c.loginRejection = fmt.Errorf("%s: %w", apiMethod(request.URL), err)
 			}
 			c.loginLock.release()
@@ -138,21 +143,60 @@ func (c *Client) basicAuthAttempt(request *http.Request, output any, autoAuth bo
 }
 
 // basicAuthAttemptLocked sends a request carrying the Basic credentials of BasicAuth (loginLock held), unless the
-// server rejected them (loginRejection), and records the outcome (see basicAuthAttempt).
+// server rejected them (loginRejection), and records the outcome (see basicAuthAttempt). Only an answer proving
+// that the server accepted the credentials opens the session (openBasicSession): a success, or an error of the API
+// itself (acceptedCredentialsError), which qBittorrent ≥ 5.2 answers only once the request has a session
+// (WebApplication::processRequest: the Host header and CSRF checks answer 401, the Basic credentials a 401 or the
+// 403 of a banned IP, before any API error). Not a 403 (a ban, a missing session, an AccessDenied error: the same
+// status), a 5xx, a page or a network error: they come from something else than an accepting server. The
+// answer to auth/logout opens nothing (its session is ended, Logout closes basicSession).
 func (c *Client) basicAuthAttemptLocked(request *http.Request, output any, autoAuth bool) (err error) {
 	if c.loginRejection != nil {
 		err = fmt.Errorf("credentials rejected earlier, not sent again (call Login to retry): %w", c.loginRejection)
 		return
 	}
 	err = c.requestAttempt(request, output, autoAuth)
-	var httpErr HTTPError
 	switch {
 	case errors.Is(err, ErrCredentialsRejected):
 		c.loginRejection = fmt.Errorf("%s: %w", apiMethod(request.URL), err)
-	case err == nil, errors.As(err, &httpErr) && httpErr.StatusCode != http.StatusUnauthorized:
-		c.basicSession.Store(true) // an answer of the server (or of what stands in front of it) not refusing them
+	case isLogoutRequest(request.URL):
+	case err == nil, errors.As(err, new(acceptedCredentialsError)):
+		// the http.Client stored the cookie of the session in the jar before returning the answer: the requests
+		// waiting for loginLock find it. An accepting answer leaving no session cookie in the jar (a reverse proxy
+		// removing it, a cookie the jar refuses) makes the jar check of basicSessionHeld pointless
+		c.basicCookieless.Store(!c.jarHoldsSessionCookie(request.URL))
+		c.openBasicSession()
 	}
 	return
+}
+
+// openBasicSession records that the client holds a session the server opened for the Basic credentials (an
+// accepting answer, a successful Login), counted by basicOpenings.
+func (c *Client) openBasicSession() {
+	c.basicOpenings.Add(1)
+	c.basicSession.Store(true)
+}
+
+// basicSessionHeld reports whether the BasicAuth requests to requestURL may be sent concurrently: the server
+// accepted the credentials (basicSession) and the jar still holds the cookie of the session it opened for them.
+// The server sets the expiry of that cookie no later than the end of the session (the cookie expires the WebUI
+// session timeout after its last refresh, the session that timeout after its last request), so the jar holds no
+// cookie once the session expired (with the clocks of the client and the server agreeing): the next request opens
+// a new session alone, checking the credentials once. When the accepting answers left no session cookie in the jar
+// (basicCookieless), basicSession decides alone.
+func (c *Client) basicSessionHeld(requestURL *url.URL) bool {
+	return c.basicSession.Load() && (c.basicCookieless.Load() || c.jarHoldsSessionCookie(requestURL))
+}
+
+// jarHoldsSessionCookie reports whether the jar holds a session cookie (isSessionCookie) for requestURL (the jar
+// drops the expired cookies).
+func (c *Client) jarHoldsSessionCookie(requestURL *url.URL) bool {
+	for _, cookie := range c.client.Jar.Cookies(requestURL) {
+		if c.isSessionCookie(cookie.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 // apiMethod returns the API method ("scope/action", e.g. "torrents/add") of a request URL built by
@@ -164,6 +208,11 @@ func apiMethod(requestURL *url.URL) string {
 // isLoginRequest reports whether a request URL is the one of auth/login.
 func isLoginRequest(requestURL *url.URL) bool {
 	return strings.HasSuffix(requestURL.Path, "/"+path.Join(apiPrefix, authenticationAPIName, "login"))
+}
+
+// isLogoutRequest reports whether a request URL is the one of auth/logout.
+func isLogoutRequest(requestURL *url.URL) bool {
+	return strings.HasSuffix(requestURL.Path, "/"+path.Join(apiPrefix, authenticationAPIName, "logout"))
 }
 
 // requestAttempt is requestExecute without the API method prefix of the errors (the retry after an automatic
@@ -247,7 +296,11 @@ func (c *Client) requestAttempt(request *http.Request, output any, autoAuth bool
 		}
 		return
 	default:
-		err = newHTTPError(response)
+		httpErr := newHTTPError(response)
+		err = httpErr
+		if isTextPlainResponse(response) && acceptedCredentialsStatuses[response.StatusCode] {
+			err = acceptedCredentialsError{httpErr} // see basicAuthAttemptLocked
+		}
 		return
 	}
 	// handle body
@@ -533,6 +586,28 @@ type missingSessionError struct {
 
 func (mse missingSessionError) Unwrap() error {
 	return mse.HTTPError
+}
+
+// acceptedCredentialsStatuses are the statuses of the errors qBittorrent ≥ 5.2 answers (text/plain) only once the
+// request has a session (WebApplication::processAPIRequest: an unknown endpoint or object, a method not allowed,
+// the BadParams, Conflict, NotFound and BadData API errors), so after accepting its Basic credentials. Its HTTP
+// layer answers a malformed request 400 without a Content-Type, never text/plain.
+var acceptedCredentialsStatuses = map[int]bool{
+	http.StatusBadRequest:           true,
+	http.StatusNotFound:             true,
+	http.StatusMethodNotAllowed:     true,
+	http.StatusConflict:             true,
+	http.StatusUnsupportedMediaType: true,
+}
+
+// acceptedCredentialsError is a text/plain error answer whose status is one of acceptedCredentialsStatuses: the
+// HTTPError of the server (same message, found by errors.As), marked for basicAuthAttemptLocked.
+type acceptedCredentialsError struct {
+	HTTPError
+}
+
+func (ace acceptedCredentialsError) Unwrap() error {
+	return ace.HTTPError
 }
 
 // isTextPlainResponse reports whether a response is text/plain, as every error answer of qBittorrent.

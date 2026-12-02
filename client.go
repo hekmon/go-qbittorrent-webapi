@@ -276,10 +276,13 @@ type Client struct {
 	// the server rejected, nil once a login succeeds: while it is set, the automatic logins and the BasicAuth
 	// requests return it without a request
 	loginRejection error
-	// basicSession (BasicAuth) reports whether the client holds a session the server opened for its credentials
-	// (set by an answer not refusing them, cleared by a rejection and by Logout): while it is not, the requests carrying them are
-	// sent one at a time under loginLock (see basicAuthAttempt)
-	basicSession atomic.Bool
+	// basicSession (BasicAuth) reports whether the server accepted the credentials of the client (set by an answer
+	// proving it and by a successful Login, counted by basicOpenings; cleared by a rejection and by Logout): unless
+	// it is set and the jar holds a session cookie (basicCookieless: the accepting answers left none, the jar is not
+	// checked), the requests carrying them are sent one at a time under loginLock (see basicAuthAttempt)
+	basicSession    atomic.Bool
+	basicOpenings   atomic.Uint64
+	basicCookieless atomic.Bool
 	// lastLogin (guarded by loginLock) holds the cookies of the login in progress (see requestSend)
 	lastLogin loginCookies
 	// sessionCookieNames (guarded by sessionCookieLock: written by the successful logins, read by every request
@@ -482,10 +485,21 @@ func APIKeyAuth(key string) Auth {
 // Each rejected attempt counts towards the server ban of the client IP (WebUI "ban client after consecutive
 // failures", 5 failures by default): once the server rejected the credentials, the client sends them no more,
 // every request (Logout included) failing with that rejection (ErrCredentialsRejected too) without being sent,
-// until an explicit Login call succeeds, as the automatic logins of PasswordAuth. Until the server first accepted
-// the credentials (and again after a rejection or a Logout), the requests are sent one at a time, so that concurrent requests
-// send rejected credentials once; a request sent after the session the server opened ended can still meet a
-// rejection of its own. Network and context errors are not kept.
+// until an explicit Login call succeeds, as the automatic logins of PasswordAuth. While the client holds no session
+// the server opened for the credentials, the requests are sent one at a time, so that concurrent requests send
+// the credentials once (rejected credentials once, a single new session otherwise): until an answer proves that
+// the server accepted them (a success, an error of the API itself such as a 404 or a 409, a Login; not a 403, which
+// may be the ban of the client IP, a 5xx or the page of a reverse proxy), again after a rejection or a Logout, and
+// whenever the cookie jar no longer holds the session cookie (the server expires it with the session, after the
+// WebUI session timeout without request). When the accepting answers leave no session cookie in the jar (a
+// reverse proxy removing it), the requests run concurrently once the credentials were accepted. Network and
+// context errors are not kept.
+//
+// The requests sent while the jar still holds the cookie of a session the server ended (a server restart, a
+// session qBittorrent ≥ 5.3 dropped beyond its 15 sessions limit, clocks of the client and the server apart) run
+// concurrently: each one sends the credentials, opening a session of its own, and with a changed password each
+// in-flight one counts towards the ban (the later ones are refused). PasswordAuth sends a single login whatever the
+// number of concurrent requests: prefer it for long-running concurrent programs.
 func BasicAuth(user, password string) Auth {
 	return Auth{mode: authModeBasic, user: user, secret: &password}
 }
@@ -495,7 +509,9 @@ func BasicAuth(user, password string) Auth {
 // require authentication, requests fail with a 403 HTTPError. The server still opens a session for the client
 // and sets its cookie, which the client keeps: once the bypass is turned off, the requests keep working until
 // that session ends (after the WebUI session timeout without any request, a Logout or a server restart), then
-// fail with a 403 HTTPError.
+// fail with a 403 HTTPError. The requests sent concurrently without a session (the first ones of the client, or
+// once its session ended) each open a session on the server: qBittorrent ≥ 5.3 keeps 15 at most, dropping the
+// least recently used one (e.g. the session of a browser tab or of another program); send one request first.
 func NoAuth() Auth {
 	return Auth{mode: authModeNone}
 }

@@ -133,6 +133,10 @@ cleanup() {
 		for name in $names; do
 			echo "  $name  $(docker port "$name" 2>/dev/null | head -n 1)"
 		done
+		# the servers of --no-internet publish no port (the relay forwards them): their addresses
+		for i in "${!ports[@]}"; do
+			echo "  qBittorrent ${versions[i]}: http://127.0.0.1:${ports[i]}"
+		done
 		echo "remove them with: docker rm -f $names${networks:+ && docker network rm $networks}"
 	else
 		# shellcheck disable=SC2086 # the names hold no space: one argument each
