@@ -166,7 +166,9 @@ func (c *Client) basicAuthAttemptLocked(request *http.Request, output any, autoA
 		// waiting for loginLock find it. An answer leaving no session cookie proves nothing: it comes from something
 		// else (the text/plain "404 page not found" of a reverse proxy written in Go while the server restarts, a
 		// text of a proxy answering an endpoint whose result is a text), or the session cookie does not reach the
-		// jar (a reverse proxy removing it): the requests stay one at a time, each one opening a session
+		// jar (a reverse proxy removing it): the requests stay one at a time, each one opening a session. The jar
+		// may already hold the cookie of an ended session (a jar given with WithHTTPClient, a Logout answered by a
+		// reverse proxy page): such an answer then opens the session too, a residual the BasicAuth godoc documents
 		c.openBasicSession()
 	}
 	return

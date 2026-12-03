@@ -124,6 +124,9 @@ func (c *Client) loginLocked(ctx context.Context, endReplaced bool) (err error) 
 		err = fmt.Errorf("building request failed: %w", err)
 		return
 	}
+	// the cookies of the login (lastLogin, read by adoptLoginSession) never outlive it: they hold the session ID
+	// and the cookies of a reverse proxy, which a Client printed by value would show
+	defer func() { c.lastLogin = loginCookies{} }()
 	// execute auth request (a confirmed 401 is ErrCredentialsRejected, see requestAttempt): its error names the
 	// API method, it is returned as is (the automatic login wraps it in the error of the request needing it)
 	var output string
@@ -198,6 +201,8 @@ func (c *Client) endSession(ctx context.Context, name, value string) {
 // Logout ends the cookie session of the client on the server (auth/logout).
 //   - PasswordAuth: recommended before exiting to leave a clean server state. A later request logs in again.
 //   - BasicAuth, NoAuth: ends the session the server opened for the client; a later request opens a new one.
+//     BasicAuth sends the credentials with Logout too: without a session the server checks them (opening a
+//     session, ended at once), and changed credentials fail with ErrCredentialsRejected (one failed attempt).
 //   - APIKeyAuth: returns ErrNoLoginSession (an API key session has no end: delete or rotate the key instead).
 //
 // Logout without a session succeeds (nothing to end: a client that sent no request yet, an expired session, a

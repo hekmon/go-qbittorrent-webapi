@@ -214,7 +214,7 @@ func (slm ShareLimitsMode) Ptr() *ShareLimitsMode {
 // All values will be automatically url encoded and so does not need pre encoding.
 type TorrentListFilters struct {
 	State       *FilterState    // Filter torrent list by state
-	Category    *string         // Get torrents with the given category (empty string means "without category"; nil parameter means "any category").
+	Category    *string         // Get torrents with the given category and its subcategories ("a/b" for "a": always on qBittorrent ≥ 5.2, only while subcategories are enabled before, see ServerState.UseSubcategories; compare TorrentInfo.Category for an exact match). Empty string means "without category"; nil parameter means "any category".
 	Tag         *string         // Get torrents with the given tag (empty string means "without tag"; nil parameter means "any tag")
 	Sort        *TorrentSortKey // Sort torrents by the given key (TorrentSortKeyName, TorrentSortKeyAddedOn, ...)
 	ReverseSort *bool           // Enable reverse sorting. Defaults to false.
@@ -2239,7 +2239,8 @@ func (te TorrentTrackerEdit) validate() (err error) {
 
 // EditTorrentTracker changes the URL and/or the tier of the tracker trackerURL of a torrent (torrents/editTracker).
 // The tracker URL is sent both as `origUrl` (qBittorrent < v5.2) and `url` (qBittorrent ≥ v5.2). The server
-// compares the URLs as QUrl values and stores the new URL normalized by QUrl::toString (the percent-escapes
+// compares the URLs as QUrl values (every tracker of the torrent equal to trackerURL is replaced, the
+// replacements merged into one) and stores the new URL normalized by QUrl::toString (the percent-escapes
 // of characters it can show are decoded, e.g. `my%20file` is stored as `my file`): read the trackers back for
 // the exact stored URL. An unknown trackerURL gives a 409 HTTPError, a new URL the torrent already has too. A
 // new URL equal to trackerURL (as QUrl values) changes nothing and succeeds, even for an unknown trackerURL
@@ -2283,7 +2284,8 @@ func (c *Client) EditTorrentTracker(ctx context.Context, hash string, trackerURL
 // the URLs a second time and qBittorrent 5.0.0 to 5.0.3 does not: the library escapes them for the former
 // and, for a single torrent, sends again as is the URLs (with a percent-escape or a non ASCII character) the
 // torrent still has afterwards (one more request to list its trackers). qBittorrent 5.0.0 to 5.0.3 cannot
-// remove a URL containing "|".
+// remove a URL containing "|", and the first, escaped, request also removes there a tracker of the torrent
+// whose URL is that escaped text (e.g. `a%252Bb` when removing `a%2Bb`, `%C3%A9` when removing `é`).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#remove-trackers
 func (c *Client) RemoveTorrentTrackers(ctx context.Context, hashes []string, trackerURLs []string) (err error) {
 	if len(hashes) == 0 {
@@ -3270,8 +3272,9 @@ func (c *Client) ExportTorrent(ctx context.Context, hash string) (torrentFile []
 */
 
 // SetTorrentTags replaces the tags of one or more torrents by tags: the tags the torrents do not have yet
-// are added (and created if needed), the others are removed. An empty tags removes every tag. A tag containing
-// "," is refused (the server splits the list on it).
+// are added (and created if needed), the others are removed. An empty tags removes every tag, and so does a
+// list of blank tags (" ", trimmed by the server). A tag containing "," is refused (the server splits the list
+// on it).
 // Not documented in the wiki (qBittorrent ≥ 5.1).
 func (c *Client) SetTorrentTags(ctx context.Context, hashes []string, tags []string) (err error) {
 	if err = validateTags(tags); err != nil {
@@ -3837,10 +3840,11 @@ type TorrentMetadataTracker struct {
 // qBittorrent 5.2, which 5.3 answers with a 415 HTTPError), nor a magnet URI whose peers never answer. The
 // metadata then stays on the server, held for the session of the client, ready for AddNewTorrents (with the
 // same source or metadata.MagnetURI(), see there) or SaveTorrentMetadata, until an AddNewTorrents of that
-// source, even a failed one. The library percent-encodes the characters a URI cannot contain (spaces, non ASCII
-// characters, "|", ...), which gives the same magnet URI or URL; AddNewTorrents sends an http(s) URL parsed from
-// source (url.Parse) as the same text, but for an upper case scheme (lowered by url.Parse), an empty fragment
-// (dropped), a second "#" in the fragment (escaped as %23), spaces ending the source (trimmed by
+// source, even a failed one (except one whose FilePriorities the server refuses with a 400 HTTPError). The
+// library percent-encodes the characters a URI cannot contain (spaces, non ASCII characters, "|", ...), which
+// gives the same magnet URI or URL; AddNewTorrents sends an http(s) URL parsed from source (url.Parse) as the
+// same text, but for an upper case scheme (lowered by url.Parse), an empty fragment (dropped), a second "#" in
+// the fragment (escaped as %23), spaces ending the source (trimmed by
 // FetchTorrentMetadata, kept by url.Parse and sent as %20), lower case percent-escapes in the host (written in
 // upper case) and the characters url.URL escapes in a user information ("'", "(", ...): for these, add
 // metadata.MagnetURI() instead.

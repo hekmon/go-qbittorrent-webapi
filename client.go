@@ -509,19 +509,26 @@ func APIKeyAuth(key string) Auth {
 // the server opened for the credentials, the requests are sent one at a time, so that the server checks the
 // credentials of concurrent requests once (rejected credentials once, a single new session otherwise): until an
 // answer of the server proves that it accepted them (a success or an error of the API itself such as a 404 or a 409,
-// both carrying the cookie of the session the server opened; a Login), again after a rejection or a Logout, and
-// whenever the cookie jar no longer holds the session cookie (the server expires it with the session, after the
-// WebUI session timeout without request). An answer without the session cookie proves nothing: not a 403 (which may
-// be the ban of the client IP), a 5xx, the page or the text of a reverse proxy (e.g. the "404 page not found" of a
-// proxy written in Go while the server restarts). Behind a reverse proxy removing the session cookie, the requests
-// stay one at a time (each one opens a session on the server). Network and context errors are not kept.
+// after which the cookie jar holds a session cookie: the server sets the cookie of the session it opened; a Login),
+// again after a rejection or a Logout, and whenever the cookie jar no longer holds the session cookie (the server
+// expires it with the session, after the WebUI session timeout without request). An answer leaving no session
+// cookie in the jar proves nothing: not a 403 (which may be the ban of the client IP), a 5xx, the page or the text
+// of a reverse proxy (e.g. the "404 page not found" of a proxy written in Go while the server restarts). Behind a
+// reverse proxy removing the session cookie, the requests stay one at a time (each one opens a session on the
+// server: qBittorrent ≥ 5.3 keeps 15 at most, dropping the least recently used one, e.g. the session of a browser
+// tab). Network and context errors are not kept.
 //
 // The requests sent while the jar still holds the cookie of a session the server ended (a server restart, a
 // session qBittorrent ≥ 5.3 dropped beyond its 15 sessions limit, a WebUI session timeout lowered while the
-// session was idle, the cookie keeping the expiry of the former one, clocks of the client and the server apart) run
-// concurrently: the server checks the credentials of each one, opening a session for each, and with a changed
-// password each in-flight one counts towards the ban (the later ones are refused). PasswordAuth sends a single login whatever the
-// number of concurrent requests: prefer it for long-running concurrent programs.
+// session was idle, the cookie keeping the expiry of the former one, clocks of the client and the server apart, a
+// cookie jar given with WithHTTPClient that already holds such a cookie, a Logout answered by a reverse proxy page
+// that could not end the session) run concurrently: the server checks the credentials of each one, opening a
+// session for each, and with a changed password each in-flight one counts towards the ban (the later ones are
+// refused). With such a cookie in the jar, a text answer of a reverse proxy (a success or a 4xx, such as the
+// "404 page not found" above; not a page) is taken for an answer of the server too. A rejected request whose ctx ends while
+// it waits to record the rejection does not record it: the next request sends the credentials once more.
+// PasswordAuth sends a single login whatever the number of concurrent requests: prefer it for long-running
+// concurrent programs.
 func BasicAuth(user, password string) Auth {
 	return Auth{mode: authModeBasic, user: user, secret: &password}
 }

@@ -1519,6 +1519,10 @@ func (c *Client) GetNetworkInterfaceAddresses(ctx context.Context, interfaceID s
 // RotateAPIKey generates a new WebUI API key and returns it: it replaces the previous key, which stops working
 // at once. Any authentication mode may call it. When the client itself uses APIKeyAuth, it switches to the
 // new key after the call succeeds (requests already in flight with the old key may fail with a 403 HTTPError).
+// A failed call may still have rotated the key (the server applies it before answering: an answer lost to a
+// timeout, the end of ctx or a dropped connection): an APIKeyAuth client then keeps the old key and gets 403
+// HTTPErrors, read the new key through another authentication mode (ApplicationPreferences.WebUIAPIKey) or the
+// WebUI.
 // Concurrent calls on the same client are serialized, so that it always ends up with the last key the server
 // generated (the wait for the call of another goroutine ends with ctx). Older servers answer with a 404
 // HTTPError.

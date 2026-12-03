@@ -82,7 +82,7 @@ type TorrentCreatorTaskOptions struct {
 	Format              *TorrentFormat // Torrent format (libtorrent ≥ 2.0, default hybrid)
 	OptimizeAlignment   *bool          // True reorders the files to start as many as possible on a piece boundary, and adds the pad files of PaddedFileSizeLimit (libtorrent 1.2, default true): the files of the torrent are then not in the order of the source folder
 	PaddedFileSizeLimit *int           // With OptimizeAlignment, the files bigger than this many bytes are aligned on a piece boundary with pad files: 0 aligns every file, -1 (the default) adds no pad file (libtorrent 1.2); at most 2147483647
-	IgnoreDotfiles      *bool          // True skips the files and folders starting with a dot (qBittorrent ≥ 5.3, default true; older servers include them)
+	IgnoreDotfiles      *bool          // True skips the files and folders starting with a dot (qBittorrent ≥ 5.3, default true; older servers always skip them, whatever IgnoreDotfiles: on Windows, the entries with the hidden attribute instead, dotfiles in folders included)
 }
 
 func (o TorrentCreatorTaskOptions) getLowLevelRepr() (parameters map[string]string, err error) {
@@ -258,7 +258,7 @@ type TorrentCreatorTask struct {
 	Format              *TorrentFormat           `json:"format,omitempty"`              // Torrent format (servers built with libtorrent ≥ 2.0)
 	OptimizeAlignment   *bool                    `json:"optimizeAlignment,omitempty"`   // True if files are aligned on pieces (servers built with libtorrent 1.2)
 	PaddedFileSizeLimit *int                     `json:"paddedFileSizeLimit,omitempty"` // Alignment size threshold in bytes, 0 for every file, -1 for no pad file (servers built with libtorrent 1.2, see TorrentCreatorTaskOptions)
-	IgnoreDotfiles      *bool                    `json:"ignoreDotfiles,omitempty"`      // True if dotfiles are skipped (qBittorrent ≥ 5.3)
+	IgnoreDotfiles      *bool                    `json:"ignoreDotfiles,omitempty"`      // True if dotfiles are skipped (qBittorrent ≥ 5.3; older servers always skip them, see TorrentCreatorTaskOptions)
 	Progress            float64                  `json:"progress,omitempty"`            // Progress in percent while running
 	ErrorMessage        string                   `json:"errorMessage,omitempty"`        // Failure reason
 	TimeAdded           time.Time                `json:"-"`                             // Time the task was added (qBittorrent ≤ 5.2: server local time read as UTC, see above)

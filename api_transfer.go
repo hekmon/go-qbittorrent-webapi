@@ -252,9 +252,16 @@ func (c *Client) setGlobalSpeedLimit(ctx context.Context, methodName string, lim
 // BanPeers bans the given peers. Each peer must be "ip:port", an IP address (not a host name) and a port from 1
 // to 65535, an IPv6 address in brackets ("[2001:db8::1]:6881"): the server silently ignores an entry it cannot
 // read this way (no port, port 0, a host name). The whole IP address is banned, whatever the port (added to the
-// banned_IPs preference, see ApplicationPreferences.BannedIPs). Multiple peers can be banned at once.
+// banned_IPs preference, see ApplicationPreferences.BannedIPs). Multiple peers can be banned at once. A peer
+// containing "|" is refused (the server splits the list on it).
 // https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0)#ban-peers
 func (c *Client) BanPeers(ctx context.Context, peers []string) (err error) {
+	for _, peer := range peers {
+		if strings.Contains(peer, peerListSeparator) {
+			err = fmt.Errorf("peer %q contains %q, the separator of the list", peer, peerListSeparator)
+			return
+		}
+	}
 	req, err := c.requestBuild(ctx, "POST", transferAPIName, "banPeers", map[string]string{
 		"peers": strings.Join(peers, peerListSeparator),
 	}, nil)

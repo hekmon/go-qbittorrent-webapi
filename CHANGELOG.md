@@ -196,10 +196,12 @@ The numeric preferences keep their raw types; their comments now give the unit r
 | `GlobalTransferInfo.ConnectionStatus string` | `ConnectionStatus ConnectionStatus` | `ConnectionStatusConnected`, `ConnectionStatusFirewalled`, `ConnectionStatusDisconnected`. |
 | `GetGlobalDownloadLimit` / `GetGlobalUploadLimit` → `int` (0 if unlimited) | → `Speed` | `UnlimitedSpeedLimit()` when no limit is applied. |
 | `SetGlobalDownloadLimit` / `SetGlobalUploadLimit(ctx, limit int)` | `(ctx, limit Speed)` | `qbtapi.SpeedFromBytes(n)` converts a byte count; `UnlimitedSpeedLimit()` (or a zero `Speed`) removes the limit; a limit above 2147483647 bytes/s (the server maximum) is refused. |
+| `BanPeers` sent the peers as given | A peer containing `\|` is refused before any request | Behaviour: the server splits the list on `\|` and banned each part. |
 
 #### Log
 
-No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero `time.Time`; `LogMessageType` has a
+No signature change. Behaviour: a `Timestamp` of `0` or less decodes to the zero `time.Time` (and a zero `Timestamp`
+encodes as `-1` in JSON, where v1 wrote `0`); `LogMessageType` has a
 `String()` method, so `fmt` prints `normal`, `info`, `warning` or `critical` (`Unknown (n)` otherwise) where v1 printed
 the number (use `int(entry.Type)` or `%d` for it; the JSON encoding is unchanged). A `LastKnownID` out of the 32 bits
 range of the server is refused (it read it as `-1`, every entry), and so is one below `-1`, which v1 sent: the server
@@ -217,7 +219,6 @@ for every entry.
 | `AddRSSFeed(ctx, url string, path *string)` | `AddRSSFeed(ctx, url string, options *AddRSSFeedOptions)` | `&AddRSSFeedOptions{Path: path}`; also `RefreshInterval` (qBittorrent ≥ 5.2). |
 | `RSSAutoDownloadingRule.SavePath`, `AssignedCategory`, `AddPaused` | removed: `RSSAutoDownloadingRule.TorrentParams` (`SavePath`, `Category`, `Stopped`, `ContentLayout`, ...) | Every v5 server reads the options of the added torrents from `torrentParams` and ignores the legacy keys whenever it is sent. v1 sent the legacy keys alone, which the servers read, but no other torrent option: a rule read back and sent again lost its other options (content layout, tags, limits, ...). A rule payload without `torrentParams` (an old rules file) is decoded into `TorrentParams` as the server reads it; the encoding sends `torrentParams` only. |
 | `RSSAutoDownloadingRule.LastMatch string` | `time.Time` | Parsed from RFC 2822, zero if never matched. |
-| `RSSArticle` decoding failed on an unexpected type | Lenient: `isRead` read as the server reads it (`"yes"` is true), a known key of another type kept as text in `Extra` | Behaviour: an item element named like a known key (`<isRead>yes</isRead>`) failed the whole `GetRSSItems(ctx, true)`. |
 
 #### Search
 
@@ -320,6 +321,8 @@ for every entry.
 
 ### Fixed
 
+Fixes of the v1 API, and of the APIs added in this release as they stood on the `v2` branch before it.
+
 - `SetApplicationPreferences` and `SetCookies` sent their JSON payload without URL encoding: values containing
   `+`, `&` or `%` (passwords, paths, cookie values) reached the server corrupted.
 - `AddNewTorrents` sent the pre-v5 parameter names: `Paused` (`paused`) and `RootFolder` (`root_folder`) were
@@ -365,7 +368,9 @@ for every entry.
   (tracker not removed or reannounced) or stored decoded (`a%2Bb` as `a+b`, `my%20file` refused with a 400), and
   non ASCII characters were mangled. The library now escapes them so that the server gets the exact URL; a `|`
   inside a tracker URL works too. `RemoveTorrentTrackers` also removes them on qBittorrent 5.0.0 to 5.0.3, which do not
-  decode (for a single torrent, the URLs still there are sent again as is).
+  decode (for a single torrent, the URLs still there are sent again as is). Documented: on qBittorrent 5.0.0 to 5.0.3
+  the first, escaped, request also removes a tracker of the torrent whose URL is that escaped text (`a%252Bb` when
+  removing `a%2Bb`, `%C3%A9` when removing `é`).
 - `AddTorrentCreatorTask` (trackers, URL seeds) and `FetchTorrentMetadata` / `SaveTorrentMetadata` (`source`) are
   decoded twice by some server versions only (creator ≥ 5.2, metadata 5.2.0 to 5.3.0): the library escapes the
   characters a URI cannot contain (non ASCII characters were mangled, a `|` was refused), which gives the same
@@ -441,8 +446,6 @@ for every entry.
 - `Login` did not check the credentials while the session was valid (the server accepts the login of a valid
   session without checking them): a changed WebUI password went unnoticed. The login is sent without the session
   cookie.
-- `GetRSSItems(ctx, true)` failed on a feed whose items carry an element named like a known article key (e.g.
-  `<isRead>yes</isRead>`, kept by the server as text): the article keys are decoded leniently.
 - A `.torrent` file name with a line break could end the part header of the multipart upload and inject headers or
   parts: `\r` and `\n` are percent-encoded (as the `mime/multipart` of newer Go versions does).
 - List separators inside values: a search plugin name or path with `|` was split by the server (refused), a `|` in
@@ -465,7 +468,9 @@ for every entry.
   call the methods of `Auth`), and those of a `Client` printed by value (the API key, the endpoint query, also
   through the bad verbs `%s`, `%q`, `%t` that print a pointer to a struct one level deep): they are kept behind
   pointers to strings, which `fmt` prints as addresses. `Cookie.Value` and `TorrentSSLParameters.PrivateKey`
-  (exported fields) are printed in clear there: documented.
+  (exported fields) are printed in clear there: documented. After a failed login, a `Client` printed by value
+  showed the cookies the login was sent with (the session ID, the cookies of a reverse proxy): they are no longer
+  kept once the login ends.
 - The default HTTP client kept the idle connections 90 s, the server drops them after 7 s: a `POST` sent on a
   connection the server was closing failed with an `EOF` (the Go HTTP client does not retry it). It closes them
   after 5 s; `WithHTTPClient` documents it.
@@ -576,7 +581,10 @@ for every entry.
   `Cookie` value and the SSL private key, the ratio and popularity caps, the lookup of a hybrid torrent by its v1
   hash, the whole KiB/s of `SetSpeedLimits`, the Qt version of `BuildInfo`, `OptimizeAlignment`, the unparsable
   server state numbers, the parent categories `CreateCategory` creates (always on qBittorrent ≥ 5.2, only while
-  subcategories are enabled before), the 256 tasks the torrent creator keeps (finished ones removed to make room, in no
+  subcategories are enabled before), the subcategories the `Category` filter of `GetTorrentList` matches too (same
+  rule), the dotfiles the torrent creator always skips on qBittorrent < 5.3 (whatever `IgnoreDotfiles`), the
+  trackers `EditTorrentTracker` replaces (every one equal to the given URL as QUrl values), the key a failed
+  `RotateAPIKey` may still have rotated, the 256 tasks the torrent creator keeps (finished ones removed to make room, in no
   specified order: fetch and delete the tasks before adding more),
   the trackers methods supporting `AllTorrents`, the `User-Agent` of `WithUserAgent("")`, and the README `Usage`
   program, which restores the preference it changes.
@@ -613,8 +621,11 @@ for every entry.
   the session cookie (the server expires it with the session): the server checks the credentials of concurrent
   requests once. A rejection met by a concurrent request is no longer recorded once the credentials were accepted
   again since it was sent. Documented: the requests sent while the jar holds the cookie of a session the server
-  ended (a restart, a WebUI session timeout lowered while the session was idle) each have their credentials
-  checked, a reverse proxy removing the session cookie keeps the requests one at a time, and `NoAuth` opens one
+  ended (a restart, a WebUI session timeout lowered while the session was idle, a cookie jar given with
+  `WithHTTPClient` that already holds such a cookie, a `Logout` answered by a reverse proxy page) each have their
+  credentials checked (with such a cookie, a text answer of a reverse proxy, such as the "404 page not found" of a
+  proxy written in Go, is taken for an answer of the server too),
+  a reverse proxy removing the session cookie keeps the requests one at a time, and `NoAuth` opens one
   session per concurrent request without session.
 - The web seed methods (`AddTorrentWebSeeds`, `RemoveTorrentWebSeeds`, `EditTorrentWebSeed`) sent a URL as
   `url.URL.String` writes it: once its path held a space or a non ASCII character, `(`, `)`, `!`, `*`, `'` were

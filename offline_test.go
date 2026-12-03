@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -3852,6 +3853,28 @@ func TestOffline(t *testing.T) {
 				}
 			}
 		}
+		// round 11 (A1): after a failed login, a Client printed by value does not show the cookies the login was sent
+		// with (the session ID, the access cookie of a reverse proxy)
+		failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			_, _ = io.WriteString(w, loginFailureResponse)
+		}))
+		defer failServer.Close()
+		failEndpoint, _ := url.Parse(failServer.URL)
+		failJar, _ := cookiejar.New(nil)
+		failJar.SetCookies(failEndpoint, []*http.Cookie{{Name: "SID", Value: secret + "sid", Path: "/"}, {Name: "pxauth", Value: secret + "proxy", Path: "/"}})
+		failClient, err := New(failEndpoint, PasswordAuth("admin", "wrong"), WithHTTPClient(&http.Client{Jar: failJar}))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err = failClient.Login(context.Background()); !errors.Is(err, ErrCredentialsRejected) {
+			t.Fatalf("Login: %v, want ErrCredentialsRejected", err)
+		}
+		for _, format := range []string{"%v", "%+v", "%#v"} {
+			if printed := fmt.Sprintf(format, reflect.ValueOf(failClient).Elem()); strings.Contains(printed, secret) {
+				t.Errorf("%s of a Client after a failed login reveals the cookies of the login: %s", format, printed)
+			}
+		}
 		if printed := values[1].(Cookie).String(); !strings.Contains(printed, "Value:"+redactedValue) || !strings.Contains(printed, "Domain:example.com") {
 			t.Errorf("Cookie.String: %s", printed)
 		}
@@ -4587,6 +4610,8 @@ func TestOffline(t *testing.T) {
 				return c.SetSearchPluginsEnabled(ctx, []string{"a|b"}, true)
 			},
 			"InstallSearchPlugins (path)": func() error { return c.InstallSearchPlugins(ctx, []string{"/plugins/a|b.py"}) },
+			// round 11 (C5): the server splits the peers on "|" and bans each part
+			"BanPeers": func() error { return c.BanPeers(ctx, []string{"192.0.2.1:1|192.0.2.2:2"}) },
 			// a line break splits the URL list of torrents/add: a hand-built URL can carry one in its query
 			"AddNewTorrents (line break)": func() error {
 				_, err := c.AddNewTorrents(ctx, nil, []*url.URL{{Scheme: "magnet", RawQuery: "xt=urn:btih:0123456789abcdef0123456789abcdef01234567\nhttp://127.0.0.1:1/injected.torrent"}}, nil)
@@ -5223,6 +5248,55 @@ func TestOffline(t *testing.T) {
 				f := newFakeBasicServer("pa55")
 				c, _ := start(t, f, "wrong", answer)
 				if _, err := c.GetApplicationVersion(ctx); err == nil || errors.Is(err, ErrCredentialsRejected) {
+					t.Fatalf("first request: %v, want the error of the proxy", err)
+				}
+				for _, err := range concurrently(c, 16) {
+					if !errors.Is(err, ErrCredentialsRejected) {
+						t.Errorf("concurrent request: %v, want ErrCredentialsRejected", err)
+					}
+				}
+				if failures, _ := f.counts(); failures != 1 {
+					t.Errorf("%d requests sent the rejected credentials, want 1", failures)
+				}
+			})
+		}
+		// round 11 (E2): the jar already holds the cookie of a session the server ended (a jar given with
+		// WithHTTPClient): a page, a 5xx or the 403 of a ban still open nothing (the text/plain 404 of a Go proxy does,
+		// a documented residual of BasicAuth)
+		staleJarAnswers := map[string]func(w http.ResponseWriter, r *http.Request){
+			"html_404": proxyAnswers["html_404"],
+			"html_502": func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(contentTypeHeader, "text/html")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, "<html><body>502 Bad Gateway</body></html>")
+			},
+			"text_502": proxyAnswers["text_502"],
+			"ban_403": func(w http.ResponseWriter, r *http.Request) {
+				writeServerError(w, http.StatusForbidden, "Your IP address has been banned after too many failed authentication attempts.")
+			},
+		}
+		for name, answer := range staleJarAnswers {
+			t.Run("not_opened_with_a_stale_jar_cookie_by_"+name, func(t *testing.T) {
+				f := newFakeBasicServer("pa55")
+				var once sync.Once
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					used := false
+					if r.Header.Get(authorizationHeader) != "" {
+						once.Do(func() { used = true; answer(w, r) })
+					}
+					if !used {
+						f.ServeHTTP(w, r)
+					}
+				}))
+				defer server.Close()
+				endpoint, _ := url.Parse(server.URL)
+				jar, _ := cookiejar.New(nil)
+				jar.SetCookies(endpoint, []*http.Cookie{{Name: "SID", Value: "c3RhbGUgc2Vzc2lvbiBjb29raWUgdmFsdWU=", Path: "/"}})
+				c, err := New(endpoint, BasicAuth("admin", "wrong"), WithHTTPClient(&http.Client{Jar: jar}))
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				if _, err = c.GetApplicationVersion(ctx); err == nil || errors.Is(err, ErrCredentialsRejected) {
 					t.Fatalf("first request: %v, want the error of the proxy", err)
 				}
 				for _, err := range concurrently(c, 16) {
@@ -6333,6 +6407,45 @@ func TestOffline(t *testing.T) {
 			transport == other.client.Transport || transport.Proxy == nil || transport.DialContext == nil ||
 			transport.TLSHandshakeTimeout <= 0 || !transport.ForceAttemptHTTP2 || transport.MaxIdleConnsPerHost < 2 {
 			t.Errorf("default HTTP client: transport shared or not configured as http.DefaultTransport: %+v", c.client.Transport)
+		}
+		// round 11 (E3): the values of http.DefaultTransport, but the documented ones (idle connections per host,
+		// idle and response header timeouts)
+		if transport, std := c.client.Transport.(*http.Transport), http.DefaultTransport.(*http.Transport); transport.TLSHandshakeTimeout != std.TLSHandshakeTimeout ||
+			transport.ExpectContinueTimeout != std.ExpectContinueTimeout || transport.MaxIdleConns != std.MaxIdleConns ||
+			transport.MaxIdleConnsPerHost != runtime.GOMAXPROCS(0)+1 {
+			t.Errorf("default HTTP client: transport %+v differs from http.DefaultTransport %+v", transport, std)
+		}
+		// round 11 (E4): the User-Agent sent on the wire, the default one and the one of WithUserAgent
+		var agentLock sync.Mutex
+		var agents []string
+		agentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			agentLock.Lock()
+			agents = append(agents, r.Header.Get("User-Agent"))
+			agentLock.Unlock()
+			w.Header().Set(contentTypeHeader, contentTypeHeaderTextPlainUTF8)
+			_, _ = io.WriteString(w, "v5.3.1")
+		}))
+		defer agentServer.Close()
+		agentEndpoint, _ := url.Parse(agentServer.URL)
+		for _, tc := range []struct {
+			options []ClientOption
+			want    string
+		}{{nil, "github.com/hekmon/go-qbittorrent-webapi/v2"}, {[]ClientOption{WithUserAgent("my-app/1.0")}, "my-app/1.0"}} {
+			agentClient, err := New(agentEndpoint, NoAuth(), tc.options...)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			agentLock.Lock()
+			agents = nil
+			agentLock.Unlock()
+			if _, err = agentClient.GetApplicationVersion(context.Background()); err != nil {
+				t.Fatalf("GetApplicationVersion: %v", err)
+			}
+			agentLock.Lock()
+			if len(agents) != 1 || agents[0] != tc.want {
+				t.Errorf("User-Agent sent %q, want %q", agents, tc.want)
+			}
+			agentLock.Unlock()
 		}
 		// a client given to WithHTTPClient is used as is
 		custom := &http.Transport{}
