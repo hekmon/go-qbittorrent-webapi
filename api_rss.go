@@ -773,7 +773,7 @@ func (rtp RSSTorrentParams) printMap(format string) string {
 	return fmt.Sprintf(format, data)
 }
 
-// String prints the parameters that are set (non nil fields) as a map of their JSON keys, SSLPrivateKey printed as
+// String prints the parameters that are set (the non nil fields, and Tags whether set or not) as a map of their JSON keys, SSLPrivateKey printed as
 // "[redacted]" when not empty. Parameters the JSON encoding refuses (e.g. a NaN RatioLimit, which
 // SetRSSAutoDownloadingRule refuses too) print a placeholder carrying the error. The JSON encoding is unchanged.
 func (rtp RSSTorrentParams) String() string {

@@ -160,11 +160,13 @@ func (c *Client) basicAuthAttemptLocked(request *http.Request, output any, autoA
 	case errors.Is(err, ErrCredentialsRejected):
 		c.loginRejection = fmt.Errorf("%s: %w", apiMethod(request.URL), err)
 	case isLogoutRequest(request.URL):
-	case err == nil, errors.As(err, new(acceptedCredentialsError)):
-		// the http.Client stored the cookie of the session in the jar before returning the answer: the requests
-		// waiting for loginLock find it. An accepting answer leaving no session cookie in the jar (a reverse proxy
-		// removing it, a cookie the jar refuses) makes the jar check of basicSessionHeld pointless
-		c.basicCookieless.Store(!c.jarHoldsSessionCookie(request.URL))
+	case (err == nil || errors.As(err, new(acceptedCredentialsError))) && c.jarHoldsSessionCookie(request.URL):
+		// the server sets the cookie of the session it opened for the credentials on every answer of that session
+		// (qBittorrent ≥ 5.2), and the http.Client stored it in the jar before returning the answer: the requests
+		// waiting for loginLock find it. An answer leaving no session cookie proves nothing: it comes from something
+		// else (the text/plain "404 page not found" of a reverse proxy written in Go while the server restarts, a
+		// text of a proxy answering an endpoint whose result is a text), or the session cookie does not reach the
+		// jar (a reverse proxy removing it): the requests stay one at a time, each one opening a session
 		c.openBasicSession()
 	}
 	return
@@ -182,10 +184,9 @@ func (c *Client) openBasicSession() {
 // The server sets the expiry of that cookie no later than the end of the session (the cookie expires the WebUI
 // session timeout after its last refresh, the session that timeout after its last request), so the jar holds no
 // cookie once the session expired (with the clocks of the client and the server agreeing): the next request opens
-// a new session alone, checking the credentials once. When the accepting answers left no session cookie in the jar
-// (basicCookieless), basicSession decides alone.
+// a new session alone, checking the credentials once.
 func (c *Client) basicSessionHeld(requestURL *url.URL) bool {
-	return c.basicSession.Load() && (c.basicCookieless.Load() || c.jarHoldsSessionCookie(requestURL))
+	return c.basicSession.Load() && c.jarHoldsSessionCookie(requestURL)
 }
 
 // jarHoldsSessionCookie reports whether the jar holds a session cookie (isSessionCookie) for requestURL (the jar

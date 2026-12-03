@@ -606,13 +606,16 @@ for every entry.
   banned client IP and the `5xx` or error page of a reverse proxy included, and kept them concurrent once the server
   session expired: a burst then sent rejected credentials once per request (a changed password got the IP banned,
   the IP of a proxy banning everyone behind it), each request opening its own session (qBittorrent ≥ 5.3 drops the
-  least recently used one beyond 15, e.g. a browser tab). The requests are sent one at a time until an answer
-  proves that the server accepted the credentials (a success or an error of the API itself), and again whenever
-  the cookie jar no longer holds the session cookie (the server expires it with the session): concurrent requests
-  send the credentials once. A rejection met by a concurrent request is no longer recorded once the credentials
-  were accepted again since it was sent. Documented: the requests sent while the jar holds the cookie of a session
-  the server ended (a restart) each send the credentials, and `NoAuth` opens one session per concurrent request
-  without session.
+  least recently used one beyond 15, e.g. a browser tab). The requests are sent one at a time until an answer of
+  the server proves that it accepted the credentials (a success or an error of the API itself, carrying the cookie
+  of the session the server opened: the text or page of a reverse proxy, such as the "404 page not found" of a
+  proxy written in Go while the server restarts, proves nothing), and again whenever the cookie jar no longer holds
+  the session cookie (the server expires it with the session): the server checks the credentials of concurrent
+  requests once. A rejection met by a concurrent request is no longer recorded once the credentials were accepted
+  again since it was sent. Documented: the requests sent while the jar holds the cookie of a session the server
+  ended (a restart, a WebUI session timeout lowered while the session was idle) each have their credentials
+  checked, a reverse proxy removing the session cookie keeps the requests one at a time, and `NoAuth` opens one
+  session per concurrent request without session.
 - The web seed methods (`AddTorrentWebSeeds`, `RemoveTorrentWebSeeds`, `EditTorrentWebSeed`) sent a URL as
   `url.URL.String` writes it: once its path held a space or a non ASCII character, `(`, `)`, `!`, `*`, `'` were
   escaped and `%2F` decoded, another URL for the server, which compares the web seeds as QUrl values: a web seed

@@ -299,11 +299,10 @@ type Client struct {
 	loginRejection error
 	// basicSession (BasicAuth) reports whether the server accepted the credentials of the client (set by an answer
 	// proving it and by a successful Login, counted by basicOpenings; cleared by a rejection and by Logout): unless
-	// it is set and the jar holds a session cookie (basicCookieless: the accepting answers left none, the jar is not
-	// checked), the requests carrying them are sent one at a time under loginLock (see basicAuthAttempt)
-	basicSession    atomic.Bool
-	basicOpenings   atomic.Uint64
-	basicCookieless atomic.Bool
+	// it is set and the jar holds a session cookie, the requests carrying them are sent one at a time under
+	// loginLock (see basicAuthAttempt)
+	basicSession  atomic.Bool
+	basicOpenings atomic.Uint64
 	// lastLogin (guarded by loginLock) holds the cookies of the login in progress (see requestSend)
 	lastLogin loginCookies
 	// sessionCookieNames (guarded by sessionCookieLock: written by the successful logins, read by every request
@@ -507,19 +506,21 @@ func APIKeyAuth(key string) Auth {
 // failures", 5 failures by default): once the server rejected the credentials, the client sends them no more,
 // every request (Logout included) failing with that rejection (ErrCredentialsRejected too) without being sent,
 // until an explicit Login call succeeds, as the automatic logins of PasswordAuth. While the client holds no session
-// the server opened for the credentials, the requests are sent one at a time, so that concurrent requests send
-// the credentials once (rejected credentials once, a single new session otherwise): until an answer proves that
-// the server accepted them (a success, an error of the API itself such as a 404 or a 409, a Login; not a 403, which
-// may be the ban of the client IP, a 5xx or the page of a reverse proxy), again after a rejection or a Logout, and
+// the server opened for the credentials, the requests are sent one at a time, so that the server checks the
+// credentials of concurrent requests once (rejected credentials once, a single new session otherwise): until an
+// answer of the server proves that it accepted them (a success or an error of the API itself such as a 404 or a 409,
+// both carrying the cookie of the session the server opened; a Login), again after a rejection or a Logout, and
 // whenever the cookie jar no longer holds the session cookie (the server expires it with the session, after the
-// WebUI session timeout without request). When the accepting answers leave no session cookie in the jar (a
-// reverse proxy removing it), the requests run concurrently once the credentials were accepted. Network and
-// context errors are not kept.
+// WebUI session timeout without request). An answer without the session cookie proves nothing: not a 403 (which may
+// be the ban of the client IP), a 5xx, the page or the text of a reverse proxy (e.g. the "404 page not found" of a
+// proxy written in Go while the server restarts). Behind a reverse proxy removing the session cookie, the requests
+// stay one at a time (each one opens a session on the server). Network and context errors are not kept.
 //
 // The requests sent while the jar still holds the cookie of a session the server ended (a server restart, a
-// session qBittorrent ≥ 5.3 dropped beyond its 15 sessions limit, clocks of the client and the server apart) run
-// concurrently: each one sends the credentials, opening a session of its own, and with a changed password each
-// in-flight one counts towards the ban (the later ones are refused). PasswordAuth sends a single login whatever the
+// session qBittorrent ≥ 5.3 dropped beyond its 15 sessions limit, a WebUI session timeout lowered while the
+// session was idle, the cookie keeping the expiry of the former one, clocks of the client and the server apart) run
+// concurrently: the server checks the credentials of each one, opening a session for each, and with a changed
+// password each in-flight one counts towards the ban (the later ones are refused). PasswordAuth sends a single login whatever the
 // number of concurrent requests: prefer it for long-running concurrent programs.
 func BasicAuth(user, password string) Auth {
 	return Auth{mode: authModeBasic, user: user, secret: &password}

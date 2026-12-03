@@ -5158,6 +5158,206 @@ func TestOffline(t *testing.T) {
 		}
 	})
 
+	t.Run("basic_session_behind_reverse_proxies", func(t *testing.T) {
+		// round 10 (A1, B1, B2): behind a reverse proxy (TLS offloading), an answer of the proxy proves nothing about
+		// the credentials: a text/plain "404 page not found" of a proxy written in Go (a route dropped while the
+		// server restarts), a text/plain 502 / 503, a page; a proxy cookie left in the jar is not the session cookie;
+		// a success that leaves no session cookie does not turn the jar check off for good
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		concurrently := func(c *Client, n int) (errs []error) {
+			errs = make([]error, n)
+			var wait sync.WaitGroup
+			for index := range errs {
+				wait.Add(1)
+				go func() {
+					defer wait.Done()
+					_, errs[index] = c.GetApplicationVersion(ctx)
+				}()
+			}
+			wait.Wait()
+			return
+		}
+		// start serves the first request carrying the credentials with first (the proxy), the others with f
+		start := func(t *testing.T, f *fakeBasicServer, password string,
+			first func(w http.ResponseWriter, r *http.Request)) (c *Client, endpoint *url.URL) {
+			t.Helper()
+			var once sync.Once
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				used := false
+				if r.Header.Get(authorizationHeader) != "" {
+					once.Do(func() { used = true; first(w, r) })
+				}
+				if !used {
+					f.ServeHTTP(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			endpoint, _ = url.Parse(server.URL)
+			c, err := New(endpoint, BasicAuth("admin", password))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			return
+		}
+		endSession := func(f *fakeBasicServer, password string) {
+			f.lock.Lock()
+			f.sessions, f.password = map[string]bool{}, password
+			f.lock.Unlock()
+		}
+		proxyAnswers := map[string]func(w http.ResponseWriter, r *http.Request){
+			"go_404": http.NotFound, // text/plain; charset=utf-8 "404 page not found"
+			"html_404": func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(contentTypeHeader, "text/html")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, "<html><body>404 Not Found</body></html>")
+			},
+			"text_502": func(w http.ResponseWriter, r *http.Request) {
+				writeServerError(w, http.StatusBadGateway, "Bad Gateway")
+			},
+			"text_503": func(w http.ResponseWriter, r *http.Request) { writeServerError(w, http.StatusServiceUnavailable, "") },
+		}
+		for name, answer := range proxyAnswers {
+			// wrong credentials: the proxy answer keeps the requests serialized, a burst sends them once
+			t.Run("not_opened_by_"+name, func(t *testing.T) {
+				f := newFakeBasicServer("pa55")
+				c, _ := start(t, f, "wrong", answer)
+				if _, err := c.GetApplicationVersion(ctx); err == nil || errors.Is(err, ErrCredentialsRejected) {
+					t.Fatalf("first request: %v, want the error of the proxy", err)
+				}
+				for _, err := range concurrently(c, 16) {
+					if !errors.Is(err, ErrCredentialsRejected) {
+						t.Errorf("concurrent request: %v, want ErrCredentialsRejected", err)
+					}
+				}
+				if failures, _ := f.counts(); failures != 1 {
+					t.Errorf("%d requests sent the rejected credentials, want 1", failures)
+				}
+			})
+		}
+		// right credentials: a session opened after the proxy answer still ends with its cookie: once it expired,
+		// a burst with a changed password sends the credentials once
+		for _, name := range []string{"go_404", "text_200"} {
+			t.Run("jar_check_kept_after_"+name, func(t *testing.T) {
+				f := newFakeBasicServer("pa55")
+				f.cookieLifetime = 2 * time.Second // Expires is written to the second
+				answer := proxyAnswers[name]
+				if name == "text_200" { // a maintenance text of a proxy answering an endpoint whose result is a text
+					answer = func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set(contentTypeHeader, "text/plain")
+						_, _ = io.WriteString(w, "maintenance")
+					}
+				}
+				c, _ := start(t, f, "pa55", answer)
+				_, _ = c.GetApplicationVersion(ctx) // the proxy
+				if _, err := c.GetApplicationVersion(ctx); err != nil {
+					t.Fatalf("request reaching the server: %v", err)
+				}
+				time.Sleep(f.cookieLifetime + 100*time.Millisecond) // the session cookie expires
+				endSession(f, "changed")
+				for _, err := range concurrently(c, 16) {
+					if !errors.Is(err, ErrCredentialsRejected) {
+						t.Errorf("request after the end of the session: %v, want ErrCredentialsRejected", err)
+					}
+				}
+				if failures, _ := f.counts(); failures != 1 {
+					t.Errorf("%d requests sent the rejected credentials, want 1", failures)
+				}
+			})
+		}
+		// the API errors of qBittorrent (they come with the session cookie) open the way to concurrent requests
+		for _, status := range []int{http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusUnsupportedMediaType} {
+			t.Run(fmt.Sprintf("opened_by_%d", status), func(t *testing.T) {
+				f := newFakeBasicServer("pa55")
+				c, _ := start(t, f, "pa55", func(w http.ResponseWriter, r *http.Request) {
+					recorder := httptest.NewRecorder()
+					f.ServeHTTP(recorder, r) // opens the session, sets its cookie
+					for _, cookie := range recorder.Result().Cookies() {
+						http.SetCookie(w, cookie)
+					}
+					writeServerError(w, status, "")
+				})
+				if _, err := c.GetApplicationVersion(ctx); !isHTTPStatus(err, status) {
+					t.Fatalf("first request: %v, want the %d", err, status)
+				}
+				f.hold()
+				done := make(chan error, 1)
+				go func() { _, err := c.GetApplicationVersion(ctx); done <- err }()
+				<-f.entered
+				short, cancelShort := context.WithTimeout(ctx, 3*time.Second)
+				_, err := c.GetApplicationVersion(short)
+				cancelShort()
+				close(f.release)
+				if err != nil {
+					t.Errorf("request while another one is in flight: %v (want it answered: the session is open)", err)
+				}
+				if err = <-done; err != nil {
+					t.Errorf("held request: %v", err)
+				}
+			})
+		}
+		// a cookie of the proxy left in the jar (a sticky session) is not the session cookie
+		t.Run("proxy_cookie_is_not_a_session", func(t *testing.T) {
+			f := newFakeBasicServer("pa55")
+			f.cookieLifetime = 2 * time.Second
+			c, endpoint := start(t, f, "pa55", func(w http.ResponseWriter, r *http.Request) {
+				http.SetCookie(w, &http.Cookie{Name: "route", Value: "backend-1", Path: "/", MaxAge: 3600})
+				f.ServeHTTP(w, r)
+			})
+			if _, err := c.GetApplicationVersion(ctx); err != nil {
+				t.Fatalf("first request: %v", err)
+			}
+			if len(c.client.Jar.Cookies(endpoint)) != 2 {
+				t.Fatalf("jar: %v, want the session and the proxy cookies", c.client.Jar.Cookies(endpoint))
+			}
+			time.Sleep(f.cookieLifetime + 100*time.Millisecond)
+			endSession(f, "changed")
+			for _, err := range concurrently(c, 16) {
+				if !errors.Is(err, ErrCredentialsRejected) {
+					t.Errorf("request after the end of the session: %v", err)
+				}
+			}
+			if failures, _ := f.counts(); failures != 1 {
+				t.Errorf("%d requests sent the rejected credentials, want 1", failures)
+			}
+		})
+		// a concurrent request meeting a rejection whose wait for loginLock ends with its context still closes the
+		// session: the next burst sends the rejected credentials once
+		t.Run("rejection_closes_the_session_when_the_lock_wait_ends", func(t *testing.T) {
+			f := newFakeBasicServer("pa55")
+			server := httptest.NewServer(f)
+			t.Cleanup(server.Close)
+			endpoint, _ := url.Parse(server.URL)
+			c, err := New(endpoint, BasicAuth("admin", "pa55"))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if _, err = c.GetApplicationVersion(ctx); err != nil {
+				t.Fatalf("first request: %v", err)
+			}
+			endSession(f, "changed")                        // a server restart and a password change
+			if err = c.loginLock.acquire(ctx); err != nil { // another goroutine logging in
+				t.Fatal(err)
+			}
+			short, cancelShort := context.WithTimeout(ctx, 500*time.Millisecond)
+			_, err = c.GetApplicationVersion(short)
+			cancelShort()
+			c.loginLock.release()
+			if !errors.Is(err, ErrCredentialsRejected) {
+				t.Fatalf("concurrent request: %v, want ErrCredentialsRejected", err)
+			}
+			before, _ := f.counts()
+			for _, err := range concurrently(c, 16) {
+				if !errors.Is(err, ErrCredentialsRejected) {
+					t.Errorf("request after the rejection: %v", err)
+				}
+			}
+			if failures, _ := f.counts(); failures-before != 1 {
+				t.Errorf("%d requests sent the rejected credentials after the first rejection, want 1", failures-before)
+			}
+		})
+	})
+
 	t.Run("basic_session_opening_and_end", func(t *testing.T) {
 		// round 9 (A1, A3, D1, E1–E4): BasicAuth requests run concurrently only while the client holds a session the
 		// server opened for its credentials: opened by an answer proving that the server accepted them (a success,
@@ -5209,7 +5409,7 @@ func TestOffline(t *testing.T) {
 			}
 		}
 		t.Run("opened_by_an_accepting_answer", func(t *testing.T) {
-			for _, first := range []string{"", "409", "404", "login", "cookieless"} {
+			for _, first := range []string{"", "409", "404", "login"} {
 				t.Run("first="+first, func(t *testing.T) {
 					f := newFakeBasicServer("pa55")
 					c, _ := newClient(t, f, "pa55")
@@ -5223,11 +5423,6 @@ func TestOffline(t *testing.T) {
 						if _, err := c.GetApplicationVersion(ctx); !isHTTPStatus(err, map[string]int{"409": 409, "404": 404}[first]) {
 							t.Fatalf("first request: %v, want the %s", err, first)
 						}
-					case "cookieless": // a proxy removing the session cookie: the requests must not stay serialized
-						f.lock.Lock()
-						f.noCookie = true
-						f.lock.Unlock()
-						fallthrough
 					default:
 						if _, err := c.GetApplicationVersion(ctx); err != nil {
 							t.Fatalf("first request: %v", err)
@@ -5235,6 +5430,32 @@ func TestOffline(t *testing.T) {
 					}
 					concurrentWhileHeld(t, f, c)
 				})
+			}
+		})
+		t.Run("serialized_without_session_cookie", func(t *testing.T) {
+			// a reverse proxy removing the session cookie: every request opens a session of its own, checking the
+			// credentials: they stay one at a time (a burst with rejected credentials sends them once)
+			f := newFakeBasicServer("pa55")
+			f.lock.Lock()
+			f.noCookie = true
+			f.lock.Unlock()
+			c, _ := newClient(t, f, "pa55")
+			if _, err := c.GetApplicationVersion(ctx); err != nil {
+				t.Fatalf("first request: %v", err)
+			}
+			f.hold()
+			done := make(chan error, 1)
+			go func() { _, err := c.GetApplicationVersion(ctx); done <- err }()
+			<-f.entered
+			short, cancelShort := context.WithTimeout(ctx, 300*time.Millisecond)
+			_, err := c.GetApplicationVersion(short)
+			cancelShort()
+			close(f.release)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("request while another one is in flight: %v, want it waiting (serialized)", err)
+			}
+			if err = <-done; err != nil {
+				t.Errorf("held request: %v", err)
 			}
 		})
 		t.Run("closed_after_an_answer_not_accepting", func(t *testing.T) {

@@ -2290,10 +2290,6 @@ func (c *Client) RemoveTorrentTrackers(ctx context.Context, hashes []string, tra
 		err = fmt.Errorf("no torrent hash provided")
 		return
 	}
-	if _, err = joinHashes(hashes); err != nil { // before any request
-		err = fmt.Errorf("invalid hashes: %w", err)
-		return
-	}
 	escaped := make([]string, len(trackerURLs))
 	var asIs []string // the URLs a server not decoding them (qBittorrent < 5.0.4) can still remove as is
 	for index, trackerURL := range trackerURLs {
