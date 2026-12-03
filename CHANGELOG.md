@@ -5,7 +5,7 @@ All notable changes to this library are documented in this file. The format is b
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with Go [semantic import versioning](https://go.dev/ref/mod#major-version-suffixes)
 (v2 and later live under a `/vN` module path).
 
-## [2.0.0] - Unreleased
+## [2.0.0] - 2026-12-03
 
 v2 fixes the v1 bugs against qBittorrent v5 servers, covers every endpoint of qBittorrent 5.0 to 5.3 (documented in
 the wiki or not), adds the API key, Basic and no-auth modes, and decodes the API into Go types. It is a breaking
